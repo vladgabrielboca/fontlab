@@ -20,6 +20,8 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Chromium `gamma > 1.2` (incl. Experiment 5's `g1.6`) | User's eye on screen, Brave, 2026-11-27 | Scored closest to the Windows screenshots by pixel L1, but on the real screen the user finds it awful: text "pops out" and looks 3D (reported several times). Not color fringes: with the box filter, fringe saturation is lower at `g1.6` than at `g1.2` on all surfaces. It shifts ink (dark-on-light heavier, light-on-dark thinner). Keep `gamma=1.2`. |
 | `sf_weight 475` with `hinting=slight` | Chromium 158, 12–16px SF Pro Text (2026-11-26) | SF Pro Text 475 stems measure ~1.55px at 14px: `bld3 53–57%` 3-column bleed even at `g=1.2`. SF stays clean at 450 or below (28.1% at 14px). |
 | Matching 2x/3x Retina Apple screenshots on 1x 109 PPI | 27" 1440p (`109 PPI`) vs `1206x1470` iPhone shot | The Retina shot has `51px` cap height and `6–7px` stems vs `~11px` and `1.3–1.5px` at 109 PPI. |
+| "Subpixel text is softer than grayscale" *in the framebuffer* (Chromium `rgb` + box filter) | Grim captures (the user's and Experiment 10's), Brave Wayland window, 2026-11-29 | Same ink, same luma edge steepness: LCD `vSteep 133–136`, forced grayscale `130–142` on the same page. Only the stock Skia filter is soft (`111`). Softness seen on the glass is past the framebuffer, and not the DP link (Experiment 10). |
+| Judging 1px detail in omaview (omarchy-imageview) | Experiment 10 | GTK4 draws a picture at a half-pixel offset when its margin is odd and bilinear-filters it: one of two side-by-side captures came out at `fx = -0.5` (residue `0.01/255` after a bilinear half-pixel shift), the other pixel-exact. The viewer made "only one of them clear". Judge in a browser at 100% instead. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -170,9 +172,9 @@ Dead ends confirmed this run (see Ruled out): `w450 + d>=0.05`, `w450 + g>=1.3`,
 4. **Native text was the weakest surface, and it is a one-setting fix.** Reproduced Experiment 6 with `pango-view` against `zoom/explorer-filelist-1x.png` (Segoe UI 12px, white on `#191919`): `hintslight` + `lcdlight` renders visibly lighter and softer than Explorer, `hintfull`/`hintmedium` (identical in FreeType) matches it. The same holds for the unhinted Adwaita Sans and Inter at 13px: `full` is crisper with no distortion, so no per-family exception is needed. Chromium needs the opposite, so `hinting` (native, now `full`) and `chromium_hinting` (slight, written into `chromium-fonts.conf` after the render conf) are separate settings.
 5. **Terminal**: `foot` + JetBrainsMono Nerd Font 12px goes from thin 1px-ish stems at `mono_hinting=slight` to solid 2px stems at `full`, with no change in the cell grid. Verified on screen (`foot/live.png`), not only in `pango-view`.
 
-### Open: the display pipeline at 320Hz
+### Closed: the display pipeline at 320Hz
 
-The same monitor on Windows runs 144-240Hz; on Linux the mode is `2560x1440@320` (mode clock 1,289,060 kHz = 30.9 Gb/s at 8bpc, above DP 1.4's 25.92 Gb/s net, so **DSC is in use**; 240Hz at 992,250 kHz = 23.8 Gb/s is not). `modetest -c` also exposes `dithering mode: auto`, `NV_CONNECTOR_COLOR_FORMAT: auto`, `NV_CONNECTOR_OUTPUT_BPC: auto`, and the panel is 8bit+FRC. Whether DSC/FRC/temporal dithering soften 1px text on the glass (while `grim` still captures the clean framebuffer) is not measurable from inside the session: it needs an eye or a photo. Test by switching to 240Hz, then `dithering mode off`, then `render:cm_enabled false`.
+Closed by Experiment 10: Windows ran this monitor at `2560x1440@320` too (an earlier version said 144-240Hz, which was never checked), and on Linux 240 Hz and 320 Hz look the same to the user, so the link is not the cause.
 
 ## Experiment 8 (2026-11-28): do renderers need FONTCONFIG_FILE?
 
@@ -211,3 +213,12 @@ The user saw Liberation Sans instead of Windows fonts on Reddit with `web_fonts=
 1. `50-omarchy.conf` aliases `-apple-system` and `BlinkMacSystemFont` to Liberation Sans with `<prefer>`. Chromium (Skia `SkFontConfigInterface_direct`) takes a font when its family equals the first family after substitution, whatever the binding, so the weak alias still wins and the rest of the CSS list is never tried.
 2. Fix: in Windows mode, `chromium.windows_late_rules()` runs after the system confs and puts the requested name first again (`prepend_first`). No font has that name, so Chromium moves to the next family. `fc-match` still prints Liberation Sans for these names, because it always returns a fallback. Only the browser shows the fix.
 3. `system-ui` stays Liberation Sans in headless Brave, because headless Chromium does not read the GTK font. In a normal window, `system_ui_rule()` maps the GTK font to Segoe UI.
+
+## Experiment 10 (2026-11-29): why subpixel text looks blurrier than grayscale on this screen
+
+The user finds `rgb` softer than `grayscale` by eye. Setup: Brave on Wayland, M27Q3 `2560x1440@320` scale 1, RTX 2060 (DP 1.4). Metrics as in Experiment 5 (`vSteep` on luminance, chroma, ink).
+
+1. **The framebuffer is not softer.** The user's grim captures of the same README region give `vSteep 132.8` (rgb) vs `136.3` (grayscale), ink `177` vs `175`. In a real window (live config untouched via `preview.compare_setup()`), LCD text with the box filter measures `vSteep 133–136` against `130–142` for grayscale text on the same page. Only the stock Skia filter is soft (`111`).
+2. **omaview blurs 1px detail.** GTK4 draws a picture at a half-pixel offset when its margin is odd and filters it bilinearly. Of two side-by-side captures, one matched its source only after a `-0.5` px shift. That was the "only one of them is clear" report. Judge in a browser at 100%.
+3. **The DP link is not the cause.** 320 Hz needs 30.9 Gb/s against DP 1.4's 25.92, so it goes over the cable with DSC or YCbCr 4:2:2, which userspace cannot tell apart. But Windows ran the same mode with good ClearType, and 240 Hz (23.8 Gb/s, uncompressed) looks the same to the user as 320 Hz. Ruled out.
+4. **Bench housekeeping**: `linux-bench/render.py` and `view.py` default to `/usr/bin/chromium`, which no longer exists. Set `CHROME=/opt/brave-origin-bin/brave` and open the URL over CDP (Experiment 8). A fresh Brave profile opens `chrome://brave-origin-startup/` first; close it over CDP.
