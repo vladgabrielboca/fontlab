@@ -4,11 +4,11 @@ install them.
 Each family is installed into its own folder under ~/.local/share/fonts/fontlab and
 replaced as a whole, so two settings can never leave a mix of files behind. Built files
 are cached in ~/.cache/fontlab/builds, keyed by every input file's fingerprint, the
-weight, the darkening and BUILDER_VERSION: a package reinstall or a system update of a
-file a build reads makes the next apply build again. A face instanced at a weight is
-cached on its own, before darkening, so changing the darkening at the same weight only
-darkens. A family with nothing to install has an empty folder (or none, if it never had
-files), and hides no system fonts.
+weight, the darkening, the hint-darkening slope and BUILDER_VERSION: a package reinstall
+or a system update of a file a build reads makes the next apply build again. A face
+instanced at a weight is cached on its own, before darkening, so changing the darkening at
+the same weight only darkens. A family with nothing to install has an empty folder (or
+none, if it never had files), and hides no system fonts.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from pathlib import Path
 from . import paths
 from .fsutil import link_or_copy, replace_dir
 from .packages import PACKAGES, Package, WeightFace, fingerprint
+from .settings import HINT_DARKENING
 from .state import State
 from .toolchain import Progress, run_builder
 
@@ -31,8 +32,8 @@ DARKEN_X_EM = 0.0121
 DARKEN_Y_EM = 0.0121 * 1.25
 KEEP_BUILDS = 32
 # Bump when builders/ change their output, so cached builds are made again.
-# 3: weights are built at apply time, together with darkening.
-BUILDER_VERSION = 3
+# 4: size-aware hint darkening is appended to prep.
+BUILDER_VERSION = 4
 MARKER = ".fontlab-key"
 
 
@@ -52,6 +53,7 @@ class FontSet:
     replaces: tuple[str, ...]
     weight: str = "400"
     faces: tuple[WeightFace, ...] = ()
+    hint: int = 0            # size-aware darkening slope (settings.HINT_DARKENING)
 
     @property
     def empty(self) -> bool:
@@ -63,7 +65,7 @@ class FontSet:
 
     @property
     def builds(self) -> bool:
-        return bool(self.faces) or (self.darken > 0 and bool(self.sources))
+        return bool(self.faces) or bool(self.sources) and (self.darken > 0 or self.hint > 0)
 
 
 def _key(*data) -> str:
@@ -81,12 +83,14 @@ def plan(state: State) -> list[FontSet]:
         if not faces:
             weight = "400"
         darkening = state["darkening"] if family.darkens else "0.00"
+        hint = HINT_DARKENING[state["hint_darkening"]] if family.darkens and darkening == "0.00" else 0
         rebuilt = {f.base for f in faces}
         sources = [f for f in family.base_files() if f not in rebuilt]
         inputs = sources + [p for f in faces for p in (f.base, f.variable)]
-        key = _key(BUILDER_VERSION, family.id, weight, darkening, sorted((str(f), fingerprint(f)) for f in inputs))
+        key = _key(BUILDER_VERSION, family.id, weight, darkening, hint,
+                   sorted((str(f), fingerprint(f)) for f in inputs))
         sets.append(FontSet(family, key, tuple(sources), float(darkening), tuple(family.replaces()), weight,
-                            tuple(faces)))
+                            tuple(faces), hint))
     return sets
 
 
@@ -118,31 +122,48 @@ def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict
             continue
         out, files, jobs = _build_dir(fs), [], []
         dark = [DARKEN_X_EM * fs.darken, DARKEN_Y_EM * fs.darken] if fs.darken > 0 else None
-        if dark and (out / MARKER).exists():             # the family, darkened, is cached as a whole
+        build = dark is not None or fs.hint > 0
+        if build and (out / MARKER).exists():            # the family, built, is cached as a whole
             os.utime(out)
             final[fs.family.id] = [out / f.base.name for f in fs.faces] + [out / f.name for f in fs.sources]
             continue
         before = len(pending)
         tmp = _stage_dir(out)
-        if dark:
+        if build:
             pending.append((out, fs.key, jobs))
         for f in fs.faces:
             inst, name = _instance_dir(fs.family, f, fs.weight), f.base.name
-            files.append(out / name if dark else inst / name)
+            files.append(out / name if build else inst / name)
             if (inst / MARKER).exists():                 # instanced at this weight before: only darken
                 os.utime(inst)
-                if dark:
-                    jobs.append({"src": str(inst / name), "darken": dark, "out": str(tmp / name)})
+                if build:
+                    job = {"src": str(inst / name), "out": str(tmp / name)}
+                    if dark:
+                        job["darken"] = dark
+                    if fs.hint:
+                        job["hint"] = fs.hint
+                    jobs.append(job)
                 continue
             instanced = str(_stage_dir(inst) / name)
             job = {"src": str(f.base), "variable": str(f.variable), "method": f.method, "axes": dict(f.axes),
                    "wght": float(fs.weight), "out": instanced}
-            if dark:
-                job |= {"out": str(tmp / name), "darken": dark, "instance_out": instanced}
+            if build:
+                job["out"] = str(tmp / name)
+                job["instance_out"] = instanced
+                if dark:
+                    job["darken"] = dark
+                if fs.hint:
+                    job["hint"] = fs.hint
                 jobs.append(job)
-            pending.append((inst, inst.name, [] if dark else [job]))
-        if dark:
-            jobs += [{"src": str(f), "darken": dark, "out": str(tmp / f.name)} for f in fs.sources]
+            pending.append((inst, inst.name, [] if build else [job]))
+        if build:
+            for f in fs.sources:
+                job = {"src": str(f), "out": str(tmp / f.name)}
+                if dark:
+                    job["darken"] = dark
+                if fs.hint:
+                    job["hint"] = fs.hint
+                jobs.append(job)
             files += [out / f.name for f in fs.sources]
         else:
             files += list(fs.sources)

@@ -302,4 +302,4 @@ BY_ID: dict[str, Package] = {p.id: p for p in PACKAGES}
 
 def unlocking(key: str) -> list[Package]:
     """Packages that give a setting something to act on (weights, darkening)."""
-    return [p for p in PACKAGES if p.weight_key == key or (key == "darkening" and p.darkens)]
+    return [p for p in PACKAGES if p.weight_key == key or (key in ("darkening", "hint_darkening") and p.darkens)]

@@ -14,6 +14,10 @@ def steps(start: float, stop: float, step: float, digits: int) -> tuple[str, ...
 
 HINT_STYLES = ("none", "slight", "medium", "full")
 WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight above 400
+# Extra stem width in 1/64 px per ppem below HINT_DARKENING_MAX_PPEM, appended to
+# `prep` by builders/darken.py. 4 means 0.5 px at 12 ppem, 0.25 px at 16 ppem, 0 at 20.
+HINT_DARKENING = {"off": 0, "light": 2, "medium": 4, "strong": 6}
+HINT_DARKENING_MAX_PPEM = 20
 
 
 @dataclass(frozen=True)
@@ -72,8 +76,15 @@ SETTINGS: tuple[Setting, ...] = (
             "GTK apps (Chromium and Qt ignore it)"),
     # Fonts: files built and installed into ~/.local/share/fonts/fontlab.
     Setting("darkening", "Fonts", "Darkening", steps(0, 1, 0.05, 2), "0.00",
-            "macOS-style stem darkening baked into the font files. 1 = macOS strength.",
+            "macOS-style stem darkening baked into the font files. 1 = macOS strength. "
+            "Thickens every size equally; use size-aware darkening below instead.",
             "every app using Inter"),
+    Setting("hint_darkening", "Fonts", "Size-aware darkening", tuple(HINT_DARKENING), "medium",
+            "Widens the hinted stems of small text and fades back to the stock width by 20px, "
+            "using the font's own hinting. Set the outline darkening above to 0.00; it drops "
+            "the hinting this needs.",
+            "Chromium below 20px; native apps at medium/full hinting",
+            active_when=(("darkening", ("0.00",)),)),
     Setting("ui_weight", "Fonts", "UI font weight", WEIGHTS, "400",
             "Weight of the Regular and Italic faces. 400 = stock.",
             "every app using Inter"),

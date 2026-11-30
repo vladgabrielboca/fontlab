@@ -13,12 +13,16 @@ values differ from Chromium's own, so at the defaults every app renders as witho
 
 Private fontconfig (chromium-fonts.conf), set as FONTCONFIG_FILE by the shim inside the
 Chromium process only (children do not inherit it, see text-shim.c child_env), whenever
-web_fonts is not "system" or chromium_hinting differs from the desktop's hinting:
+web_fonts is not "system" or chromium_hinting differs from the desktop's hinting, or
+hint_darkening is on:
 - CSS system-ui: Chromium takes it from the GTK UI font (gsettings font-name, e.g.
   "Adwaita Sans 11") and never asks fontconfig for "system-ui", so the web font rules miss
   it. The private file maps that family to the web font, for Chromium apps only; GTK apps
   keep their font. Chromium's own tabs and menus use the web font too. The family is read
   when fontlab applies, so a changed GTK font needs another apply.
+- hint_darkening: a pixelsize rule makes Inter use `medium` below 20px, because `slight`
+  forces Fontations' autohinter and the prep taper would never run. Above 20px it keeps
+  chromium_hinting.
 - Not windows: the desktop's own /etc/fonts/fonts.conf, then fontlab's rules for Chromium.
   Read live by fontconfig, so a fontconfig or distro update needs no new apply.
 - windows: the system config minus the user's conf.d, plus the Windows web-font map and
@@ -36,7 +40,7 @@ from pathlib import Path
 
 from . import desktop, fontconfig, paths
 from .fsutil import remove, replace_block, write_if_changed
-from .settings import BY_KEY, WEB_FONTS
+from .settings import BY_KEY, HINT_DARKENING, HINT_DARKENING_MAX_PPEM, WEB_FONTS
 from .state import State
 
 # Browsers for the preview windows (they can show a test page with --app).
@@ -86,19 +90,31 @@ def system_ui_rule(state: State) -> str:
 
 
 def hint_rule(state: State) -> str:
-    """fontconfig rule giving Chromium its own grid fitting (chromium_hinting).
+    """fontconfig rules giving Chromium its own grid fitting (chromium_hinting).
 
     Chromium and FreeType want opposite values: subpixel positioning at `slight` keeps
     ClearType-like spacing, while `full` runs bytecode hints that land glyphs off the
     pixels Windows puts them on. The rule comes after 70-fontlab-render.conf, so it wins
     for Chromium only, monospace included. Empty when hinting and mono_hinting both
-    equal chromium_hinting. With darkening on, the icon font rules are repeated after it,
-    so icon fonts stay unhinted."""
+    equal chromium_hinting and no size-aware darkening is on. With darkening on, the icon
+    font rules are repeated after it, so icon fonts stay unhinted.
+
+    Size-aware darkening is a `prep` change in Inter (builders/darken.py) that only runs
+    when Skrifa uses the font's bytecode. `slight` forces its autohinter, so below
+    HINT_DARKENING_MAX_PPEM Chromium gets `medium` for Inter; above it keeps the normal
+    setting."""
     style = state["chromium_hinting"]
-    if style == state["hinting"] == state["mono_hinting"]:
-        return ""
-    out = ("  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n"
-           '  <match target="font">\n' + fontconfig.hint_edits(style) + "  </match>\n")
+    out = ""
+    if style != state["hinting"] or style != state["mono_hinting"]:
+        out += ("  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n"
+                '  <match target="font">\n' + fontconfig.hint_edits(style) + "  </match>\n")
+    slope = HINT_DARKENING[state["hint_darkening"]] if state["darkening"] == "0.00" else 0
+    if slope:
+        out += ("  <!-- Size-aware darkening: run Inter's hints below 20px, then fade to stock. -->\n"
+                '  <match target="font">\n'
+                '    <test name="family" qual="any"><string>Inter</string></test>\n'
+                f'    <test name="pixelsize" compare="less"><double>{HINT_DARKENING_MAX_PPEM}</double></test>\n'
+                + fontconfig.hint_edits("medium") + "  </match>\n")
     if fontconfig.darkening_on(state):
         out += fontconfig.icon_rules()
     return out

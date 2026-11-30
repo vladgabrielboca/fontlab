@@ -50,13 +50,23 @@ What this means in practice:
 From Skia `src/ports/SkTypeface_fontations.cpp`:
 
 - **Grayscale collapses `full` to `normal`**: `if (kFull == h && !isLCD(*rec)) h = kNormal;`. Only RGB LCD mode (`isLCD`) passes `do_lcd_antialiasing = true` to Skrifa.
-- **`kSlight`**: Forces `AutoHinting::ForceForGlyf` with `do_light_hinting = true` (vertical snapping only) and linear, unrounded metrics (`fDoLinearMetrics = true`), keeping horizontal spacing intact.
+- **`kSlight` forces the autohinter**: `AutoHinting::ForceForGlyf` with `do_light_hinting = true` (vertical snapping only) and linear, unrounded metrics (`fDoLinearMetrics = true`). It **ignores the font's glyf/`prep`/`fpgm` bytecode**, so font-only hinting changes are invisible in Chromium at `slight`.
 - **`kNormal` and `kFull`**: Uses `AutoHinting::Fallback` and rounds glyph advances to integers (`roundf(adjusted_advance)`):
   - Fonts with TrueType bytecode (`Inter 400`, `Roboto 400–500`, `Segoe UI`) run Skrifa's TrueType v40 bytecode interpreter.
   - Fonts without bytecode (`Inter 430–500`, `Adwaita Sans`) fall back to Skrifa's full autohinter (horizontal and vertical snapping).
 - **Fontconfig `lcdfilter` is ignored in Chromium**: Fontations outputs paths to Skia's `GenerateImageFromPath()`, which uses Skia's own LCD filter (`pack4xHToMask`, a compiled-in 12-tap Gaussian per channel). `chromium_lcd_filter=box` swaps that table at runtime from the shim (Experiment 5).
-- **Fontconfig `embolden` (`small_bold`) is ignored in Chromium and Qt**: Only GTK/Pango honors it.
+- **Fontconfig `embolden` (`small_bold`) is ignored in Chromium and Qt**: Only GTK/Pango honors it. `FC_MATRIX` and `FC_EMBOLDEN` are ignored by the Fontations proxy too (Experiment 12).
 - **Chromium reads `hintstyle` from fontconfig**, so it inherits the whole desktop's value. Fontlab keeps them apart: `hinting` is native (GTK, Qt, terminals, Firefox), and `chromium-fonts.conf` appends a rule after `70-fontlab-render.conf` with `chromium_hinting`. Without the split, `full` (which native text wants, Experiment 6) makes Chromium snap glyphs to the wrong pixels, and `slight` (which Chromium wants) leaves native text thin (Experiment 7).
+- **`gfx::GetFontRenderParams` does include the real `pixelsize`**, unlike the typeface match. A `target="font"` rule with a `pixelsize` test can therefore change `hintstyle`/`rgba` per font size. This is how `hint_darkening` runs Inter's bytecode below 20px and returns to `slight` above it.
+
+### Size-aware darkening via the font's `prep`
+
+`builders/darken.py` `hint_darkening()` appends bytecode to the font's `prep` (Experiment 12):
+
+- ttfautohint stores the **y-axis** (horizontal stroke) widths in `cvt` entries that compile to small positive values (40–300 font units) and scales them to pixels in `prep`. The appended code adds `max(0, (20 - ppem)) * slope` in 26.6 pixels to every such entry before the glyph programs run. It fades linearly to zero at 20ppem, so 12px gets 0.5px extra, 16px 0.25px, and 20px+ none.
+- Because the adjustment is before hinting, vertical snapping and horizontal grid fitting still run; unlike a static outline dilation, the extra ink shrinks with size.
+- It only reaches the y-axis widths. **x-axis stems (`l`, `I`, `H`) are grid-fitted from their outline points, not `cvt`**, so they are unchanged. Static x outline darkening cannot taper; there is no fontconfig size hook at typeface creation.
+- Chromium needs `hinting=medium` below 20px to use Skrifa's interpreter; `slight` would force the autohinter and ignore `prep` entirely. Above 20px the rule keeps the user's `chromium_hinting`.
 
 ## Display density limits (109 PPI vs. HiDPI)
 

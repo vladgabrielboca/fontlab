@@ -24,6 +24,7 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Judging 1px detail in omaview (omarchy-imageview) | Experiment 10 | GTK4 draws a picture at a half-pixel offset when its margin is odd and bilinear-filters it: one of two side-by-side captures came out at `fx = -0.5` (residue `0.01/255` after a bilinear half-pixel shift), the other pixel-exact. The viewer made "only one of them clear". Judge in a browser at 100% instead. |
 | Size-aware darkening via Blink synthetic bold (thinned outlines + OS/2 weight 150) | Experiment 11 | Ink tapers right (+14% at 14px, stock at 36px+), but Skia strokes after hinting, so horizontal edges sit ~0.3-0.5px off grid: blurry, clearest at 32px. |
 | `font-variation-settings` / auto `opsz` on fontconfig system fonts | Experiment 11, 2026-11-22 scratch test | Ignored, pixel-identical. Only `@font-face` web fonts get variations. |
+| Fontconfig `pixelsize` family/`FC_MATRIX`/`FC_EMBOLDEN` selection in Chromium | Experiment 12, 2026-11-30 | Typeface matching has no size, so size rules only reach render params (hintstyle/rgba); Fontations ignores `FC_MATRIX` and `FC_EMBOLDEN` for the matched face. Use a `prep` CVT taper plus a size-dependent hintstyle instead. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -240,3 +241,58 @@ Blink adds synthetic bold to a system font when `requested weight > 200 + face w
 ### Explicit variations on a system font (dead)
 
 `font-variation-settings: "wght" 800` and `"opsz" 32` on an installed InterVariable copy render pixel-identical to `normal`. The same file as an `@font-face` web font honors both and also gets auto `opsz` (ink `0.91x` at 32px). So darkening that happens before hinting, which is what FreeType does and what keeps edges snapped, can only reach Chromium through web fonts.
+
+## Experiment 12 (2026-11-30): size-aware darkening from the font's own hinting
+
+Goal: darkening that fades with ppem **and keeps the pixel grid**, inside the font, in Chromium without rebuilding it. Brave Origin (Chromium 158 Fontations), isolated `FONTCONFIG_FILE`, `env -u LD_PRELOAD`, Inter 4.1 Regular probe copies, 9–32px, `#d7dadc` on `#1a1a1b` and `#111` on `#fff`, headless CDP plus a real Wayland window captured with `grim`.
+
+### The lever: a ppem taper in `prep`
+
+ttfautohint scales the `cvt` width entries to pixels in `prep` before the glyph programs read them. Appending bytecode to `prep` that adds `max(0, (20 - ppem)) * k` (1/64 px) to every positive `cvt` entry with a compiled value in `40..300` gives a linear fade: `k=4` is `0.5px` at 12ppem, `0.25px` at 16, `0` at 20. The first 28 entries are ttfautohint runtime values; the small values after them are the per-style width arrays. The addition happens before hinting, so hinted horizontal edges stay snapped.
+
+Pixel ink at 14px relative to stock, `hinting=medium` (one style, 7 letters):
+
+| `k` | 12px | 14px | 16px | 20px+ |
+|---:|---:|---:|---:|---:|
+| 2 | +3.2% | +1.4% | +1.6% | 0% |
+| 4 | +7.5% | +4.4% | +3.0% | 0% |
+| 5 | +8.4% | +4.7% | +3.3% | 0% |
+
+The curve is not smooth in output: 13px is a hinting cliff. With `k=4`, 13px measures +22% because the added width tips several lowercase curves into a 2px snap; stock 13px is already bolder than 12/14 for the same reason. Baked `darken.py` at 0.35 measures +9% at every size, including 20–32px, which is the complaint this experiment started from.
+
+### Chromium only runs the taper at `medium`, not `slight`
+
+`SkTypeface_fontations.cpp` forces `AutoHinting::ForceForGlyf` for `kSlight`, which is Skrifa's autohinter and ignores the bytecode entirely. The same probe font renders **pixel-identical** to stock at every size under `slight`; under `medium` the taper appears. `gfx::GetFontRenderParams` does pass the real `pixelsize` to fontconfig (`ui/gfx/font_render_params_linux.cc`), so a `target="font"` rule can switch only small text:
+
+```xml
+<match target="font">
+  <test name="family"><string>Inter</string></test>
+  <test name="pixelsize" compare="less"><double>20</double></test>
+  <edit name="hinting"><bool>true</bool></edit>
+  <edit name="hintstyle"><const>hintmedium</const></edit>
+</match>
+```
+
+Measured in Chromium at 12/14/16/20/32: +7.5% / +4.4% / +3.0% / 0 / 0 ink, line width 1–2px off stock at 14–16px (normal rounds advances), and exactly stock at 20px+. A real 1200x650 Brave window on DP-1 showed the 13/14px body text darker and the 20px+ headings unchanged.
+
+### What this does not fix: x-axis stems
+
+One CVT at a time (+1px, 130 probes) at 14px found only blue-zone entries: 86 raises H/I height, 89 raises m/n, 95 raises e; their column sums grow because the glyph is taller, not because the stem widened. The `cvt` width entries ttfautohint actually reads (`CVT_VERT_*` in `tacvt.c`) are the **y-axis** widths, so this taper thickens horizontal bars and curves; straight `l/I/H` stems are grid-fitted from their outline points and are unchanged. `H` columns are identical between stock and the taper; its crossbar thickens.
+
+Consequences:
+
+- Static x outline darkening stays size-independent in Chromium. `darken.py` at 0.5 strength measured +7.5% ink at 11, 14, 16, 20 and 32px; hinting does not absorb it.
+- A combined font (0.25 outline x + `k=4` hint taper, `medium` below 20) measured +13.6% at 11, +11.3% at 12, +26.5% at 13, +8.2% at 14, +6.8% at 16, +4.9% at 18, +4.1% at 20, +3.8% at 24, +4.0% at 32. That residual 4% above 20 is the static x part.
+- The honest summary: this is a real size-aware, hint-preserving darkener for everything except x-axis stems; fixing those needs an outline change, per-size rasterization, or a runtime Skia patch.
+
+### Ruled out this run
+
+| Hypothesis | Measured outcome |
+|---|---|
+| Fontconfig `pixelsize` family substitution (different Inter files per size) | Chromium's typeface match pattern has no size (`SkFontMgr_fontconfig` `onMatchFamilyStyle`), so at 12/14/16px it still picked static Inter and only the `fc-match` CLI changed. |
+| `FC_MATRIX` x-scale per `pixelsize` | Fontations ignored it: rendered pixels and line widths identical at 14px with matrix `[1.05 0; 0 1]`. |
+| `FC_EMBOLDEN` (fake bold) | Ignored by Chromium texts: `embolden=true` for Inter rendered pixel-identical to stock at 12–32px, with `target="font"` and `target="pattern"`. |
+| `opsz`/`font-variation-settings` on installed Inter Variable | Pixel-identical to `none`, including `font-optical-sizing:auto` at 12/20/32px. Only `@font-face` honors it (Experiment 11). |
+| Synthetic bold (OS/2 150 + stock outlines) | +50% ink at 11px, +41% at 32px: tapers only slightly, and Experiment 11's blurred horizontal edges remain. |
+| `cvtl_stem_width_mode=1` (strong) + taper | Thinner at 13/14px and much stronger at 16px: worse than the smooth/quantized default. |
+| Static outline darkening with hinting kept | Same +7.5% at 11–32px, no size taper. |

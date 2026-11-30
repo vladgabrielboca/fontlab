@@ -5,10 +5,14 @@ Advances stay the same, like macOS. TrueType hinting is dropped: it was written 
 the old outlines (see hinting.py). The point shifting is FreeType's
 FT_Outline_EmboldenXY algorithm. macOS 10.13 factors (reverse-engineered by Pathfinder):
 0.0121 em horizontal, 0.0121 * 1.25 em vertical, exact below ~25 px.
+
+hint_darkening() is the size-aware alternative: it keeps the outlines and the bytecode,
+and appends a ppem taper to the font's `prep` instead. See its docstring.
 """
 
 import math
 
+from fontTools.ttLib.tables.ttProgram import Program
 
 from hinting import drop_hinting
 
@@ -82,5 +86,46 @@ def darken(font, xem, yem):
             g.recalcBounds(glyf)
             hmtx[name] = (hmtx[name][0], g.xMin)
     drop_hinting(font)
+    return font
+
+
+def hint_darkening(font, slope, max_ppem=20, lo=40, hi=300, limit=300):
+    """Widen the hinted small-size stems by a ppem-dependent amount, in the font's `prep`.
+
+    ttfautohint stores the y-axis (horizontal stroke) widths in the `cvt` table and scales
+    them to pixels in `prep`; its glyph programs read those entries. We add
+    `max(0, (max_ppem - ppem)) * slope` 1/64 px to every positive entry that looks like a
+    width (40..300 font units), so the extra weight fades linearly to zero at `max_ppem`
+    and leaves blue zones alone. This happens before hinting, so horizontal edges stay on
+    the pixel grid. x-axis stems are hinted from their outline points, not from the CVT,
+    so this does not change them.
+
+    Chromium's `slight` hinting forces Skrifa's autohinter, which ignores bytecode; the
+    private Chromium fontconfig rule in chromium.py uses `medium` below `max_ppem` so this
+    code actually runs there.
+    """
+    if slope <= 0 or "prep" not in font or "cvt " not in font:
+        return font
+    indices = [i for i, v in enumerate(font["cvt "].values) if lo <= v <= hi]
+    if not indices:
+        return font
+
+    def pushw(v):
+        return ["PUSHW[ ]\t/* 1 value pushed */", str(int(v))]
+
+    asm = font["prep"].program.getAssembly()
+    for i in indices:
+        asm += [
+            *pushw(i), "RCVT[ ]",
+            "DUP[ ]", *pushw(0), "GT[ ]", "IF[ ]",
+            "DUP[ ]", *pushw(limit), "LT[ ]", "IF[ ]",
+            *pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
+            *pushw(0), "MAX[ ]", *pushw(slope * 64), "MUL[ ]",
+            "ADD[ ]", "EIF[ ]", "EIF[ ]",
+            *pushw(i), "SWAP[ ]", "WCVTP[ ]",
+        ]
+    program = Program()
+    program.fromAssembly(asm)
+    font["prep"].program = program
     return font
 
