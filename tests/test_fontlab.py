@@ -208,9 +208,16 @@ class FontsTest(TempHome):
         on = next(fs for fs in fonts.plan(dict(DEFAULTS)) if fs.family.id == "inter")
         off = next(fs for fs in fonts.plan(dict(DEFAULTS, hint_darkening="off")) if fs.family.id == "inter")
         self.assertGreater(on.hint, 0)
+        self.assertGreater(on.hint_x, 0)
         self.assertEqual(off.hint, 0)
+        self.assertEqual(off.hint_x, 0)
         self.assertTrue(on.builds)
         self.assertNotEqual(on.key, off.key)
+
+    def test_hint_job_carries_both_axes(self) -> None:
+        fonts.install(dict(DEFAULTS, hint_darkening="medium"))
+        job = {Path(j["out"]).name: j for j in self.builds[0]}["Inter-Regular.ttf"]
+        self.assertEqual(job["hint"], [4, 1])
 
     def test_one_builder_run_for_every_family(self) -> None:
         fonts.install(dict(DEFAULTS, ui_weight="450", mono_weight="475", darkening="0.50"))

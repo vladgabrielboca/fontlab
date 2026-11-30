@@ -4,12 +4,12 @@ so nothing here imports fontlab.
   run.py < jobs     one JSON object per line:
                     {"out": path, "src": path, "variable": path or null, "method": "instance"
                      or "graft", "axes": {tag: value}, "wght": number, "darken": [xem, yem] or null,
-                     "hint": slope or null, "instance_out": path or null}
+                     "hint": [y_slope, x_slope] or null, "instance_out": path or null}
 
 With "variable", src is rebuilt at wght first (weights.at_weight). With "instance_out",
 that face is also saved there before darkening (fontlab caches it, so the next darkening
 at the same weight starts from it). With "darken", the result is emboldened
-(darken.darken); with "hint", the control value table gets a ppem taper
+(darken.darken); with "hint", the CVT width entries and glyph programs get a ppem taper
 (darken.hint_darkening). Jobs run in parallel.
 """
 
@@ -33,7 +33,7 @@ def build(job):
     if job.get("darken"):
         darken.darken(f, *job["darken"])
     if job.get("hint"):
-        darken.hint_darkening(f, job["hint"])
+        darken.hint_darkening(f, *job["hint"])
     f.save(job["out"])
 
 

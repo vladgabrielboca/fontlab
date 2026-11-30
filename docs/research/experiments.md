@@ -24,7 +24,7 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Judging 1px detail in omaview (omarchy-imageview) | Experiment 10 | GTK4 draws a picture at a half-pixel offset when its margin is odd and bilinear-filters it: one of two side-by-side captures came out at `fx = -0.5` (residue `0.01/255` after a bilinear half-pixel shift), the other pixel-exact. The viewer made "only one of them clear". Judge in a browser at 100% instead. |
 | Size-aware darkening via Blink synthetic bold (thinned outlines + OS/2 weight 150) | Experiment 11 | Ink tapers right (+14% at 14px, stock at 36px+), but Skia strokes after hinting, so horizontal edges sit ~0.3-0.5px off grid: blurry, clearest at 32px. |
 | `font-variation-settings` / auto `opsz` on fontconfig system fonts | Experiment 11, 2026-11-22 scratch test | Ignored, pixel-identical. Only `@font-face` web fonts get variations. |
-| Fontconfig `pixelsize` family/`FC_MATRIX`/`FC_EMBOLDEN` selection in Chromium | Experiment 12, 2026-11-30 | Typeface matching has no size, so size rules only reach render params (hintstyle/rgba); Fontations ignores `FC_MATRIX` and `FC_EMBOLDEN` for the matched face. Use a `prep` CVT taper plus a size-dependent hintstyle instead. |
+| Fontconfig `pixelsize` family/`FC_MATRIX`/`FC_EMBOLDEN` selection in Chromium | Experiment 12, 2026-11-30 | Typeface matching has no size, so size rules only reach render params (hintstyle/rgba); Fontations ignores `FC_MATRIX` and `FC_EMBOLDEN` for the matched face. Use a `prep` CVT taper plus a size-dependent hintstyle, and a glyph-program `SHPIX` waiver for x stems. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -275,15 +275,28 @@ The curve is not smooth in output: 13px is a hinting cliff. With `k=4`, 13px mea
 
 Measured in Chromium at 12/14/16/20/32: +7.5% / +4.4% / +3.0% / 0 / 0 ink, line width 1–2px off stock at 14–16px (normal rounds advances), and exactly stock at 20px+. A real 1200x650 Brave window on DP-1 showed the 13/14px body text darker and the 20px+ headings unchanged.
 
-### What this does not fix: x-axis stems
+### x-axis stems: the glyph-program waiver
 
-One CVT at a time (+1px, 130 probes) at 14px found only blue-zone entries: 86 raises H/I height, 89 raises m/n, 95 raises e; their column sums grow because the glyph is taller, not because the stem widened. The `cvt` width entries ttfautohint actually reads (`CVT_VERT_*` in `tacvt.c`) are the **y-axis** widths, so this taper thickens horizontal bars and curves; straight `l/I/H` stems are grid-fitted from their outline points and are unchanged. `H` columns are identical between stock and the taper; its crossbar thickens.
+The CVT taper cannot touch vertical stems: one CVT at a time (+1px, 130 probes) at 14px found only blue-zone entries (86 raises H/I height, 89 raises m/n, 95 raises e), and the `cvt` width entries ttfautohint reads (`CVT_VERT_*` in `tacvt.c`) are the y-axis widths. x stems are fitted from their outline points.
 
-Consequences:
+Ttfautohint will not generate x hints even with horizontal hinting enabled: `TA_hints_recorder()` starts with `if (dim == TA_DIMENSION_HORZ) return;` and the source's load flag is "vertical hinting only". Re-running it with `TA_HORIZONTAL_PPEM=20` (env patch to `taloader.c`/`talatin.c`) changed y hints only; `I` columns stayed identical.
 
-- Static x outline darkening stays size-independent in Chromium. `darken.py` at 0.5 strength measured +7.5% ink at 11, 14, 16, 20 and 32px; hinting does not absorb it.
-- A combined font (0.25 outline x + `k=4` hint taper, `medium` below 20) measured +13.6% at 11, +11.3% at 12, +26.5% at 13, +8.2% at 14, +6.8% at 16, +4.9% at 18, +4.1% at 20, +3.8% at 24, +4.0% at 32. That residual 4% above 20 is the static x part.
-- The honest summary: this is a real size-aware, hint-preserving darkener for everything except x-axis stems; fixing those needs an outline change, per-size rasterization, or a runtime Skia patch.
+The working lever is a **post-hint shift in each glyph program**:
+
+1. `SHPIX` is ignored in backward-compatibility mode because `Move_Zp2_Point()` skips x when `backward_compatibility` is set. A glyph program can sign the native ClearType waiver with `INSTCTRL` selector 3 and `L=4` (`PUSHB 4 3 INSTCTRL`); FreeType and Skrifa then set `backward_compatibility = 0` for that glyph.
+2. `SHPIX` takes **point then amount**, not amount then point. `SVTCA[x]` selects the x axis, `SZP2 1` selects the glyph zone.
+3. For each simple glyph, `FT_Outline_EmboldenXY` with `xs=1, ys=0` gives the sign of the x offset at each point. The appended program computes `max(0, (20-ppem)) * x_slope` in 1/64 px, stores it, and `SHPIX`es the positive points by `+delta` and the negative points by `-delta`. It runs after the original hints, so y grid fit is untouched; x edges were never grid-snapped at `slight`/`medium` anyway.
+
+x-only, slope 1, both sides (ink relative to stock):
+
+| | 12px | 13px | 14px | 16px | 20px+ |
+|---|---:|---:|---:|---:|---:|
+| x only | +13.4% | +29.3% | +8.8% | +4.9% | 0% |
+| y4 + x1 (shipped `medium`) | +21.9% | +35.3% | +13.6% | +8.2% | 0% |
+
+The 13px jump is the same hinting cliff as the y taper (stock 13px is already bolder than 12/14); it is not an extra discontinuity. The combined font at 11/18/20/24/32 measures +27% / +3.3% / 0 / 0 / 0. A real 1100x750 Brave window on DP-1 showed the 13/14/16px body text clearly darker and the 20px+ paragraph unchanged. It is intentionally post-hint, so the x edges are not snapped; the result is a heavier, still crisp stem, not the 3-column halo of the old outline dilation.
+
+Cost: Inter-Regular grows from 412KB to 560KB (one `SHPIX` per affected point, repeated `PUSHB`/`RS`). Acceptable for a desktop font; `medium` x-slope is 1, `strong` 2, `light` 1.
 
 ### Ruled out this run
 
@@ -295,4 +308,6 @@ Consequences:
 | `opsz`/`font-variation-settings` on installed Inter Variable | Pixel-identical to `none`, including `font-optical-sizing:auto` at 12/20/32px. Only `@font-face` honors it (Experiment 11). |
 | Synthetic bold (OS/2 150 + stock outlines) | +50% ink at 11px, +41% at 32px: tapers only slightly, and Experiment 11's blurred horizontal edges remain. |
 | `cvtl_stem_width_mode=1` (strong) + taper | Thinner at 13/14px and much stronger at 16px: worse than the smooth/quantized default. |
+| ttfautohint with horizontal hinting enabled at small ppem | The recorder discards x edges (`if (dim == HORZ) return`) and the load flag is vertical-only; output `I` columns were identical to stock. |
+| Post-hint `SHPIX` without the `INSTCTRL 3,4` waiver | FreeType/Skrifa `Move_Zp2_Point` skips x moves while backward compatibility is on; the glyph stayed pixel-identical. |
 | Static outline darkening with hinting kept | Same +7.5% at 11–32px, no size taper. |

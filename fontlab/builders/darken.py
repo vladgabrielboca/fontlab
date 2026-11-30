@@ -7,7 +7,8 @@ FT_Outline_EmboldenXY algorithm. macOS 10.13 factors (reverse-engineered by Path
 0.0121 em horizontal, 0.0121 * 1.25 em vertical, exact below ~25 px.
 
 hint_darkening() is the size-aware alternative: it keeps the outlines and the bytecode,
-and appends a ppem taper to the font's `prep` instead. See its docstring.
+and adds a ppem taper to `prep` (y-axis widths) and to each simple glyph's program
+(x-axis shifts with the native ClearType waiver). See its docstring.
 """
 
 import math
@@ -89,43 +90,111 @@ def darken(font, xem, yem):
     return font
 
 
-def hint_darkening(font, slope, max_ppem=20, lo=40, hi=300, limit=300):
-    """Widen the hinted small-size stems by a ppem-dependent amount, in the font's `prep`.
+def _pushw(v):
+    return ["PUSHW[ ]\t/* 1 value pushed */", str(int(v))]
 
-    ttfautohint stores the y-axis (horizontal stroke) widths in the `cvt` table and scales
-    them to pixels in `prep`; its glyph programs read those entries. We add
-    `max(0, (max_ppem - ppem)) * slope` 1/64 px to every positive entry that looks like a
-    width (40..300 font units), so the extra weight fades linearly to zero at `max_ppem`
-    and leaves blue zones alone. This happens before hinting, so horizontal edges stay on
-    the pixel grid. x-axis stems are hinted from their outline points, not from the CVT,
-    so this does not change them.
 
-    Chromium's `slight` hinting forces Skrifa's autohinter, which ignores bytecode; the
-    private Chromium fontconfig rule in chromium.py uses `medium` below `max_ppem` so this
-    code actually runs there.
-    """
-    if slope <= 0 or "prep" not in font or "cvt " not in font:
-        return font
+def _prep_taper(font, slope, max_ppem, lo, hi, limit):
+    """The y-axis (horizontal stroke) half: add to the CVT width entries in `prep`."""
+    if "prep" not in font or "cvt " not in font:
+        return
     indices = [i for i, v in enumerate(font["cvt "].values) if lo <= v <= hi]
     if not indices:
-        return font
-
-    def pushw(v):
-        return ["PUSHW[ ]\t/* 1 value pushed */", str(int(v))]
-
+        return
     asm = font["prep"].program.getAssembly()
     for i in indices:
         asm += [
-            *pushw(i), "RCVT[ ]",
-            "DUP[ ]", *pushw(0), "GT[ ]", "IF[ ]",
-            "DUP[ ]", *pushw(limit), "LT[ ]", "IF[ ]",
-            *pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
-            *pushw(0), "MAX[ ]", *pushw(slope * 64), "MUL[ ]",
+            *_pushw(i), "RCVT[ ]",
+            "DUP[ ]", *_pushw(0), "GT[ ]", "IF[ ]",
+            "DUP[ ]", *_pushw(limit), "LT[ ]", "IF[ ]",
+            *_pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
+            *_pushw(0), "MAX[ ]", *_pushw(slope * 64), "MUL[ ]",
             "ADD[ ]", "EIF[ ]", "EIF[ ]",
-            *pushw(i), "SWAP[ ]", "WCVTP[ ]",
+            *_pushw(i), "SWAP[ ]", "WCVTP[ ]",
         ]
     program = Program()
     program.fromAssembly(asm)
     font["prep"].program = program
+
+
+def _x_taper(font, slope, max_ppem, threshold, storage):
+    """The x-axis (vertical stem) half: shift hinted point edges outward after the hints.
+
+    ttfautohint's own hints move only y; `SHPIX` on y-touched points is ignored while the
+    interpreter is in backward-compatibility mode. A glyph program can opt out with
+    `INSTCTRL` selector 3 (`L=4`), which is the native ClearType waiver; after that
+    `SHPIX` moves x points too. We append that waiver and a ppem-tapered shift to each
+    simple glyph's existing program, so horizontal edges keep the y grid fit and the
+    stems widen by `max(0, (max_ppem - ppem)) * slope` 1/64 px on each side.
+    """
+    glyf = font["glyf"]
+    for name in font.getGlyphOrder():
+        g = glyf[name]
+        if g.numberOfContours <= 0:
+            continue
+        coords = g.coordinates
+        pts = [tuple(c) for c in coords]
+        contours, start = [], 0
+        for end in g.endPtsOfContours:
+            contours.append(pts[start:end + 1])
+            start = end + 1
+        outer_cw = sum(signed_area(c) for c in contours) < 0
+        plus, minus, offset = [], [], 0
+        for c in contours:
+            moved = embolden_contour(c, outer_cw, 1.0, 0.0)
+            for i, (old, new) in enumerate(zip(c, moved)):
+                dx = new[0] - old[0]
+                point = offset + i
+                if dx > threshold:
+                    plus.append(point)
+                elif dx < -threshold:
+                    minus.append(point)
+            offset += len(c)
+        if not plus and not minus:
+            continue
+        asm = g.program.getAssembly() if hasattr(g, "program") else []
+        asm += [
+            *_pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
+            *_pushw(0), "MAX[ ]", *_pushw(slope * 64), "MUL[ ]",
+            "PUSHB[ ]\t/* 1 value pushed */", str(storage), "SWAP[ ]", "WS[ ]",
+            "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]",
+            *_pushw(0), "GT[ ]", "IF[ ]",
+            "PUSHB[ ]\t/* 1 value pushed */", "1", "SZP2[ ]",
+            # Native ClearType waiver: turn off the x-suppressing compatibility hacks.
+            "PUSHB[ ]\t/* 2 values pushed */", "4", "3", "INSTCTRL[ ]",
+            "SVTCA[1]",
+        ]
+        for point in plus:      # SHPIX takes point then amount
+            asm += [*_pushw(point), "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]", "SHPIX[ ]"]
+        for point in minus:
+            asm += [*_pushw(point), "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]", "NEG[ ]", "SHPIX[ ]"]
+        asm += ["EIF[ ]"]
+        program = Program()
+        program.fromAssembly(asm)
+        g.program = program
+        # Bounds stay unhinted for positioning; the advance is unchanged on purpose.
+        g.recalcBounds(glyf)
+    maxp = font["maxp"]
+    size = max((len(g.program.getBytecode()) for g in glyf.glyphs.values()
+                if getattr(g, "numberOfContours", 0) > 0 and hasattr(g, "program")), default=0)
+    maxp.maxSizeOfInstructions = max(maxp.maxSizeOfInstructions, size)
+
+
+def hint_darkening(font, slope, x_slope=0, max_ppem=20, lo=40, hi=300, limit=300):
+    """Size-aware stem darkening for both axes, in the font, keeping its hints.
+
+    `slope` widens horizontal strokes and curves by changing the CVT width entries that
+    `prep` scales. `x_slope` widens vertical stems by shifting their hinted outline points
+    in x after the glyph program. Both fade linearly to zero at `max_ppem`. Chromium's
+    `slight` hinting forces Skrifa's autohinter and ignores bytecode, so chromium.py also
+    switches Inter to `medium` below `max_ppem`.
+    """
+    if slope > 0:
+        _prep_taper(font, slope, max_ppem, lo, hi, limit)
+    if x_slope > 0:
+        if "maxp" not in font or font["maxp"].maxStorage <= 1:
+            return font
+        storage = font["maxp"].maxStorage - 1
+        _x_taper(font, x_slope, max_ppem, 0.05, storage)
     return font
 

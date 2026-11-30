@@ -40,7 +40,7 @@ from pathlib import Path
 
 from . import desktop, fontconfig, paths
 from .fsutil import remove, replace_block, write_if_changed
-from .settings import BY_KEY, HINT_DARKENING, HINT_DARKENING_MAX_PPEM, WEB_FONTS
+from .settings import BY_KEY, HINT_DARKENING, HINT_DARKENING_MAX_PPEM, HINT_X_DARKENING, WEB_FONTS
 from .state import State
 
 # Browsers for the preview windows (they can show a test page with --app).
@@ -109,7 +109,8 @@ def hint_rule(state: State) -> str:
         out += ("  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n"
                 '  <match target="font">\n' + fontconfig.hint_edits(style) + "  </match>\n")
     slope = HINT_DARKENING[state["hint_darkening"]] if state["darkening"] == "0.00" else 0
-    if slope:
+    x_slope = HINT_X_DARKENING[state["hint_darkening"]] if state["darkening"] == "0.00" else 0
+    if slope or x_slope:
         out += ("  <!-- Size-aware darkening: run Inter's hints below 20px, then fade to stock. -->\n"
                 '  <match target="font">\n'
                 '    <test name="family" qual="any"><string>Inter</string></test>\n'

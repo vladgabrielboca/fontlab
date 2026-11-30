@@ -59,14 +59,14 @@ From Skia `src/ports/SkTypeface_fontations.cpp`:
 - **Chromium reads `hintstyle` from fontconfig**, so it inherits the whole desktop's value. Fontlab keeps them apart: `hinting` is native (GTK, Qt, terminals, Firefox), and `chromium-fonts.conf` appends a rule after `70-fontlab-render.conf` with `chromium_hinting`. Without the split, `full` (which native text wants, Experiment 6) makes Chromium snap glyphs to the wrong pixels, and `slight` (which Chromium wants) leaves native text thin (Experiment 7).
 - **`gfx::GetFontRenderParams` does include the real `pixelsize`**, unlike the typeface match. A `target="font"` rule with a `pixelsize` test can therefore change `hintstyle`/`rgba` per font size. This is how `hint_darkening` runs Inter's bytecode below 20px and returns to `slight` above it.
 
-### Size-aware darkening via the font's `prep`
+### Size-aware darkening via the font's `prep` and glyph programs
 
-`builders/darken.py` `hint_darkening()` appends bytecode to the font's `prep` (Experiment 12):
+`builders/darken.py` `hint_darkening()` adds a ppem taper on both axes (Experiment 12):
 
-- ttfautohint stores the **y-axis** (horizontal stroke) widths in `cvt` entries that compile to small positive values (40–300 font units) and scales them to pixels in `prep`. The appended code adds `max(0, (20 - ppem)) * slope` in 26.6 pixels to every such entry before the glyph programs run. It fades linearly to zero at 20ppem, so 12px gets 0.5px extra, 16px 0.25px, and 20px+ none.
-- Because the adjustment is before hinting, vertical snapping and horizontal grid fitting still run; unlike a static outline dilation, the extra ink shrinks with size.
-- It only reaches the y-axis widths. **x-axis stems (`l`, `I`, `H`) are grid-fitted from their outline points, not `cvt`**, so they are unchanged. Static x outline darkening cannot taper; there is no fontconfig size hook at typeface creation.
-- Chromium needs `hinting=medium` below 20px to use Skrifa's interpreter; `slight` would force the autohinter and ignore `prep` entirely. Above 20px the rule keeps the user's `chromium_hinting`.
+- **y-axis (horizontal strokes and curves)**: ttfautohint stores the y-axis widths in `cvt` entries that compile to small positive values (40–300 font units) and scales them to pixels in `prep`. The appended code adds `max(0, (20 - ppem)) * slope` in 26.6 pixels to every such entry before the glyph programs run. It fades linearly to zero at 20ppem, so 12px gets 0.5px extra, 16px 0.25px, and 20px+ none.
+- **x-axis (vertical stems)**: ttfautohint does not hint x and its recorder explicitly drops x edges, so the font gets a post-hint glyph-program shift instead. `INSTCTRL` selector 3 with `L=4` signs the native ClearType waiver (`backward_compatibility = 0`); `SVTCA[x]`, `SZP2 1`, and `SHPIX` (point then amount) then move each point whose x-only `FT_Outline_EmboldenXY` offset is positive/negative outward by `max(0, (20 - ppem)) * x_slope` 1/64 px. It runs after the font's own hints, so y grid fit is unchanged; x edges were not grid-snapped at `slight`/`medium` anyway.
+- Both tapers use the same 20ppem cutoff. Chromium needs `hinting=medium` below 20px to use Skrifa's interpreter; `slight` forces the autohinter and ignores all bytecode. Above 20px the rule keeps the user's `chromium_hinting`.
+- The result is a real size-aware darkener on a 109 PPI display: `medium` measures +21.9% ink at 12px, +13.6% at 14px, +8.2% at 16px, +3.3% at 18px, and exactly stock at 20px+. The 13px hinting cliff remains (stock 13px is already bolder than 12/14).
 
 ## Display density limits (109 PPI vs. HiDPI)
 

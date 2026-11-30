@@ -23,7 +23,7 @@ from pathlib import Path
 from . import paths
 from .fsutil import link_or_copy, replace_dir
 from .packages import PACKAGES, Package, WeightFace, fingerprint
-from .settings import HINT_DARKENING
+from .settings import HINT_DARKENING, HINT_X_DARKENING
 from .state import State
 from .toolchain import Progress, run_builder
 
@@ -32,8 +32,8 @@ DARKEN_X_EM = 0.0121
 DARKEN_Y_EM = 0.0121 * 1.25
 KEEP_BUILDS = 32
 # Bump when builders/ change their output, so cached builds are made again.
-# 4: size-aware hint darkening is appended to prep.
-BUILDER_VERSION = 4
+# 5: hint darkening also shifts x stems in glyph programs.
+BUILDER_VERSION = 5
 MARKER = ".fontlab-key"
 
 
@@ -53,7 +53,8 @@ class FontSet:
     replaces: tuple[str, ...]
     weight: str = "400"
     faces: tuple[WeightFace, ...] = ()
-    hint: int = 0            # size-aware darkening slope (settings.HINT_DARKENING)
+    hint: int = 0            # y-axis size-aware darkening slope (HINT_DARKENING)
+    hint_x: int = 0          # x-axis size-aware darkening slope (HINT_X_DARKENING)
 
     @property
     def empty(self) -> bool:
@@ -65,7 +66,8 @@ class FontSet:
 
     @property
     def builds(self) -> bool:
-        return bool(self.faces) or bool(self.sources) and (self.darken > 0 or self.hint > 0)
+        return bool(self.faces) or (bool(self.sources) and (
+            self.darken > 0 or self.hint > 0 or self.hint_x > 0))
 
 
 def _key(*data) -> str:
@@ -84,13 +86,14 @@ def plan(state: State) -> list[FontSet]:
             weight = "400"
         darkening = state["darkening"] if family.darkens else "0.00"
         hint = HINT_DARKENING[state["hint_darkening"]] if family.darkens and darkening == "0.00" else 0
+        hint_x = HINT_X_DARKENING[state["hint_darkening"]] if family.darkens and darkening == "0.00" else 0
         rebuilt = {f.base for f in faces}
         sources = [f for f in family.base_files() if f not in rebuilt]
         inputs = sources + [p for f in faces for p in (f.base, f.variable)]
-        key = _key(BUILDER_VERSION, family.id, weight, darkening, hint,
+        key = _key(BUILDER_VERSION, family.id, weight, darkening, hint, hint_x,
                    sorted((str(f), fingerprint(f)) for f in inputs))
         sets.append(FontSet(family, key, tuple(sources), float(darkening), tuple(family.replaces()), weight,
-                            tuple(faces), hint))
+                            tuple(faces), hint, hint_x))
     return sets
 
 
@@ -110,6 +113,12 @@ def _instance_dir(family: Package, f: WeightFace, weight: str) -> Path:
                                  fingerprint(f.base), str(f.variable), fingerprint(f.variable)))
 
 
+def _hint(job: dict, fs: FontSet) -> dict:
+    if fs.hint or fs.hint_x:
+        job["hint"] = [fs.hint, fs.hint_x]
+    return job
+
+
 def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict[str, list[Path]]:
     """The final files for each family. Built files are made once and cached; everything
     missing is built in one parallel builder run."""
@@ -122,7 +131,7 @@ def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict
             continue
         out, files, jobs = _build_dir(fs), [], []
         dark = [DARKEN_X_EM * fs.darken, DARKEN_Y_EM * fs.darken] if fs.darken > 0 else None
-        build = dark is not None or fs.hint > 0
+        build = dark is not None or fs.hint > 0 or fs.hint_x > 0
         if build and (out / MARKER).exists():            # the family, built, is cached as a whole
             os.utime(out)
             final[fs.family.id] = [out / f.base.name for f in fs.faces] + [out / f.name for f in fs.sources]
@@ -137,11 +146,9 @@ def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict
             if (inst / MARKER).exists():                 # instanced at this weight before: only darken
                 os.utime(inst)
                 if build:
-                    job = {"src": str(inst / name), "out": str(tmp / name)}
+                    job = _hint({"src": str(inst / name), "out": str(tmp / name)}, fs)
                     if dark:
                         job["darken"] = dark
-                    if fs.hint:
-                        job["hint"] = fs.hint
                     jobs.append(job)
                 continue
             instanced = str(_stage_dir(inst) / name)
@@ -152,17 +159,14 @@ def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict
                 job["instance_out"] = instanced
                 if dark:
                     job["darken"] = dark
-                if fs.hint:
-                    job["hint"] = fs.hint
+                _hint(job, fs)
                 jobs.append(job)
             pending.append((inst, inst.name, [] if build else [job]))
         if build:
             for f in fs.sources:
-                job = {"src": str(f), "out": str(tmp / f.name)}
+                job = _hint({"src": str(f), "out": str(tmp / f.name)}, fs)
                 if dark:
                     job["darken"] = dark
-                if fs.hint:
-                    job["hint"] = fs.hint
                 jobs.append(job)
             files += [out / f.name for f in fs.sources]
         else:

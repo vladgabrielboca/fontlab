@@ -82,7 +82,7 @@ a new terminal window for terminal fonts.
 | lcdfilter | colour filter for subpixel text. Chromium ignores it |
 | small_bold | fake bold for text smaller than 14 pixels, made by fontconfig. GTK apps use it; Chromium and Qt ignore it |
 | darkening | makes Inter thicker the way macOS does it, from 0 to 1. It thickens every size equally; leave it at 0.00 and use size-aware darkening instead |
-| hint_darkening | widens Inter's hinted stems below 20px and fades back to stock by 20px, using the font's own hinting (`off`, `light`, `medium`, `strong`; default `medium`). It only needs Chromium to run the font's hints below 20px, which fontlab arranges. It thickens horizontal strokes and curves, not straight stems like `l`/`I` |
+| hint_darkening | widens Inter's hinted stems below 20px and fades back to stock by 20px, using the font's own hinting (`off`, `light`, `medium`, `strong`; default `medium`). It darkens both vertical stems (`l`, `I`, `H`) and horizontal strokes/curves. It only needs Chromium to run the font's hints below 20px, which fontlab arranges |
 | ui_weight | weight of Inter, from 400 (normal) to 500 |
 | mono_weight | weight of JetBrains Mono |
 | web_fonts | the font web pages get when they ask for `sans-serif` or Arial: system, inter or windows |
@@ -161,12 +161,13 @@ to delete those as well. `/etc/environment` stays as it is. To reset it first, r
 ## Credits
 
 The outline darkening code is a Python port of FreeType's `FT_Outline_EmboldenXY`. The
-size-aware `hint_darkening` instead appends a ppem taper to the font's `prep`, so the
-hinter keeps horizontal edges on the pixel grid. The macOS strength values come from the
-Pathfinder project. The `strong` FreeType values, the icon font rules and the Droid Sans
-rule follow [lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by Rasmus
-Andersson, JetBrains Mono is by JetBrains and Google Sans Flex is by Google, all under the
-SIL Open Font License.
+size-aware `hint_darkening` instead appends a ppem taper to the font's `prep` (y-axis
+widths) and to each glyph program (x-axis points, with the native ClearType `INSTCTRL`
+waiver), so the hinter keeps horizontal edges on the pixel grid. The macOS strength values
+come from the Pathfinder project. The `strong` FreeType values, the icon font rules and the
+Droid Sans rule follow [lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by
+Rasmus Andersson, JetBrains Mono is by JetBrains and Google Sans Flex is by Google, all
+under the SIL Open Font License.
 
 ## License
 
