@@ -19,7 +19,8 @@ WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight 
 # builders/darken.py. At 12 ppem, y=4 adds 0.5 px total to a CVT width; x=1 shifts a fully
 # vertical edge by 0.125 px per side (0.25 px total), scaled by the local normal's x
 # component. At 16 ppem those maxima are 0.25 px and 0.125 px total.
-# light and medium share x=1: light is still lighter because its y slope is halved.
+# x is capped at 8/64 px per side at 13 ppem and below, so `strong` does not crowd tight
+# browser UI text; light and medium share x=1.
 HINT_DARKENING = {"off": 0, "light": 2, "medium": 4, "strong": 5}
 HINT_X_DARKENING = {"off": 0, "light": 1, "medium": 1, "strong": 2}
 HINT_DARKENING_MAX_PPEM = 20

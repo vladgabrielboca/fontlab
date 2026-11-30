@@ -289,12 +289,14 @@ The working lever is a **post-hint shift in each glyph program**:
 
    The first sign-only version (`dx>0`/`dx<0` each moved by the full delta) made `S`, `s` and `a` uneven: their diagonal spines were shifted horizontally while the curve tops were not, so the stroke looked thin against the widened straight stems. The user saw exactly that at `strong`. Scaling by `dx` keeps the curve's normal thickness even; total ink stayed the same (medium: +14.2% at 14px vs +13.6% for sign-only) while the shape stopped looking pinched.
 
+The x shift is also capped at `8/64 px` per side through 13ppem. Without that cap `strong` adds 0.5px total per glyph at 12px, which makes tight browser UI (tab titles, address bars) look crowded/merged. The cap leaves `medium` unchanged and makes `strong` start to differ at 14px.
+
 `medium` (`y=4, x=1`) and `strong` (`y=5, x=2`) ink relative to stock:
 
 | | 11px | 12px | 13px | 14px | 16px | 18px | 20px+ |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `medium` | +27.8% | +22.6% | +35.8% | +14.2% | +8.7% | +3.7% | 0% |
-| `strong` | +45.7% | +38.7% | +44.4% | +23.9% | +14.6% | +6.3% | 0% |
+| `medium` | +25.8% | +22.6% | +35.8% | +14.2% | +8.7% | +3.7% | 0% |
+| `strong` | +26.2% | +23.4% | +32.3% | +23.9% | +14.6% | +6.3% | 0% |
 
 The 13px jump is the same hinting cliff as the y taper (stock 13px is already bolder than 12/14); it is not an extra discontinuity. A real 1100x750 Brave window on DP-1 showed the 13/14/16px body text clearly darker and the 20px+ paragraph unchanged. It is intentionally post-hint, so the x edges are not snapped; the result is a heavier, still crisp stem, not the 3-column halo of the old outline dilation.
 

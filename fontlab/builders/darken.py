@@ -127,7 +127,8 @@ def _x_taper(font, slope, max_ppem, threshold):
     simple glyph's existing program, so horizontal edges keep the y grid fit. Each point
     moves by `max(0, (max_ppem - ppem)) * slope` 1/64 px times the x component of its
     embolden normal, so straight stems get the full amount while curve tops and diagonals
-    move less and keep an even stroke.
+    move less and keep an even stroke. Through 13ppem the shift is capped at 8/64 px per
+    side so `strong` does not crowd tight UI text.
     """
     glyf = font["glyf"]
     for name in font.getGlyphOrder():
@@ -158,6 +159,11 @@ def _x_taper(font, slope, max_ppem, threshold):
         asm += [
             *_pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
             *_pushw(0), "MAX[ ]", *_pushw(slope * 64), "MUL[ ]",
+            # Cap x at 0.125 px per side through 13ppem. Strong's x=2 otherwise adds
+            # 0.5 px total at 12px, which crowds tight browser UI text.
+            "MPPEM[ ]", *_pushw(13), "LTEQ[ ]", "IF[ ]",
+            "DUP[ ]", *_pushw(8), "MIN[ ]", "SWAP[ ]", "POP[ ]",
+            "EIF[ ]",
             "DUP[ ]", *_pushw(0), "GT[ ]", "IF[ ]",
             "PUSHB[ ]\t/* 1 value pushed */", "1", "SZP2[ ]",
             # Native ClearType waiver: turn off the x-suppressing compatibility hacks.
