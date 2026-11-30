@@ -273,7 +273,7 @@ The curve is not smooth in output: 13px is a hinting cliff. With `k=4`, 13px mea
 </match>
 ```
 
-Measured in Chromium at 12/14/16/20/32: +7.5% / +4.4% / +3.0% / 0 / 0 ink, line width 1–2px off stock at 14–16px (normal rounds advances), and exactly stock at 20px+. A real 1200x650 Brave window on DP-1 showed the 13/14px body text darker and the 20px+ headings unchanged.
+Measured in Chromium at 12/14/16/20/32: +7.5% / +4.4% / +3.0% / 0 / 0 ink, line width 1–2px off stock at 14–16px (normal rounds advances), and exactly stock at 20px+. A real 1200x650 Brave window on DP-1 showed the 13/14px body text darker and the 20px+ headings unchanged. The rule is only written when `fonts.plan()` gave Inter a real hint build; at `ui_weight > 400` weights.py drops the bytecode, so `hint_darkening` is locked and no rule is emitted.
 
 ### x-axis stems: the glyph-program waiver
 

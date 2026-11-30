@@ -117,7 +117,7 @@ def _prep_taper(font, slope, max_ppem, lo, hi, limit):
     font["prep"].program = program
 
 
-def _x_taper(font, slope, max_ppem, threshold, storage):
+def _x_taper(font, slope, max_ppem, threshold):
     """The x-axis (vertical stem) half: shift hinted point edges outward after the hints.
 
     ttfautohint's own hints move only y; `SHPIX` on y-touched points is ignored while the
@@ -156,19 +156,19 @@ def _x_taper(font, slope, max_ppem, threshold, storage):
         asm += [
             *_pushw(max_ppem), "MPPEM[ ]", "SUB[ ]",
             *_pushw(0), "MAX[ ]", *_pushw(slope * 64), "MUL[ ]",
-            "PUSHB[ ]\t/* 1 value pushed */", str(storage), "SWAP[ ]", "WS[ ]",
-            "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]",
-            *_pushw(0), "GT[ ]", "IF[ ]",
+            "DUP[ ]", *_pushw(0), "GT[ ]", "IF[ ]",
             "PUSHB[ ]\t/* 1 value pushed */", "1", "SZP2[ ]",
             # Native ClearType waiver: turn off the x-suppressing compatibility hacks.
             "PUSHB[ ]\t/* 2 values pushed */", "4", "3", "INSTCTRL[ ]",
             "SVTCA[1]",
         ]
-        for point in plus:      # SHPIX takes point then amount
-            asm += [*_pushw(point), "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]", "SHPIX[ ]"]
+        # Keep the amount at the bottom of the stack; DUP/SWAP feed each SHPIX
+        # (point then amount) and leave the amount for the next point.
+        for point in plus:
+            asm += ["DUP[ ]", *_pushw(point), "SWAP[ ]", "SHPIX[ ]"]
         for point in minus:
-            asm += [*_pushw(point), "PUSHB[ ]\t/* 1 value pushed */", str(storage), "RS[ ]", "NEG[ ]", "SHPIX[ ]"]
-        asm += ["EIF[ ]"]
+            asm += ["DUP[ ]", "NEG[ ]", *_pushw(point), "SWAP[ ]", "SHPIX[ ]"]
+        asm += ["EIF[ ]", "POP[ ]"]
         program = Program()
         program.fromAssembly(asm)
         g.program = program
@@ -192,9 +192,6 @@ def hint_darkening(font, slope, x_slope=0, max_ppem=20, lo=40, hi=300, limit=300
     if slope > 0:
         _prep_taper(font, slope, max_ppem, lo, hi, limit)
     if x_slope > 0:
-        if "maxp" not in font or font["maxp"].maxStorage <= 1:
-            return font
-        storage = font["maxp"].maxStorage - 1
-        _x_taper(font, x_slope, max_ppem, 0.05, storage)
+        _x_taper(font, x_slope, max_ppem, 0.05)
     return font
 

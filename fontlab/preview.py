@@ -83,7 +83,7 @@ def compare_setup(state: State) -> dict[str, str]:
     user.append(p.fontconfig_dir.parent / "fonts.conf")
     conf = d / "fonts.conf"
     write_if_changed(conf, chromium.private_fonts_conf(
-        chromium.hint_rule(state) + chromium.system_ui_rule(state),
+        chromium.hint_rule(state, fonts.hint_built(sets)) + chromium.system_ui_rule(state),
         windows=windows, user_confs=user, preview_fonts=font_dir))
     env = dict(os.environ, FONTCONFIG_FILE=str(conf))
     subprocess.run(["fc-cache", str(font_dir)], env=env, check=False,

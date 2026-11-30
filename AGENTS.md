@@ -77,7 +77,7 @@ fontlab doctor
 
 2. **Keep `state.toml` as the single source of truth and `apply()` idempotent.**
    - Writers use `write_if_changed()` or atomic `replace_dir()`. Running `fontlab apply` twice must report `"already applied"` on the second run.
-   - At Chromium's Linux defaults (`contrast=0.2`, `gamma=1.2`, `web_fonts=system`), `fontlab` writes no text conf and no private font conf (`ChromiumDefaultsTest`); the session `LD_PRELOAD` block is still written whenever the shim is installed, and the shim then changes nothing.
+   - At Chromium's Linux defaults (`contrast=0.2`, `gamma=1.2`, `web_fonts=system`), `fontlab` writes no text conf. It writes `chromium-fonts.conf` only for a real reason: the Windows web-font map, a differing `chromium_hinting`, `system-ui` remapping, or an Inter build with size-aware darkening (`hint_darkening` on, Inter installed, `ui_weight=400`). `ChromiumDefaultsTest` covers the no-build case; the session `LD_PRELOAD` block is still written whenever the shim is installed, and the shim then changes nothing.
 
 3. **Never edit `/usr/share`.**
    - Replaced system fonts are hidden through `<rejectfont><glob>` in `70-fontlab-render.conf`.

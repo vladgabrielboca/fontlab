@@ -163,6 +163,14 @@ class AvailabilityTest(TempHome):
         self.assertIsNone(ctx.locks(rgb)["lcdfilter"])
         self.assertEqual(ctx.effective(rgb)[0]["lcdfilter"], "legacy")
 
+    def test_hint_darkening_needs_stock_weight(self) -> None:
+        self.fake_package("inter", ["Inter-Regular.ttf"], variable=False)
+        ctx = Context.detect()
+        st = dict(DEFAULTS, ui_weight="450")
+        self.assertIn("UI font weight", ctx.locks(st)["hint_darkening"])
+        self.assertEqual(ctx.effective(st)[0]["hint_darkening"], DEFAULTS["hint_darkening"])
+        self.assertIsNone(ctx.locks(dict(DEFAULTS))["hint_darkening"])
+
     def test_vencord_needs_a_client(self) -> None:
         self.assertIn("Vencord", Context.detect().setting_blocker(BY_KEY["vencord_fonts"]))
         (self.home / ".config/vesktop/settings").mkdir(parents=True)
@@ -207,10 +215,12 @@ class FontsTest(TempHome):
     def test_hint_darkening_builds_even_at_stock_weight(self) -> None:
         on = next(fs for fs in fonts.plan(dict(DEFAULTS)) if fs.family.id == "inter")
         off = next(fs for fs in fonts.plan(dict(DEFAULTS, hint_darkening="off")) if fs.family.id == "inter")
+        heavy = next(fs for fs in fonts.plan(dict(DEFAULTS, ui_weight="450")) if fs.family.id == "inter")
         self.assertGreater(on.hint, 0)
         self.assertGreater(on.hint_x, 0)
         self.assertEqual(off.hint, 0)
         self.assertEqual(off.hint_x, 0)
+        self.assertEqual((heavy.hint, heavy.hint_x), (0, 0))   # instances drop bytecode
         self.assertTrue(on.builds)
         self.assertNotEqual(on.key, off.key)
 
@@ -218,6 +228,11 @@ class FontsTest(TempHome):
         fonts.install(dict(DEFAULTS, hint_darkening="medium"))
         job = {Path(j["out"]).name: j for j in self.builds[0]}["Inter-Regular.ttf"]
         self.assertEqual(job["hint"], [4, 1])
+
+    def test_hint_built_only_with_a_real_inter_build(self) -> None:
+        self.assertTrue(fonts.hint_built(fonts.plan(dict(DEFAULTS))))
+        self.assertFalse(fonts.hint_built(fonts.plan(dict(DEFAULTS, hint_darkening="off"))))
+        self.assertFalse(fonts.hint_built(fonts.plan(dict(DEFAULTS, ui_weight="450"))))
 
     def test_one_builder_run_for_every_family(self) -> None:
         fonts.install(dict(DEFAULTS, ui_weight="450", mono_weight="475", darkening="0.50"))
@@ -474,13 +489,16 @@ class ChromiumTest(TempHome):
 
     def test_size_aware_darkening_rule(self) -> None:
         """Below 20px Chromium runs Inter's hints; above it keeps the desktop's value."""
-        xml = chromium.hint_rule(dict(DEFAULTS, hint_darkening="medium"))
+        state = dict(DEFAULTS, hint_darkening="medium")
+        xml = chromium.hint_rule(state, inter_built=True)
         self.assertIn("<string>Inter</string>", xml)
         self.assertIn('<double>20</double>', xml)
         self.assertIn("<const>hintmedium</const>", xml)
-        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, hint_darkening="off")), "")
+        self.assertEqual(chromium.hint_rule(state), "")                 # no Inter build
+        self.assertEqual(chromium.hint_rule(dict(state, ui_weight="450"), inter_built=True), "")
+        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, hint_darkening="off"), inter_built=True), "")
         # Outline darkening drops the bytecode, so it wins over hint darkening.
-        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, darkening="0.25")), "")
+        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, darkening="0.25"), inter_built=True), "")
 
     def test_session_shim_env_drop_in(self) -> None:
         conf = paths.P.session_env_conf
@@ -591,8 +609,8 @@ class ShellNoticeTest(TempHome):
 class ChromiumDefaultsTest(TempHome):
     def test_chromium_values_add_nothing(self) -> None:
         self.assertIsNone(chromium.text_conf(dict(DEFAULTS)))
+        self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS)))   # no Inter hint build here
         self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS, hint_darkening="off")))
-        self.assertIsNotNone(chromium.fonts_conf(dict(DEFAULTS)))   # size-aware darkening rule
         self.assertIn("GAMMA=1.4", chromium.text_conf(dict(DEFAULTS, gamma="1.4")))
         self.assertIsNotNone(chromium.fonts_conf(dict(DEFAULTS, web_fonts="windows")))
 

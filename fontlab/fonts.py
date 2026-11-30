@@ -85,8 +85,10 @@ def plan(state: State) -> list[FontSet]:
         if not faces:
             weight = "400"
         darkening = state["darkening"] if family.darkens else "0.00"
-        hint = HINT_DARKENING[state["hint_darkening"]] if family.darkens and darkening == "0.00" else 0
-        hint_x = HINT_X_DARKENING[state["hint_darkening"]] if family.darkens and darkening == "0.00" else 0
+        hint_on = (family.darkens and darkening == "0.00"
+                   and (family.weight_key != "ui_weight" or state["ui_weight"] == "400"))
+        hint = HINT_DARKENING[state["hint_darkening"]] if hint_on else 0
+        hint_x = HINT_X_DARKENING[state["hint_darkening"]] if hint_on else 0
         rebuilt = {f.base for f in faces}
         sources = [f for f in family.base_files() if f not in rebuilt]
         inputs = sources + [p for f in faces for p in (f.base, f.variable)]
@@ -117,6 +119,12 @@ def _hint(job: dict, fs: FontSet) -> dict:
     if fs.hint or fs.hint_x:
         job["hint"] = [fs.hint, fs.hint_x]
     return job
+
+
+def hint_built(sets: list[FontSet]) -> bool:
+    """Whether fonts.plan() gives Inter a real size-aware hint build."""
+    return any(fs.family.id == "inter" and not fs.empty and (fs.hint or fs.hint_x)
+               for fs in sets)
 
 
 def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict[str, list[Path]]:

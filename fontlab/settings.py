@@ -15,8 +15,10 @@ def steps(start: float, stop: float, step: float, digits: int) -> tuple[str, ...
 HINT_STYLES = ("none", "slight", "medium", "full")
 WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight above 400
 # Extra stem width in 1/64 px per ppem below HINT_DARKENING_MAX_PPEM, appended to
-# `prep` (horizontal strokes, curves) and to glyph programs (vertical stems) by
-# builders/darken.py. 4/1 means 0.5 px extra width at 12 ppem, 0.25 px at 16, 0 at 20.
+# `prep` (y: horizontal strokes, curves) and to glyph programs (x: vertical stems) by
+# builders/darken.py. At 12 ppem, y=4 adds 0.5 px total to a CVT width and x=1 shifts
+# each side by 0.125 px (0.25 px total); at 16 ppem those are 0.25 px and 0.125 px total.
+# light and medium share x=1: light is still lighter because its y slope is halved.
 HINT_DARKENING = {"off": 0, "light": 2, "medium": 4, "strong": 5}
 HINT_X_DARKENING = {"off": 0, "light": 1, "medium": 1, "strong": 2}
 HINT_DARKENING_MAX_PPEM = 20
@@ -83,10 +85,10 @@ SETTINGS: tuple[Setting, ...] = (
             "every app using Inter"),
     Setting("hint_darkening", "Fonts", "Size-aware darkening", tuple(HINT_DARKENING), "medium",
             "Widens hinted vertical stems and horizontal strokes of small text, then fades "
-            "back to the stock width by 20px. Set the outline darkening above to 0.00; it "
-            "drops the hinting this needs.",
+            "back to the stock width by 20px. Needs UI font weight 400. Set the outline "
+            "darkening above to 0.00; it drops the hinting this needs.",
             "Chromium below 20px; native apps at medium/full hinting",
-            active_when=(("darkening", ("0.00",)),)),
+            active_when=(("darkening", ("0.00",)), ("ui_weight", ("400",)))),
     Setting("ui_weight", "Fonts", "UI font weight", WEIGHTS, "400",
             "Weight of the Regular and Italic faces. 400 = stock.",
             "every app using Inter"),

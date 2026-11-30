@@ -22,7 +22,8 @@ hint_darkening is on:
   when fontlab applies, so a changed GTK font needs another apply.
 - hint_darkening: a pixelsize rule makes Inter use `medium` below 20px, because `slight`
   forces Fontations' autohinter and the prep taper would never run. Above 20px it keeps
-  chromium_hinting.
+  chromium_hinting. The rule is only written when fonts.plan() actually gave Inter a hint
+  build (installed, `ui_weight=400`, `hint_darkening` on).
 - Not windows: the desktop's own /etc/fonts/fonts.conf, then fontlab's rules for Chromium.
   Read live by fontconfig, so a fontconfig or distro update needs no new apply.
 - windows: the system config minus the user's conf.d, plus the Windows web-font map and
@@ -89,7 +90,7 @@ def system_ui_rule(state: State) -> str:
             "  </match>\n")
 
 
-def hint_rule(state: State) -> str:
+def hint_rule(state: State, inter_built: bool = False) -> str:
     """fontconfig rules giving Chromium its own grid fitting (chromium_hinting).
 
     Chromium and FreeType want opposite values: subpixel positioning at `slight` keeps
@@ -102,7 +103,9 @@ def hint_rule(state: State) -> str:
     Size-aware darkening is a `prep` change in Inter (builders/darken.py) that only runs
     when Skrifa uses the font's bytecode. `slight` forces its autohinter, so below
     HINT_DARKENING_MAX_PPEM Chromium gets `medium` for Inter; above it keeps the normal
-    setting."""
+    setting. `inter_built` says fonts.plan() actually gave Inter a hint build, so this
+    does not write a rule for a font that was never darkened (missing package, or
+    ui_weight > 400 where weights.py drops the bytecode)."""
     style = state["chromium_hinting"]
     out = ""
     if style != state["hinting"] or style != state["mono_hinting"]:
@@ -110,7 +113,7 @@ def hint_rule(state: State) -> str:
                 '  <match target="font">\n' + fontconfig.hint_edits(style) + "  </match>\n")
     slope = HINT_DARKENING[state["hint_darkening"]] if state["darkening"] == "0.00" else 0
     x_slope = HINT_X_DARKENING[state["hint_darkening"]] if state["darkening"] == "0.00" else 0
-    if slope or x_slope:
+    if inter_built and state["ui_weight"] == "400" and (slope or x_slope):
         out += ("  <!-- Size-aware darkening: run Inter's hints below 20px, then fade to stock. -->\n"
                 '  <match target="font">\n'
                 '    <test name="family" qual="any"><string>Inter</string></test>\n'
@@ -121,9 +124,9 @@ def hint_rule(state: State) -> str:
     return out
 
 
-def fonts_conf(state: State) -> str | None:
+def fonts_conf(state: State, inter_built: bool = False) -> str | None:
     """The private fontconfig file, None when Chromium can use the normal one."""
-    rules = hint_rule(state) + system_ui_rule(state)
+    rules = hint_rule(state, inter_built) + system_ui_rule(state)
     if state["web_fonts"] == "windows":
         return private_fonts_conf(rules, windows=True)
     if not rules:
@@ -308,15 +311,16 @@ def remove_all() -> bool:
     return changed | apply_session_env(False)
 
 
-def apply(state: State, shim: bool) -> bool:
+def apply(state: State, shim: bool, inter_built: bool = False) -> bool:
     """Returns True when something changed. Without the shim nothing could read the
-    files, and LD_PRELOAD must not name a missing .so, so everything is undone."""
+    files, and LD_PRELOAD must not name a missing .so, so everything is undone.
+    inter_built: fonts.plan() built Inter with size-aware darkening."""
     if not shim:
         return remove_all()
     p = paths.P
     text = text_conf(state)
     changed = write_if_changed(p.chromium_text_conf, text) if text else remove(p.chromium_text_conf)
-    conf = fonts_conf(state)
+    conf = fonts_conf(state, inter_built)
     if conf is None:
         changed |= remove(p.chromium_fonts_conf)
     elif write_if_changed(p.chromium_fonts_conf, conf):
