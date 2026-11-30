@@ -22,6 +22,8 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Matching 2x/3x Retina Apple screenshots on 1x 109 PPI | 27" 1440p (`109 PPI`) vs `1206x1470` iPhone shot | The Retina shot has `51px` cap height and `6–7px` stems vs `~11px` and `1.3–1.5px` at 109 PPI. |
 | "Subpixel text is softer than grayscale" *in the framebuffer* (Chromium `rgb` + box filter) | Grim captures (the user's and Experiment 10's), Brave Wayland window, 2026-11-29 | Same ink, same luma edge steepness: LCD `vSteep 133–136`, forced grayscale `130–142` on the same page. Only the stock Skia filter is soft (`111`). Softness seen on the glass is past the framebuffer, and not the DP link (Experiment 10). |
 | Judging 1px detail in omaview (omarchy-imageview) | Experiment 10 | GTK4 draws a picture at a half-pixel offset when its margin is odd and bilinear-filters it: one of two side-by-side captures came out at `fx = -0.5` (residue `0.01/255` after a bilinear half-pixel shift), the other pixel-exact. The viewer made "only one of them clear". Judge in a browser at 100% instead. |
+| Size-aware darkening via Blink synthetic bold (thinned outlines + OS/2 weight 150) | Experiment 11 | Ink tapers right (+14% at 14px, stock at 36px+), but Skia strokes after hinting, so horizontal edges sit ~0.3-0.5px off grid: blurry, clearest at 32px. |
+| `font-variation-settings` / auto `opsz` on fontconfig system fonts | Experiment 11, 2026-11-22 scratch test | Ignored, pixel-identical. Only `@font-face` web fonts get variations. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -222,3 +224,19 @@ The user finds `rgb` softer than `grayscale` by eye. Setup: Brave on Wayland, M2
 2. **omaview blurs 1px detail.** GTK4 draws a picture at a half-pixel offset when its margin is odd and filters it bilinearly. Of two side-by-side captures, one matched its source only after a `-0.5` px shift. That was the "only one of them is clear" report. Judge in a browser at 100%.
 3. **The DP link is not the cause.** 320 Hz needs 30.9 Gb/s against DP 1.4's 25.92, so it goes over the cable with DSC or YCbCr 4:2:2, which userspace cannot tell apart. But Windows ran the same mode with good ClearType, and 240 Hz (23.8 Gb/s, uncompressed) looks the same to the user as 320 Hz. Ruled out.
 4. **Bench housekeeping**: `linux-bench/render.py` and `view.py` default to `/usr/bin/chromium`, which no longer exists. Set `CHROME=/opt/brave-origin-bin/brave` and open the URL over CDP (Experiment 8). A fresh Brave profile opens `chrome://brave-origin-startup/` first; close it over CDP.
+
+## Experiment 11 (2026-11-30): size-aware darkening from font files alone
+
+Goal: darkening that shrinks with size in Chromium, without rebuilding it. Brave Origin (Chromium 158 Fontations), isolated `FONTCONFIG_FILE`, `env -u LD_PRELOAD`, probe copies of Inter 4.1 Regular, 9-48px, `#d7dadc` on `#1a1a1b` and `#111` on `#fff`. Headless renders over CDP plus real windows on DP-1 captured with `grim`.
+
+### Synthetic bold hijack (dead: blurs horizontal edges)
+
+Blink adds synthetic bold to a system font when `requested weight > 200 + face weight`, and Skia's Fontations backend draws it as a stroke of `size * r(size)`, `r` 1/24 em at 9px to 1/32 em at 36px+ (`useStrokeForFakeBold()`). Probe: outlines thinned by `t` em (FreeType `EmboldenXY`, negative strength, segment-length clamp), OS/2 `usWeightClass` 150.
+
+1. Synthetic bold triggers from the OS/2 weight only. A fontconfig `<match target="scan">` weight edit does nothing. Text widths stay identical (canvas `measureText`).
+2. Ink tapers as intended with `t = 1/32`: `+14%` at 14px, `+12%` at 20px, `0.96-0.98x` at 36/48px. The browser UI (Views, "Adwaita Sans" mapped to the probe) also gets the synthetic bold: tab title ink `0.96x`, same at 8x.
+3. **But the stroke is applied after hinting**, so every horizontal edge moves `size * r / 2` off the pixel grid the autohinter snapped it to (0.28px at 14px, ~0.5px at 32px). The 36px H crossbar goes from 3 solid rows to gray/solid/solid/gray; `hS` 0.75 -> 0.55 at 36px, 0.69 -> 0.60 at 14px. With hinting off for the face, `hS` is 0.68 at 36px (stock unhinted 0.68), still visibly softer than stock `slight`. The user saw both as blurry, clearest at 32px. Nothing in the font controls where the stroke lands.
+
+### Explicit variations on a system font (dead)
+
+`font-variation-settings: "wght" 800` and `"opsz" 32` on an installed InterVariable copy render pixel-identical to `normal`. The same file as an `@font-face` web font honors both and also gets auto `opsz` (ink `0.91x` at 32px). So darkening that happens before hinting, which is what FreeType does and what keeps edges snapped, can only reach Chromium through web fonts.
