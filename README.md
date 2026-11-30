@@ -82,7 +82,7 @@ a new terminal window for terminal fonts.
 | lcdfilter | colour filter for subpixel text. Chromium ignores it |
 | small_bold | fake bold for text smaller than 14 pixels, made by fontconfig. GTK apps use it; Chromium and Qt ignore it |
 | darkening | makes Inter thicker the way macOS does it, from 0 to 1. It thickens every size equally; leave it at 0.00 and use size-aware darkening instead |
-| hint_darkening | widens Inter's hinted stems below 20px and fades back to stock by 20px, using the font's own hinting (`off`, `light`, `medium`, `strong`; default `medium`). It darkens both vertical stems (`l`, `I`, `H`) and horizontal strokes/curves. It needs `ui_weight` 400, since heavier instances lose the bytecode, and Chromium must run the font's hints below 20px, which fontlab arranges |
+| hint_darkening | widens Inter's hinted stems below 20px and fades back to stock by 20px, using the font's own hinting (`off`, `light`, `medium`, `strong`; default `medium`). It widens stems and curve sides in x (`l`, `I`, `H`, the sides of `o`, `s`); horizontal strokes stay stock, because thickening them thins the middle of `s`, `a`, `S`. It needs `ui_weight` 400, since heavier instances lose the bytecode, and Chromium must run the font's hints below 20px, which fontlab arranges |
 | ui_weight | weight of Inter, from 400 (normal) to 500 |
 | mono_weight | weight of JetBrains Mono |
 | web_fonts | the font web pages get when they ask for `sans-serif` or Arial: system, inter or windows |

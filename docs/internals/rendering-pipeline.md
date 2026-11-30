@@ -61,12 +61,12 @@ From Skia `src/ports/SkTypeface_fontations.cpp`:
 
 ### Size-aware darkening via the font's `prep` and glyph programs
 
-`builders/darken.py` `hint_darkening()` adds a ppem taper on both axes (Experiment 12):
+`builders/darken.py` `hint_darkening()` can add a ppem taper on both axes (Experiment 12). fontlab ships x only: every `hint_darkening` level has y slope 0.
 
-- **y-axis (horizontal strokes and curves)**: ttfautohint stores the y-axis widths in `cvt` entries that compile to small positive values (40–300 font units) and scales them to pixels in `prep`. The appended code adds `max(0, (20 - ppem)) * slope` in 26.6 pixels to every such entry before the glyph programs run. It fades linearly to zero at 20ppem, so 12px gets 0.5px extra, 16px 0.25px, and 20px+ none.
+- **y-axis (horizontal strokes and curves)**: ttfautohint stores the y-axis widths in `cvt` entries that compile to small positive values (40–300 font units) and scales them to pixels in `prep`. The appended code adds `max(0, (20 - ppem)) * slope` in 26.6 pixels to every such entry before the glyph programs run. It fades linearly to zero at 20ppem, so 12px gets 0.5px extra, 16px 0.25px, and 20px+ none. **Not used**: the thicker hinted top and bottom arcs squeeze the unhinted middle stroke of `s`, `a`, `S`, `e` into a faint two-row smear at 13–14px, which reads as thin curves.
 - **x-axis (vertical stems)**: ttfautohint does not hint x and its recorder explicitly drops x edges, so the font gets a post-hint glyph-program shift instead. `INSTCTRL` selector 3 with `L=4` signs the native ClearType waiver (`backward_compatibility = 0`); `SVTCA[x]`, `SZP2 1`, and `SHPIX` (point then amount) then move each point by `max(0, (20 - ppem)) * x_slope` 1/64 px scaled by the **x component of its embolden normal**. Straight stem edges get the full shift; curve tops and diagonals move less, so `S`, `s` and `a` keep an even stroke instead of a thin spine. Through 13ppem the shift is capped at `8/64 px` per side, because `strong` otherwise crowds tight UI text. It runs after the font's own hints, so y grid fit is unchanged; x edges were not grid-snapped at `slight`/`medium` anyway.
 - Both tapers use the same 20ppem cutoff. Chromium needs `hinting=medium` below 20px to use Skrifa's interpreter; `slight` forces the autohinter and ignores all bytecode. Above 20px the rule keeps the user's `chromium_hinting`. The rule is only emitted when `fonts.plan()` gave Inter a real hint build: the package installed, `hint_darkening` on, `darkening=0`, and `ui_weight=400` (heavier instances lose the bytecode).
-- The result is a real size-aware darkener on a 109 PPI display: `medium` measures +22.6% ink at 12px, +14.2% at 14px, +8.7% at 16px, +3.7% at 18px, and exactly stock at 20px+. The 13px hinting cliff remains (stock 13px is already bolder than 12/14).
+- x-only levels are `light`=1, `medium`=2, `strong`=3. `medium` measures +17.9% ink at 12px, +14.7% at 13px, +23.1% at 14px, +17.3% at 15px, +13.1% at 16px, and exactly stock at 20px+. The 13px hinting cliff remains (stock 13px is already bolder than 12/14).
 
 ## Display density limits (109 PPI vs. HiDPI)
 

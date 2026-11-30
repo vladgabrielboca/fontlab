@@ -216,7 +216,7 @@ class FontsTest(TempHome):
         on = next(fs for fs in fonts.plan(dict(DEFAULTS)) if fs.family.id == "inter")
         off = next(fs for fs in fonts.plan(dict(DEFAULTS, hint_darkening="off")) if fs.family.id == "inter")
         heavy = next(fs for fs in fonts.plan(dict(DEFAULTS, ui_weight="450")) if fs.family.id == "inter")
-        self.assertGreater(on.hint, 0)
+        self.assertEqual(on.hint, 0)                            # y taper thins s/a curves
         self.assertGreater(on.hint_x, 0)
         self.assertEqual(off.hint, 0)
         self.assertEqual(off.hint_x, 0)
@@ -227,7 +227,7 @@ class FontsTest(TempHome):
     def test_hint_job_carries_both_axes(self) -> None:
         fonts.install(dict(DEFAULTS, hint_darkening="medium"))
         job = {Path(j["out"]).name: j for j in self.builds[0]}["Inter-Regular.ttf"]
-        self.assertEqual(job["hint"], [4, 1])
+        self.assertEqual(job["hint"], [0, 2])
 
     def test_hint_built_only_with_a_real_inter_build(self) -> None:
         self.assertTrue(fonts.hint_built(fonts.plan(dict(DEFAULTS))))

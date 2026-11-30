@@ -302,6 +302,15 @@ The 13px jump is the same hinting cliff as the y taper (stock 13px is already bo
 
 Cost: Inter-Regular grows from 412KB to 673KB (one `SHPIX` per affected point, plus the per-point weight and `MUL`). Acceptable for a desktop font; `medium` x-slope is 1, `strong` 2, `light` 1.
 
+### Thin curves on `s`, `a`, `S`: the y taper, dropped (2026-11-30 evening)
+
+User report on a real Brave window at `medium` and `strong`: the curved middle of `a`, `s`, `S` looks slimmer than the rest of the letter (URL bar, GitHub 14px description, 16px semibold title). Isolated CDP captures (Brave Origin headless with `--disable-extensions`, `env -u LD_PRELOAD`, private `FONTCONFIG_FILE` with only the test font dir and `hintmedium`, `#c9d1d9` on `#0d1117`), builds from `Inter-Regular`/`Inter-SemiBold` at HEAD `2fa4756`: `stock`, `y4` (prep only), `x1`, `medium` (y4+x1), `light` (y2+x1), `x2`, `x3`.
+
+- Alpha dumps of `ss` at 13/14px: with any y taper, the top and bottom arcs gain a full bright row and the unhinted spine of `s` drops from one solid row (`#%#=` / `:#@+`) to a faint two-row smear (`++.` / `:*+`). `x1`/`x2`/`x3` keep the spine solid. The y taper is the cause; the two x-only fixes before this (`b0ca919` normal scaling, `2fa4756` 13ppem cap) could not change it.
+- Ink vs stock (12/13/14/15/16px): `y4` +11.6/+6.4/+6.2/+6.0/+4.4%, `x1` +17.9/+12.9/+11.8/+8.5/+6.4%, `x2` +17.9/+14.7/+23.1/+17.3/+13.1%, `x3` +17.9/+14.7/+34.1/+25.6/+19.8%, old `medium` (y4+x1) +29.3/+19.2/+17.9/+14.6/+10.8%. At 12–13px x2/x3 equal x1 (the 8/64 px cap).
+- Shipped: y slope 0 at every level, x `light`=1, `medium`=2, `strong`=3. `x2` gives about the old `medium` ink at 14–16px without the thin spine.
+- Bench note: `brave --headless=new --screenshot` hangs on this machine (extensions load, no capture); drive it over CDP (`--remote-debugging-port`, `Page.captureScreenshot`) instead.
+
 ### Ruled out this run
 
 | Hypothesis | Measured outcome |

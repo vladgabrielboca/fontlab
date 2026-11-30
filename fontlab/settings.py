@@ -20,9 +20,12 @@ WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight 
 # vertical edge by 0.125 px per side (0.25 px total), scaled by the local normal's x
 # component. At 16 ppem those maxima are 0.25 px and 0.125 px total.
 # x is capped at 8/64 px per side at 13 ppem and below, so `strong` does not crowd tight
-# browser UI text; light and medium share x=1.
-HINT_DARKENING = {"off": 0, "light": 2, "medium": 4, "strong": 5}
-HINT_X_DARKENING = {"off": 0, "light": 1, "medium": 1, "strong": 2}
+# browser UI text.
+# y is 0 at every level: thickening the hinted top and bottom arcs squeezes the unhinted
+# middle stroke of s, a, S, e into a faint two-row smear at 13-14 px (Experiment 12).
+# The prep taper stays in builders/darken.py but is not used.
+HINT_DARKENING = {"off": 0, "light": 0, "medium": 0, "strong": 0}
+HINT_X_DARKENING = {"off": 0, "light": 1, "medium": 2, "strong": 3}
 HINT_DARKENING_MAX_PPEM = 20
 
 
@@ -86,8 +89,8 @@ SETTINGS: tuple[Setting, ...] = (
             "Thickens every size equally; use size-aware darkening below instead.",
             "every app using Inter"),
     Setting("hint_darkening", "Fonts", "Size-aware darkening", tuple(HINT_DARKENING), "medium",
-            "Widens hinted vertical stems and horizontal strokes of small text, then fades "
-            "back to the stock width by 20px. Needs UI font weight 400. Set the outline "
+            "Widens the vertical stems and curve sides of small text, then fades back to "
+            "the stock width by 20px. Needs UI font weight 400. Set the outline "
             "darkening above to 0.00; it drops the hinting this needs.",
             "Chromium below 20px; native apps at medium/full hinting",
             active_when=(("darkening", ("0.00",)), ("ui_weight", ("400",)))),
