@@ -124,8 +124,10 @@ def _x_taper(font, slope, max_ppem, threshold):
     interpreter is in backward-compatibility mode. A glyph program can opt out with
     `INSTCTRL` selector 3 (`L=4`), which is the native ClearType waiver; after that
     `SHPIX` moves x points too. We append that waiver and a ppem-tapered shift to each
-    simple glyph's existing program, so horizontal edges keep the y grid fit and the
-    stems widen by `max(0, (max_ppem - ppem)) * slope` 1/64 px on each side.
+    simple glyph's existing program, so horizontal edges keep the y grid fit. Each point
+    moves by `max(0, (max_ppem - ppem)) * slope` 1/64 px times the x component of its
+    embolden normal, so straight stems get the full amount while curve tops and diagonals
+    move less and keep an even stroke.
     """
     glyf = font["glyf"]
     for name in font.getGlyphOrder():
@@ -139,18 +141,18 @@ def _x_taper(font, slope, max_ppem, threshold):
             contours.append(pts[start:end + 1])
             start = end + 1
         outer_cw = sum(signed_area(c) for c in contours) < 0
-        plus, minus, offset = [], [], 0
+        items, offset = [], 0
         for c in contours:
-            moved = embolden_contour(c, outer_cw, 1.0, 0.0)
+            # Use the x component of the normal, not its sign: curve tops and diagonals
+            # get a smaller shift, so S/s/a keep an even stroke instead of a thin spine.
+            moved = embolden_contour(c, outer_cw, 1.0, 1.0)
             for i, (old, new) in enumerate(zip(c, moved)):
                 dx = new[0] - old[0]
-                point = offset + i
-                if dx > threshold:
-                    plus.append(point)
-                elif dx < -threshold:
-                    minus.append(point)
+                if abs(dx) > threshold:
+                    weight = max(-64, min(64, round(dx * 64)))
+                    items.append((offset + i, weight))
             offset += len(c)
-        if not plus and not minus:
+        if not items:
             continue
         asm = g.program.getAssembly() if hasattr(g, "program") else []
         asm += [
@@ -162,12 +164,10 @@ def _x_taper(font, slope, max_ppem, threshold):
             "PUSHB[ ]\t/* 2 values pushed */", "4", "3", "INSTCTRL[ ]",
             "SVTCA[1]",
         ]
-        # Keep the amount at the bottom of the stack; DUP/SWAP feed each SHPIX
-        # (point then amount) and leave the amount for the next point.
-        for point in plus:
-            asm += ["DUP[ ]", *_pushw(point), "SWAP[ ]", "SHPIX[ ]"]
-        for point in minus:
-            asm += ["DUP[ ]", "NEG[ ]", *_pushw(point), "SWAP[ ]", "SHPIX[ ]"]
+        # The ppem amount stays at the bottom; each point scales it by its normal's x
+        # component (weight/64), then SHPIX takes point then amount.
+        for point, weight in items:
+            asm += ["DUP[ ]", *_pushw(weight), "MUL[ ]", *_pushw(point), "SWAP[ ]", "SHPIX[ ]"]
         asm += ["EIF[ ]", "POP[ ]"]
         program = Program()
         program.fromAssembly(asm)
@@ -185,9 +185,10 @@ def hint_darkening(font, slope, x_slope=0, max_ppem=20, lo=40, hi=300, limit=300
 
     `slope` widens horizontal strokes and curves by changing the CVT width entries that
     `prep` scales. `x_slope` widens vertical stems by shifting their hinted outline points
-    in x after the glyph program. Both fade linearly to zero at `max_ppem`. Chromium's
-    `slight` hinting forces Skrifa's autohinter and ignores bytecode, so chromium.py also
-    switches Inter to `medium` below `max_ppem`.
+    in x after the glyph program, scaled by the x component of each point's normal. Both
+    fade linearly to zero at `max_ppem`. Chromium's `slight` hinting forces Skrifa's
+    autohinter and ignores bytecode, so chromium.py also switches Inter to `medium` below
+    `max_ppem`.
     """
     if slope > 0:
         _prep_taper(font, slope, max_ppem, lo, hi, limit)

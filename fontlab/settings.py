@@ -16,8 +16,9 @@ HINT_STYLES = ("none", "slight", "medium", "full")
 WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight above 400
 # Extra stem width in 1/64 px per ppem below HINT_DARKENING_MAX_PPEM, appended to
 # `prep` (y: horizontal strokes, curves) and to glyph programs (x: vertical stems) by
-# builders/darken.py. At 12 ppem, y=4 adds 0.5 px total to a CVT width and x=1 shifts
-# each side by 0.125 px (0.25 px total); at 16 ppem those are 0.25 px and 0.125 px total.
+# builders/darken.py. At 12 ppem, y=4 adds 0.5 px total to a CVT width; x=1 shifts a fully
+# vertical edge by 0.125 px per side (0.25 px total), scaled by the local normal's x
+# component. At 16 ppem those maxima are 0.25 px and 0.125 px total.
 # light and medium share x=1: light is still lighter because its y slope is halved.
 HINT_DARKENING = {"off": 0, "light": 2, "medium": 4, "strong": 5}
 HINT_X_DARKENING = {"off": 0, "light": 1, "medium": 1, "strong": 2}

@@ -285,18 +285,20 @@ The working lever is a **post-hint shift in each glyph program**:
 
 1. `SHPIX` is ignored in backward-compatibility mode because `Move_Zp2_Point()` skips x when `backward_compatibility` is set. A glyph program can sign the native ClearType waiver with `INSTCTRL` selector 3 and `L=4` (`PUSHB 4 3 INSTCTRL`); FreeType and Skrifa then set `backward_compatibility = 0` for that glyph.
 2. `SHPIX` takes **point then amount**, not amount then point. `SVTCA[x]` selects the x axis, `SZP2 1` selects the glyph zone.
-3. For each simple glyph, `FT_Outline_EmboldenXY` with `xs=1, ys=0` gives the sign of the x offset at each point. The appended program computes `max(0, (20-ppem)) * x_slope` in 1/64 px, stores it, and `SHPIX`es the positive points by `+delta` and the negative points by `-delta`. It runs after the original hints, so y grid fit is untouched; x edges were never grid-snapped at `slight`/`medium` anyway.
+3. For each simple glyph, `FT_Outline_EmboldenXY` with `xs=1, ys=1` gives the **x component of the normal** at each point, not just its sign. The appended program computes `max(0, (20-ppem)) * x_slope` in 1/64 px and scales it per point by `round(dx*64)` (`MUL`, then `SHPIX` point/amount). Straight stems get the full amount; curve tops and diagonals move less.
 
-x-only, slope 1, both sides (ink relative to stock):
+   The first sign-only version (`dx>0`/`dx<0` each moved by the full delta) made `S`, `s` and `a` uneven: their diagonal spines were shifted horizontally while the curve tops were not, so the stroke looked thin against the widened straight stems. The user saw exactly that at `strong`. Scaling by `dx` keeps the curve's normal thickness even; total ink stayed the same (medium: +14.2% at 14px vs +13.6% for sign-only) while the shape stopped looking pinched.
 
-| | 12px | 13px | 14px | 16px | 20px+ |
-|---|---:|---:|---:|---:|---:|
-| x only | +13.4% | +29.3% | +8.8% | +4.9% | 0% |
-| y4 + x1 (shipped `medium`) | +21.9% | +35.3% | +13.6% | +8.2% | 0% |
+`medium` (`y=4, x=1`) and `strong` (`y=5, x=2`) ink relative to stock:
 
-The 13px jump is the same hinting cliff as the y taper (stock 13px is already bolder than 12/14); it is not an extra discontinuity. The combined font at 11/18/20/24/32 measures +27% / +3.3% / 0 / 0 / 0. A real 1100x750 Brave window on DP-1 showed the 13/14/16px body text clearly darker and the 20px+ paragraph unchanged. It is intentionally post-hint, so the x edges are not snapped; the result is a heavier, still crisp stem, not the 3-column halo of the old outline dilation.
+| | 11px | 12px | 13px | 14px | 16px | 18px | 20px+ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `medium` | +27.8% | +22.6% | +35.8% | +14.2% | +8.7% | +3.7% | 0% |
+| `strong` | +45.7% | +38.7% | +44.4% | +23.9% | +14.6% | +6.3% | 0% |
 
-Cost: Inter-Regular grows from 412KB to 560KB (one `SHPIX` per affected point, repeated `PUSHB`/`RS`). Acceptable for a desktop font; `medium` x-slope is 1, `strong` 2, `light` 1.
+The 13px jump is the same hinting cliff as the y taper (stock 13px is already bolder than 12/14); it is not an extra discontinuity. A real 1100x750 Brave window on DP-1 showed the 13/14/16px body text clearly darker and the 20px+ paragraph unchanged. It is intentionally post-hint, so the x edges are not snapped; the result is a heavier, still crisp stem, not the 3-column halo of the old outline dilation.
+
+Cost: Inter-Regular grows from 412KB to 673KB (one `SHPIX` per affected point, plus the per-point weight and `MUL`). Acceptable for a desktop font; `medium` x-slope is 1, `strong` 2, `light` 1.
 
 ### Ruled out this run
 

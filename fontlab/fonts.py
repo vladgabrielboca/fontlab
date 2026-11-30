@@ -32,8 +32,8 @@ DARKEN_X_EM = 0.0121
 DARKEN_Y_EM = 0.0121 * 1.25
 KEEP_BUILDS = 32
 # Bump when builders/ change their output, so cached builds are made again.
-# 5: hint darkening also shifts x stems in glyph programs.
-BUILDER_VERSION = 5
+# 6: x hint darkening is scaled by the normal's x component (even S/s/a curves).
+BUILDER_VERSION = 6
 MARKER = ".fontlab-key"
 
 
