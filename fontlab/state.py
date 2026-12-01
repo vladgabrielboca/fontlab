@@ -17,7 +17,8 @@ State = dict[str, str]
 
 # Settings that no longer exist. Old state files and presets still load; the key is dropped.
 # 2026-11-28: the session shim is always on with the shim; the SF package was dropped.
-REMOVED = {"session_shim", "sf_weight"}
+# 2026-12-01: static outline `darkening` and `hint_darkening` replaced by `chromium_darkening`.
+REMOVED = {"session_shim", "sf_weight", "darkening", "hint_darkening"}
 # web_fonts choices whose packages were dropped (2026-11-28): the distro decides again.
 REMOVED_WEB_FONTS = {"ubuntu", "sf"}
 

@@ -7,9 +7,9 @@ login from before the shim was installed), so it gets the text flags and private
 The comparison window shows a saved preset without applying it. It starts the browser
 (chromium, or the first other one in chromium.BROWSERS) with its own fontconfig file:
 the preset's render rules and font files, the user's other fontconfig files, fontlab's
-installed fonts hidden. When the
-preset changes contrast or gamma, the shim reads the preset's values instead.
-FreeType darkening and gsettings are left out: neither changes web page text.
+installed fonts hidden, plus an isolated GLib keyfile so GTK/Chromium reads the preset's
+antialiasing and hinting. When the preset changes Chromium text flags or hooks, the shim
+reads the preset's values instead. FreeType darkening is left out: Chromium uses Fontations.
 
 Each window has its own profile under ~/.cache/fontlab/preview, so it never touches the
 main browser session and the two windows are separate Chromium processes.
@@ -54,7 +54,7 @@ def page(state: State, label: str = "current settings") -> str:
 
 def compare_setup(state: State) -> dict[str, str]:
     """Files for showing `state` without applying it: the browser's environment.
-    Builds darkened fonts if the cache does not have them, so it can take a while."""
+    Builds weighted fonts if the cache does not have them, so it can take a while."""
     ctx = Context.detect()
     state, _ = ctx.effective(state)
     d = paths.P.preview_dir / "compare"
@@ -83,11 +83,26 @@ def compare_setup(state: State) -> dict[str, str]:
     user.append(p.fontconfig_dir.parent / "fonts.conf")
     conf = d / "fonts.conf"
     write_if_changed(conf, chromium.private_fonts_conf(
-        chromium.hint_rule(state, fonts.hint_built(sets)) + chromium.system_ui_rule(state),
+        chromium.hint_rule(state) + chromium.system_ui_rule(state),
         windows=windows, user_confs=user, preview_fonts=font_dir))
     env = dict(os.environ, FONTCONFIG_FILE=str(conf))
     subprocess.run(["fc-cache", str(font_dir)], env=env, check=False,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # Isolate gsettings via GLib's keyfile backend so Chromium reads the preset's
+    # antialiasing/rgba/hinting instead of the live desktop's dconf (Experiment 13).
+    xdg = d / "xdg"
+    keyfile = xdg / "glib-2.0/settings/keyfile"
+    keyfile.parent.mkdir(parents=True, exist_ok=True)
+    aa = "grayscale" if state["antialias"] == "grayscale" else "rgba"
+    order = state["antialias"] if state["antialias"] in ("rgb", "bgr") else "rgb"
+    keyfile.write_text(f"[org/gnome/desktop/interface]\n"
+                       f"font-antialiasing='{aa}'\n"
+                       f"font-rgba-order='{order}'\n"
+                       f"font-hinting='{state['chromium_hinting']}'\n")
+    env["GSETTINGS_BACKEND"] = "keyfile"
+    env["XDG_CONFIG_HOME"] = str(xdg)
+    env["GTK_USE_PORTAL"] = "0"
 
     for key in ("LD_PRELOAD", "FONTLAB_TEXT_CONF"):
         env.pop(key, None)

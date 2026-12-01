@@ -6,8 +6,8 @@ A package fills ~/.local/share/fontlab/sources/<id>/ and writes manifest.json th
     variable/   variable fonts that heavier Regular/Italic faces are made from
     fonts/      flat font folder (Windows fonts)
 
-Packages only fetch stock files. fonts.py builds the chosen weight and darkening from
-them when settings are applied, and caches the result.
+Packages only fetch stock files. fonts.py builds the chosen weight from them when
+settings are applied, and caches the result.
 Installs build into a stage folder and swap it in at the end, so a failed install
 leaves the previous one untouched.
 """
@@ -95,7 +95,6 @@ class Package:
     # How fonts.py installs the files into ~/.local/share/fonts/fontlab:
     installs: bool = True               # False: not a desktop font (Windows fonts, Chromium only)
     weight_key: str | None = None       # setting that picks the weight; None = always 400
-    darkens: bool = False               # gets the `darkening` setting (TrueType outlines only)
     VARIABLE: tuple[str, ...] = ()      # files in variable/ that heavier weights are made from
 
     def install_sources(self) -> list[Source]:
@@ -170,7 +169,7 @@ class Package:
 
 class Inter(Package):
     id, name = "inter", "Inter"
-    weight_key, darkens = "ui_weight", True
+    weight_key = "ui_weight"
     summary = "UI and web font, with heavier weights. Downloaded from github.com/rsms/inter."
     VERSION = "4.1"
     URL = f"https://github.com/rsms/inter/releases/download/v{VERSION}/Inter-{VERSION}.zip"
@@ -255,7 +254,7 @@ class GoogleSansFlex(Package):
     def build(self, stage, work, progress, folder):
         # One variable font, shipped as is. Its named instances match Google's web font,
         # so a fresh load (local copy) and an in-page load (web font) look the same.
-        # Weight and darkening are left out on purpose: Google's web font is always stock.
+        # Weight is left out on purpose: Google's web font is always stock.
         (stage / "400").mkdir()
         fetch(self.URL, stage / "400" / self.FONT, progress, self.SHA256)
         fetch(self.OFL_URL, stage / "OFL.txt", progress, self.OFL_SHA256)
@@ -301,5 +300,5 @@ BY_ID: dict[str, Package] = {p.id: p for p in PACKAGES}
 
 
 def unlocking(key: str) -> list[Package]:
-    """Packages that give a setting something to act on (weights, darkening)."""
-    return [p for p in PACKAGES if p.weight_key == key or (key in ("darkening", "hint_darkening") and p.darkens)]
+    """Packages that give a setting something to act on (weights)."""
+    return [p for p in PACKAGES if p.weight_key == key]

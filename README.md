@@ -73,24 +73,24 @@ a new terminal window for terminal fonts.
 
 ## Settings
 
-| setting | what it does |
-|---|---|
-| antialias | `grayscale`, or `rgb`/`bgr` for subpixel text |
-| hinting | how hard letters snap to the pixel grid, for GTK, Qt, terminals, Firefox and the rest of the desktop: none, slight, medium, full. `full` is what Windows does and is crisper with any font that carries hints, but Chromium wants the opposite, so it has its own setting |
-| chromium_hinting | the same for Chromium and Electron apps, code blocks included. Default `slight`: Chromium keeps subpixel spacing, while `full` runs the font's own hints and lands glyphs where Windows does not. Writes nothing when `hinting` and `mono_hinting` equal it |
-| mono_hinting | the same, for monospace fonts in your terminal and editor |
-| lcdfilter | colour filter for subpixel text. Chromium ignores it |
-| small_bold | fake bold for text smaller than 14 pixels, made by fontconfig. GTK apps use it; Chromium and Qt ignore it |
-| darkening | makes Inter thicker the way macOS does it, from 0 to 1. It thickens every size equally; leave it at 0.00 and use size-aware darkening instead |
-| hint_darkening | widens Inter's hinted stems below 20px and fades back to stock by 20px, using the font's own hinting (`off`, `light`, `medium`, `strong`; default `medium`). It widens stems and curve sides in x (`l`, `I`, `H`, the sides of `o`, `s`); horizontal strokes stay stock, because thickening them thins the middle of `s`, `a`, `S`. It needs `ui_weight` 400, since heavier instances lose the bytecode, and Chromium must run the font's hints below 20px, which fontlab arranges |
-| ui_weight | weight of Inter, from 400 (normal) to 500 |
-| mono_weight | weight of JetBrains Mono |
-| web_fonts | the font web pages get when they ask for `sans-serif` or Arial: system, inter or windows |
-| vencord_fonts | `on` (default) makes Vesktop and other Vencord clients use your `sans-serif` and `monospace` instead of Discord's own font, gg sans, so the settings above reach Discord. `off` removes it. Restart the client after changing it |
-| contrast, gamma | text contrast and gamma in every Chromium and Electron app. Higher gamma makes light text on dark backgrounds heavier. The defaults, 0.2 and 1.2, are Chromium's own values |
-| chromium_lcd_filter | `box` swaps Skia's subpixel filter in Chromium and Electron apps for a 1-pixel filter like Windows ClearType, so subpixel text is sharper. Works only with `antialias` `rgb` or `bgr`. The shim patches the filter in each app's memory at start, and stays loaded in the app's child processes; restart the app. `stock` (default) leaves it alone |
-| freetype_darkening | FreeType's own darkening for GTK and Qt apps: `off`, `cff`, `all`, or `strong`. `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values, which keep the darkening on for bigger text. It needs sudo and a new login. The default, `keep`, leaves your system alone |
-| qt_no_synth_bold | sets `QT_NO_SYNTHESIZED_BOLD=1`, for Qt versions that draw bold variable fonts too heavy. Same sudo and login rules as above |
+| setting | label | what it does |
+|---|---|---|
+| `antialias` | Antialiasing | `grayscale`, or `rgb`/`bgr` for subpixel text |
+| `hinting` | Desktop hinting | how hard letters snap to the pixel grid in GTK, Qt, terminals and Firefox (`none`, `slight`, `medium`, `full`). Chromium uses `chromium_hinting` instead |
+| `mono_hinting` | Monospace hinting | the same, for monospace fonts in terminals and editors |
+| `lcdfilter` | Desktop LCD filter | subpixel fringe filter for native FreeType apps (`default`, `light`, `legacy`, `none`). Chromium ignores it |
+| `small_bold` | GTK fake bold (<14px) | fontconfig synthetic bold for text smaller than 14px. GTK/Pango apps use it; Chromium and Qt ignore it |
+| `ui_weight` | Inter weight | static weight built for Inter Regular and Italic, from `400` (stock) to `500` |
+| `mono_weight` | JetBrains Mono weight | static weight built for JetBrains Mono Regular and Italic |
+| `web_fonts` | Default sans/web font | what `sans-serif`, `system-ui`, Arial and Segoe UI resolve to: `system`, `inter` or `windows` (Windows 11 fonts in Chromium, Inter elsewhere) |
+| `vencord_fonts` | Discord font (Vencord) | `on` (default) replaces Discord's `gg sans` with your `sans-serif` and `monospace` in Vesktop/Vencord/Equibop. Restart the client after changing it |
+| `chromium_hinting` | Chromium hinting | grid fitting inside Chromium and Electron (`none`, `slight`, `medium`, `full`; default `slight`). `none` matches Windows DirectWrite's smooth 2D antialiasing on Inter and web fonts; `slight` snaps horizontal strokes vertically |
+| `chromium_lcd_filter` | Subpixel filter (RGB) | patches Skia's RGB subpixel filter in Chromium and Electron memory (`stock`, `box`, `ft-default`, `cleartype`). Works only with `antialias` `rgb` or `bgr` |
+| `contrast`, `gamma` | Contrast / Gamma (all text) | Skia `--text-contrast` and `--text-gamma` for both RGB and grayscale text in Chromium and Electron. Higher gamma makes light text on dark backgrounds heavier. Defaults `0.2` and `1.2` match stock Linux Chromium |
+| `chromium_gray_gamma`, `chromium_gray_contrast` | Grayscale-only gamma / contrast | separate Skia gamma and contrast LUT applied **only** to grayscale (`kA8`) text in Chromium and Electron (Electron apps and composited dark web layers), leaving RGB subpixel text untouched. Default `match` follows `gamma`/`contrast` |
+| `chromium_darkening` | Small-text darkening | size-aware runtime stem darkening in Skia for **all** fonts in Chromium and Electron (`off`, `light`, `medium`, `strong`), including web fonts. Full at 12–14px, fading linearly to 0 by 28px. Avoid stacking with high `chromium_gray_gamma` |
+| `freetype_darkening` | FreeType stem darkening | FreeType's own darkening for GTK, Qt, terminals and Firefox (`keep`, `off`, `cff`, `all`, `strong`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values. Needs sudo (`!`) and a new login; `keep` leaves `/etc/environment` alone |
+| `qt_no_synth_bold` | Qt disable fake bold | sets `QT_NO_SYNTHESIZED_BOLD=1` for Qt versions that draw bold variable fonts too heavy. Same sudo and login rules as above |
 
 When `freetype_darkening` is `all` or `strong`, or `small_bold` is on, fontlab also turns
 hinting and fake bold off for icon fonts, so they don't get too bold, and hides Droid Sans
@@ -160,14 +160,10 @@ to delete those as well. `/etc/environment` stays as it is. To reset it first, r
 
 ## Credits
 
-The outline darkening code is a Python port of FreeType's `FT_Outline_EmboldenXY`. The
-size-aware `hint_darkening` instead appends a ppem taper to the font's `prep` (y-axis
-widths) and to each glyph program (x-axis points, with the native ClearType `INSTCTRL`
-waiver), so the hinter keeps horizontal edges on the pixel grid. The macOS strength values
-come from the Pathfinder project. The `strong` FreeType values, the icon font rules and the
-Droid Sans rule follow [lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by
-Rasmus Andersson, JetBrains Mono is by JetBrains and Google Sans Flex is by Google, all
-under the SIL Open Font License.
+The `strong` FreeType values, the icon font rules and the Droid Sans rule follow
+[lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by Rasmus Andersson,
+JetBrains Mono is by JetBrains and Google Sans Flex is by Google, all under the SIL Open
+Font License.
 
 ## License
 

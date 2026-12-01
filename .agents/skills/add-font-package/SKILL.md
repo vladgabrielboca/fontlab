@@ -18,7 +18,7 @@ Update every layer below so CLI, TUI, `apply()`, `preview.compare_setup()`, `ava
 
 2. **Package (`fontlab/packages.py`)**:
    - Subclass `Package` with `id`, `name`, `summary`, `optional`, and `license_note` if needed.
-   - Set how `fonts.py` installs it: `weight_key` (the setting that picks its weight), `darkens=True` only for TrueType (`glyf`) outlines (`darken.py` skips variable fonts and `CFF`), `installs=False` when it is not a desktop font (Windows fonts).
+   - Set how `fonts.py` installs it: `weight_key` (the setting that picks its weight) and `installs=False` when it is not a desktop font (Windows fonts).
    - Override `install_sources()` when it is not a plain download (imported from a folder with `ask=True`, detected folders). The TUI and CLI only render that list.
    - These attributes are the only place package-to-setting links live: `availability.needs()`, `unlocking()`, `unlocks()` (Fonts tab) and `fonts.families()` derive from them.
    - Pin downloads with SHA-256 hashes via `download.fetch(..., sha256)`.

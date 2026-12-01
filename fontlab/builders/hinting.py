@@ -1,7 +1,7 @@
 """TrueType hinting that no longer fits the outlines.
 
 TrueType instructions are written for one set of outlines: the CVT holds that design's
-stem widths, and glyph programs move its points. Once the outlines change (darkening,
+stem widths, and glyph programs move its points. Once the outlines change (e.g.
 a weight instance of a variable font without `cvar`), the old program can snap stems
 back to the old widths at hintstyle full. Dropping it leaves the outlines as built.
 """

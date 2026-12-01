@@ -36,14 +36,11 @@ class TempHome(unittest.TestCase):
         self._tmp.cleanup()
 
     def fake_builder(self, stdin: str) -> None:
-        """builders/run.py: "<weight> <name>" for a rebuilt face, "dark " in front when darkened."""
+        """builders/run.py: "<weight> <name>" for a rebuilt face."""
         jobs = [json.loads(line) for line in (stdin or "").splitlines()]
         for j in jobs:
-            text = f"{int(j['wght'])} {Path(j['src']).name}" if j.get("variable") else Path(j["src"]).read_text()
-            if j.get("instance_out"):
-                Path(j["instance_out"]).write_text(text)
-            Path(j["out"]).write_text(("dark " if j.get("darken") else "")
-                                      + ("hint " if j.get("hint") else "") + text)
+            text = f"{int(j['wght'])} {Path(j['src']).name}"
+            Path(j["out"]).write_text(text)
         self.builds.append(jobs)
 
     def fake_jbm_system(self) -> Path:
@@ -85,10 +82,9 @@ class SharedTablesTest(unittest.TestCase):
         from fontlab.availability import needs, unlocks
         from fontlab.packages import unlocking
         self.assertEqual([p.id for p in unlocking("ui_weight")], ["inter"])
-        self.assertEqual(needs(BY_KEY["darkening"]), ("inter",))
-        self.assertEqual(needs(BY_KEY["hint_darkening"]), ("inter",))
         self.assertEqual(needs(BY_KEY["mono_weight"]), ("jbm",))
         self.assertEqual(needs(BY_KEY["gamma"]), ("shim",))
+        self.assertEqual(needs(BY_KEY["chromium_darkening"]), ("shim",))
         self.assertEqual(unlocks(BY_ID["windows"]), ["web font windows"])
         self.assertEqual([p.id for p in fonts.families()][-1], "googlesans")  # windows is Chromium only
 
@@ -112,7 +108,7 @@ class StateTest(TempHome):
         self.assertEqual(statefile.load(), DEFAULTS)
 
     def test_normalize_numbers(self) -> None:
-        self.assertEqual(statefile.normalize("darkening", "0.5"), "0.50")
+        self.assertEqual(statefile.normalize("contrast", "1"), "1.0")
         self.assertEqual(statefile.normalize("gamma", "2"), "2.0")
 
     def test_rejects_bad_values(self) -> None:
@@ -123,14 +119,16 @@ class StateTest(TempHome):
 
     def test_removed_settings_are_dropped(self) -> None:
         f = paths.P.state_file
-        self.fake_font(f, 'session_shim = "on"\nsf_weight = "450"\nweb_fonts = "ubuntu"\ngamma = "1.3"\n')
+        self.fake_font(f, 'session_shim = "on"\nsf_weight = "450"\ndarkening = "0.35"\n'
+                          'hint_darkening = "medium"\nweb_fonts = "ubuntu"\ngamma = "1.3"\n')
         self.assertEqual(statefile.load(), dict(DEFAULTS, gamma="1.3"))
         statefile.save(statefile.load())
-        self.assertNotIn("session_shim", f.read_text())
-        self.assertNotIn("sf_weight", f.read_text())
+        saved = f.read_text()
+        for old in ("session_shim", "sf_weight", "darkening", "hint_darkening"):
+            self.assertNotIn(f"\n{old} =", saved)
 
     def test_presets(self) -> None:
-        st = dict(DEFAULTS, darkening="0.75")
+        st = dict(DEFAULTS, gamma="1.6")
         statefile.save_preset("mac-ish", st)
         self.assertEqual(statefile.list_presets(), ["mac-ish"])
         self.assertEqual(statefile.load_preset("mac-ish"), st)
@@ -162,14 +160,6 @@ class AvailabilityTest(TempHome):
         rgb = dict(st, antialias="rgb")
         self.assertIsNone(ctx.locks(rgb)["lcdfilter"])
         self.assertEqual(ctx.effective(rgb)[0]["lcdfilter"], "legacy")
-
-    def test_hint_darkening_needs_stock_weight(self) -> None:
-        self.fake_package("inter", ["Inter-Regular.ttf"], variable=False)
-        ctx = Context.detect()
-        st = dict(DEFAULTS, ui_weight="450")
-        self.assertIn("UI font weight", ctx.locks(st)["hint_darkening"])
-        self.assertEqual(ctx.effective(st)[0]["hint_darkening"], DEFAULTS["hint_darkening"])
-        self.assertIsNone(ctx.locks(dict(DEFAULTS))["hint_darkening"])
 
     def test_vencord_needs_a_client(self) -> None:
         self.assertIn("Vencord", Context.detect().setting_blocker(BY_KEY["vencord_fonts"]))
@@ -209,61 +199,26 @@ class FontsTest(TempHome):
         self.assertEqual([p.name for p in inter.sources], ["Inter-Bold.ttf"])
         self.assertEqual([f.base.name for f in inter.faces], ["Inter-Regular.ttf", "Inter-Italic.ttf"])
         self.assertEqual(inter.faces[0].axes, (("opsz", 14.0),))
-        stock = next(fs for fs in fonts.plan(dict(DEFAULTS, hint_darkening="off")) if fs.family.id == "inter")
+        stock = next(fs for fs in fonts.plan(dict(DEFAULTS)) if fs.family.id == "inter")
         self.assertEqual((len(stock.sources), stock.faces, stock.builds), (3, (), False))
 
-    def test_hint_darkening_builds_even_at_stock_weight(self) -> None:
-        on = next(fs for fs in fonts.plan(dict(DEFAULTS)) if fs.family.id == "inter")
-        off = next(fs for fs in fonts.plan(dict(DEFAULTS, hint_darkening="off")) if fs.family.id == "inter")
-        heavy = next(fs for fs in fonts.plan(dict(DEFAULTS, ui_weight="450")) if fs.family.id == "inter")
-        self.assertEqual(on.hint, 0)                            # y taper thins s/a curves
-        self.assertGreater(on.hint_x, 0)
-        self.assertEqual(off.hint, 0)
-        self.assertEqual(off.hint_x, 0)
-        self.assertEqual((heavy.hint, heavy.hint_x), (0, 0))   # instances drop bytecode
-        self.assertTrue(on.builds)
-        self.assertNotEqual(on.key, off.key)
-
-    def test_hint_job_carries_both_axes(self) -> None:
-        fonts.install(dict(DEFAULTS, hint_darkening="medium"))
-        job = {Path(j["out"]).name: j for j in self.builds[0]}["Inter-Regular.ttf"]
-        self.assertEqual(job["hint"], [0, 2])
-
-    def test_hint_built_only_with_a_real_inter_build(self) -> None:
-        self.assertTrue(fonts.hint_built(fonts.plan(dict(DEFAULTS))))
-        self.assertFalse(fonts.hint_built(fonts.plan(dict(DEFAULTS, hint_darkening="off"))))
-        self.assertFalse(fonts.hint_built(fonts.plan(dict(DEFAULTS, ui_weight="450"))))
-
     def test_one_builder_run_for_every_family(self) -> None:
-        fonts.install(dict(DEFAULTS, ui_weight="450", mono_weight="475", darkening="0.50"))
+        fonts.install(dict(DEFAULTS, ui_weight="450", mono_weight="475"))
         self.assertEqual(len(self.builds), 1)
         jobs = {Path(j["out"]).name: j for j in self.builds[0]}
-        self.assertEqual(sorted(jobs), ["Inter-Bold.ttf", "Inter-Italic.ttf", "Inter-Regular.ttf",
+        self.assertEqual(sorted(jobs), ["Inter-Italic.ttf", "Inter-Regular.ttf",
                                         "JetBrainsMonoNerdFont-Italic.ttf", "JetBrainsMonoNerdFont-Regular.ttf"])
         self.assertEqual(jobs["JetBrainsMonoNerdFont-Regular.ttf"]["method"], "graft")
-        self.assertIsNone(jobs["JetBrainsMonoNerdFont-Regular.ttf"].get("darken"))   # jbm is never darkened
-        self.assertEqual(self.installed("inter/Inter-Bold.ttf").read_text(), "dark 400 Inter-Bold.ttf")
-        self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "dark 450 Inter-Regular.ttf")
+        self.assertEqual(self.installed("inter/Inter-Bold.ttf").read_text(), "400 Inter-Bold.ttf")
+        self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "450 Inter-Regular.ttf")
 
     def test_builds_are_cached(self) -> None:
-        st = dict(DEFAULTS, ui_weight="450", hint_darkening="off")
+        st = dict(DEFAULTS, ui_weight="450")
         fonts.install(st)
-        fonts.install(dict(DEFAULTS, hint_darkening="off"))
+        fonts.install(dict(DEFAULTS))
         fonts.install(st)                                   # back to 450: cached, nothing built
         self.assertEqual(len(self.builds), 1)
         self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "450 Inter-Regular.ttf")
-
-    def test_darkening_change_only_darkens(self) -> None:
-        """The face instanced at a weight is cached before darkening, under its own key."""
-        st = dict(DEFAULTS, ui_weight="450", darkening="0.25")
-        fonts.install(st)
-        fonts.install(dict(st, darkening="0.50"))
-        self.assertEqual(len(self.builds), 2)
-        regular = {Path(j["out"]).name: j for j in self.builds[1]}["Inter-Regular.ttf"]
-        self.assertNotIn("variable", regular)               # instanced once, darkened twice
-        self.assertEqual(Path(regular["src"]).read_text(), "450 Inter-Regular.ttf")
-        self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "dark 450 Inter-Regular.ttf")
-        self.assertEqual(len([d for d in paths.P.builds_dir.iterdir() if d.name.startswith("inter-i-")]), 2)
 
     def test_missing_package_installs_nothing(self) -> None:
         fonts.install(dict(DEFAULTS))
@@ -278,7 +233,7 @@ class FontsTest(TempHome):
         self.assertIn(str(ttc), [g for fs in sets for g in fs.rejects])
 
     def test_install_replaces_whole_family(self) -> None:
-        st = dict(DEFAULTS, ui_weight="450", mono_weight="475", hint_darkening="off")
+        st = dict(DEFAULTS, ui_weight="450", mono_weight="475")
         changed, sets = fonts.install(st)
         self.assertTrue(changed)
         self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "450 Inter-Regular.ttf")
@@ -289,7 +244,7 @@ class FontsTest(TempHome):
                          "475 JetBrainsMonoNerdFont-Regular.ttf")
         self.assertFalse(fonts.install(st)[0])            # same state again: nothing to do
 
-        changed, sets = fonts.install(dict(DEFAULTS, hint_darkening="off"))  # back to stock
+        changed, sets = fonts.install(dict(DEFAULTS))     # back to stock
         self.assertTrue(changed)
         self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "400 Inter-Regular.ttf")
         self.assertEqual(list(self.installed("jbm").iterdir()), [])  # system font is the base: no files, no reject
@@ -320,12 +275,12 @@ class FontsTest(TempHome):
         self.assertFalse(fonts.install(dict(DEFAULTS))[0])
 
     def test_google_sans_stays_stock(self) -> None:
-        sets = fonts.plan(dict(DEFAULTS, ui_weight="450", darkening="0.50"))
+        sets = fonts.plan(dict(DEFAULTS, ui_weight="450"))
         gs = next(fs for fs in sets if fs.family.id == "googlesans")
-        self.assertEqual(gs.darken, 0.0)
+        self.assertEqual(gs.weight, "400")
         self.assertEqual([p.parent.name for p in gs.sources], ["400"])
         self.assertFalse(gs.empty)
-        self.assertEqual(next(fs for fs in sets if fs.family.id == "inter").darken, 0.5)
+        self.assertFalse(gs.builds)
 
     def test_reinstalled_package_is_reinstalled(self) -> None:
         fonts.install(dict(DEFAULTS))
@@ -430,7 +385,7 @@ class ChromiumTest(TempHome):
         return mock.patch.object(chromium, "gtk_ui_family", return_value=family)
 
     def test_system_ui_follows_web_fonts(self) -> None:
-        plain = dict(DEFAULTS, hint_darkening="off")
+        plain = dict(DEFAULTS)
         with self.ui_font("Adwaita Sans"):
             self.assertIsNone(chromium.fonts_conf(plain))                   # system: desktop decides
             xml = chromium.fonts_conf(dict(plain, web_fonts="inter"))
@@ -463,7 +418,7 @@ class ChromiumTest(TempHome):
 
     def test_chromium_hinting_can_differ(self) -> None:
         """FreeType wants full, Chromium wants slight; the second rule must win for Chromium only."""
-        plain = dict(DEFAULTS, hint_darkening="off")
+        plain = dict(DEFAULTS)
         self.assertEqual(chromium.hint_rule(plain), "")                # defaults agree: nothing to add
         full = dict(plain, hinting="full")                             # chromium_hinting stays slight
         self.assertIn("hintslight", chromium.hint_rule(full))
@@ -486,19 +441,6 @@ class ChromiumTest(TempHome):
         dark = chromium.hint_rule(dict(full, freetype_darkening="all"))
         self.assertLess(dark.index("hintslight"), dark.index("Font Awesome"))
         self.assertNotIn("Font Awesome", chromium.hint_rule(full))
-
-    def test_size_aware_darkening_rule(self) -> None:
-        """Below 20px Chromium runs Inter's hints; above it keeps the desktop's value."""
-        state = dict(DEFAULTS, hint_darkening="medium")
-        xml = chromium.hint_rule(state, inter_built=True)
-        self.assertIn("<string>Inter</string>", xml)
-        self.assertIn('<double>20</double>', xml)
-        self.assertIn("<const>hintmedium</const>", xml)
-        self.assertEqual(chromium.hint_rule(state), "")                 # no Inter build
-        self.assertEqual(chromium.hint_rule(dict(state, ui_weight="450"), inter_built=True), "")
-        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, hint_darkening="off"), inter_built=True), "")
-        # Outline darkening drops the bytecode, so it wins over hint darkening.
-        self.assertEqual(chromium.hint_rule(dict(DEFAULTS, darkening="0.25"), inter_built=True), "")
 
     def test_session_shim_env_drop_in(self) -> None:
         conf = paths.P.session_env_conf
@@ -560,7 +502,7 @@ class CompareTest(TempHome):
         self.fake_font(paths.P.shim)
         self.fake_font(paths.P.fontconfig_dir / "10-mine.conf")
         self.fake_font(paths.P.web_conf)
-        st = dict(DEFAULTS, ui_weight="450", web_fonts="inter", contrast="0.5", hint_darkening="off")
+        st = dict(DEFAULTS, ui_weight="450", web_fonts="inter", contrast="0.5")
         with mock.patch.object(preview.subprocess, "run"), \
                 mock.patch.object(chromium, "gtk_ui_family", return_value="Adwaita Sans"):
             env = preview.compare_setup(st)
@@ -578,6 +520,9 @@ class CompareTest(TempHome):
         self.assertNotIn("web-windows.conf", conf)
         self.assertIn("<string>Adwaita Sans</string>", conf)               # CSS system-ui -> Inter
         self.assertEqual(env["FONTCONFIG_FILE"], str(d / "fonts.conf"))
+        self.assertEqual(env["GSETTINGS_BACKEND"], "keyfile")
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(d / "xdg"))
+        self.assertIn("font-antialiasing='grayscale'", (d / "xdg/glib-2.0/settings/keyfile").read_text())
         self.assertIn("CONTRAST=0.5", Path(env["FONTLAB_TEXT_CONF"]).read_text())
         self.assertEqual(env["LD_PRELOAD"], str(paths.P.shim))
 
@@ -609,8 +554,7 @@ class ShellNoticeTest(TempHome):
 class ChromiumDefaultsTest(TempHome):
     def test_chromium_values_add_nothing(self) -> None:
         self.assertIsNone(chromium.text_conf(dict(DEFAULTS)))
-        self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS)))   # no Inter hint build here
-        self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS, hint_darkening="off")))
+        self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS)))
         self.assertIn("GAMMA=1.4", chromium.text_conf(dict(DEFAULTS, gamma="1.4")))
         self.assertIsNotNone(chromium.fonts_conf(dict(DEFAULTS, web_fonts="windows")))
 
@@ -622,18 +566,32 @@ class ChromiumDefaultsTest(TempHome):
         self.assertEqual(notices, [])
         self.assertEqual(chromium.text_conf(dict(box, antialias="rgb")),
                          "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=box\n")
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, antialias="rgb", chromium_lcd_filter="ft-default")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=ft-default\n")
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, antialias="rgb", chromium_lcd_filter="cleartype")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=cleartype\n")
         self.assertNotIn("LCD_FILTER", chromium.text_conf(dict(DEFAULTS, antialias="rgb", gamma="1.6")))
 
+    def test_gray_override_and_runtime_darkening(self) -> None:
+        self.assertEqual(
+            chromium.text_conf(dict(DEFAULTS, chromium_gray_gamma="1.8", chromium_gray_contrast="0.8")),
+            "CONTRAST=0.2\nGAMMA=1.2\nGRAY_CONTRAST=0.8\nGRAY_GAMMA=1.8\n")
+        self.assertEqual(
+            chromium.text_conf(dict(DEFAULTS, chromium_darkening="medium")),
+            "CONTRAST=0.2\nGAMMA=1.2\nSTEM_DARKEN=0.45\n")
+        self.assertEqual(statefile.normalize("chromium_gray_gamma", "2"), "2.0")
+
     def test_shim_lcd_tables_keep_ink(self) -> None:
-        """text-shim.c: both filter tables have 3 rows of 12 taps summing to 0x110, and B
-        mirrors R (BGR panels swap the rows in Skia)."""
+        """text-shim.c: all filter tables have 3 rows of 12 taps summing to 0x110, G is
+        symmetric, and B mirrors R (BGR panels swap the rows in Skia)."""
         src = (Path(__file__).resolve().parent.parent / "chromium/text-shim.c").read_text()
         import re
-        for name in ("LCD_STOCK", "LCD_BOX"):
+        for name in ("LCD_STOCK", "LCD_BOX", "LCD_FT_DEFAULT", "LCD_CLEARTYPE"):
             body = re.search(rf"{name}\[36\] = {{(.*?)}};", src, re.S).group(1)
             t = [int(x) for x in body.replace("\n", " ").split(",")]
             rows = [t[0:12], t[12:24], t[24:36]]
             self.assertEqual([sum(r) for r in rows], [0x110] * 3, name)
+            self.assertEqual(rows[1], rows[1][::-1], name)
             self.assertEqual(rows[2], rows[0][::-1], name)
 
 
@@ -787,17 +745,6 @@ class AuditFixesTest(TempHome):
         names = sorted(d.name for d in b.iterdir())
         self.assertEqual(len(names), fonts.KEEP_BUILDS)
         self.assertFalse(any(n.endswith(".tmp") for n in names))
-
-    def test_prune_counts_instanced_faces_apart(self) -> None:
-        b = paths.P.builds_dir
-        for i in range(fonts.KEEP_BUILDS):
-            (b / f"inter-{i}").mkdir(parents=True)
-        for i in range(fonts.KEEP_BUILDS + 4):
-            (b / f"inter-i-{i}").mkdir()
-        fonts._prune_builds()
-        names = [d.name for d in b.iterdir()]
-        self.assertEqual(len([n for n in names if "-i-" not in n]), fonts.KEEP_BUILDS)
-        self.assertEqual(len([n for n in names if "-i-" in n]), fonts.KEEP_BUILDS)
 
     def test_gsettings_skips_a_missing_key_and_sets_the_rest(self) -> None:
         calls = []

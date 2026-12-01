@@ -233,7 +233,7 @@ def parser() -> argparse.ArgumentParser:
     u = sub.add_parser("uninstall", help="remove everything fontlab wrote (uninstall.sh also removes the command and the shim)")
     u.add_argument("--purge", action="store_true", help="also delete font packages, presets, state and cache")
     u.set_defaults(func=cmd_uninstall)
-    sub.add_parser("clean-cache", help="delete cached darkened fonts").set_defaults(func=cmd_cache)
+    sub.add_parser("clean-cache", help="delete cached font builds").set_defaults(func=cmd_cache)
     return p
 
 

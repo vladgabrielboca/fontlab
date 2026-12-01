@@ -311,6 +311,24 @@ User report on a real Brave window at `medium` and `strong`: the curved middle o
 - Shipped: y slope 0 at every level, x `light`=1, `medium`=2, `strong`=3. `x2` gives about the old `medium` ink at 14–16px without the thin spine.
 - Bench note: `brave --headless=new --screenshot` hangs on this machine (extensions load, no capture); drive it over CDP (`--remote-debugging-port`, `Page.captureScreenshot`) instead.
 
+### What the x-only fix costs at 14px (2026-11-30 late)
+
+User report after `539e30c`: the thin `s`/`a`/`S` spine is gone, but the address bar and body text now look blurry at `strong`. A/B on the same isolated CDP harness (Inter 4.1 Regular, `hintmedium` below 20px, grayscale, `#fff` on `#151515`, 14px URL and stem strings), against the exact build the live config installed (glyf byte-identical to the `y0x3` job):
+
+| build | 14px ink vs stock | bld3 | vS |
+|---|---:|---:|---:|
+| `stock` | 1.000 | 0.191 | 0.605 |
+| `y5x2` (pre-`539e30c` `strong`) | 1.234 | 0.293 | 0.618 |
+| `y2x1` (pre-`539e30c` `light`) | 1.108 | 0.236 | 0.610 |
+| `y4x1` (pre-`539e30c` `medium`) | 1.139 | 0.253 | 0.611 |
+| `y0x1` | 1.089 | 0.212 | 0.613 |
+| `y0x2` | 1.176 | 0.225 | 0.621 |
+| `y0x3` (live `strong`) | 1.264 | 0.206 | 0.616 |
+
+- The user's own before/after screenshots reproduce this pair: +2.2% ink (`y5x2`→`y0x3` predicts +2.4%), partial-coverage pixels in the 35–60 band `202 → 303` (+50%), gradient p90 `126 → 124`, p99 `215 → 211`. The final `l` stem goes from two columns (`161, 85`) to three (`36, 161, 100`).
+- Edge steepness is basically flat, so this is not a return of the old outline-dilation blur. The soft reading comes from two things: (a) the y taper was the only grid-snapped thickening, so horizontal strokes are now stock weight while verticals carry all the extra ink; (b) at 14px `x3` moves both edges of every vertical stem 18/64 px (`0.28px`) after hinting, so each stem gets a faint extra column.
+- `x2` (`medium`) is the cleanest balance: 12/64 px per side at 14px, +17.6% ink, visibly less fringe than `x3`. Through 13px the 8/64 cap makes `medium` and `strong` identical, so the difference only appears at 14px and above.
+
 ### Ruled out this run
 
 | Hypothesis | Measured outcome |
@@ -324,3 +342,33 @@ User report on a real Brave window at `medium` and `strong`: the curved middle o
 | ttfautohint with horizontal hinting enabled at small ppem | The recorder discards x edges (`if (dim == HORZ) return`) and the load flag is vertical-only; output `I` columns were identical to stock. |
 | Post-hint `SHPIX` without the `INSTCTRL 3,4` waiver | FreeType/Skrifa `Move_Zp2_Point` skips x moves while backward compatibility is on; the glyph stayed pixel-identical. |
 | Static outline darkening with hinting kept | Same +7.5% at 11–32px, no size taper. |
+
+## Experiment 13 (2026-12-01): `hinting=none` vs `slight`, 5-tap ClearType FIR filters, composited LCD fallback, and Skia hook feasibility
+
+- **Setup**: Isolated Brave Origin (Chromium 158 Fontations) via CDP, `GSETTINGS_BACKEND=keyfile` + temp `XDG_CONFIG_HOME` so live `gsettings`/`state.toml` stayed untouched (also uncovered that `preview.compare_setup()` did not isolate `gsettings`, so comparing an `rgb` preset while live desktop is `grayscale` silently rendered grayscale). Tested against the real Windows 11 Chrome 150 captures (`s1`, `s5`, `s6`, Inter 14px stems `x=0..150`, Inter 14px curves `x=150..380`, Segoe UI 14px) using a scratch copy of `text-shim.c` that loads custom signed `int32[36]` FIR tables into `pack4xHToMask`.
+- **Disassembly check**: `pack4xHToMask` in `/opt/brave-origin-bin/brave` (`0x5bc2730`) and Electron `/tmp/.mount_T3-CodoKikDG/t3code` (`0x6d2f628`) uses signed arithmetic (`cmovns`, `sar $8`) and clamps cleanly to `[0, 255]`. Both binaries have exactly 1 `LCD_STOCK` table (`0x27c35a4` / `0x2497a00`) and 1 RIP-relative `LEA` pointing directly to `SkScalerContext::GenerateImageFromPath` (inlined in Brave at `0x5bc1ef0`; single direct caller `0x4724d82` in Electron), both using standard 20-byte position-independent SysV x86-64 prologues (`push %rbp; mov %rsp,%rbp; push %r15..%rbx; sub $imm32,%rsp`).
+
+### Findings
+
+1. **`chromium_hinting=none` cuts error to Windows Chrome by ~40–47% on Inter (and beats `slight` even on Segoe UI `s5` and in grayscale).**
+   Windows DirectWrite (`NATURAL_SYMMETRIC`) does not run a vertical autohinter on unhinted fonts like Inter or modern web fonts; `slight` forces Skrifa's vertical autohinter, stretching cap height (`10.1px -> 11px`) and creating hard single-row bars with faint underside halos on `T`, `e`, `z`, `n`, `m`. `none` matches Windows row-for-row:
+
+| Config | I14 `s6` | I14 `s5` | I14 curves | S14 `s6` | S14 `s5` | Ink dk / lt | Chroma (Win `0.415`) | maxRB (Win `151`) |
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `slight` + `stock` + `g1.2` | 8.46 | 11.26 | 9.23 | 8.41 | 10.71 | `0.92 / 1.18` | 0.377 | 122 |
+| `slight` + `box4` + `g1.6` (Exp 5 best) | 6.15 | 7.68 | 7.66 | 6.35 | 7.83 | `1.05 / 1.03` | 0.432 | 145 |
+| **`none` + `box4` + `g1.6`** | **3.71** | **4.56** | **4.09** | **6.40** | **7.45** | **`1.00 / 1.01`** | **0.415** | 145 |
+| **`none` + `ft_def` (5-tap) + `g1.6`** | **3.92** | **4.61** | **4.26** | 6.66 | 7.82 | **`1.00 / 1.01`** | 0.405 | 140 |
+| `none` + `box4` + `g1.2` | 5.09 | 6.85 | 4.82 | 6.70 | 8.79 | `0.92 / 1.10` | 0.436 | 140 |
+| `none` + `ct_tight` (`[1,3,4,3,1]/12`) + `g1.5` | 4.80 | 5.77 | 4.83 | 7.44 | 8.78 | `0.96 / 1.05` | 0.368 | **122** |
+| `none` + `ct5` (`[1,2,3,2,1]/9`) + `g1.6` | 5.59 | 6.78 | 5.46 | 8.33 | 9.59 | `0.98 / 1.03` | 0.347 | 116 |
+| `none` + `box4` (+10% gain, sum 300) + `g1.2` | 4.55 | 9.87 | 4.44 | 6.49 | 10.74 | `1.02 / 1.15` | 0.444 | 153 |
+| `gray` + `slight` + `g1.2` (live stock) | 15.25 | 18.01 | 37.70 | 14.61 | 17.62 | `0.89 / 1.10` | 0.004 | 6 |
+| `gray` + `none` + `c0.8 g1.8` | 12.90 | 15.54 | 36.78 | 14.08 | 17.25 | `0.97 / 1.08` | 0.004 | 6 |
+
+2. **`--disable-prefer-compositing-to-lcd-text` and `--enable-lcd-text` do NOT restore LCD text on `will-change: transform` or `translateZ(0)` layers.** Even an opaque `will-change: transform` div (`background:#1a1a1b`) dropped to grayscale (`chroma 3.5`), and having `will-change`/`translateZ(0)` on the same page caused even plain opaque siblings to drop to grayscale. Plain opaque divs, `overflow:auto`, and `border-radius + overflow:hidden` kept LCD (`chroma 28.6–63.2`).
+3. **Why Windows Chrome still looks crisp on grayscale layers:** Windows Chrome's own tab bar (`chrome-testpage-s6.png`) is grayscale (`chroma 2.3`), but runs at Windows' `gamma ~2.2 / contrast 1.0`. On Linux, fixing grayscale layers and Electron apps requires either separate `kA8` gamma/contrast or runtime mask-level darkening inside `SkScalerContext::GenerateImageFromPath`.
+4. **Verified `GenerateImageFromPath` runtime hook (`chromium/text-shim.c`):**
+   - **Split grayscale gamma/contrast (`GRAY_GAMMA=1.8 GRAY_CONTRAST=0.8`):** `0` differing pixels on LCD 14px (`ink 1.000x`, `chroma 77.2`), while `will-change: transform` grayscale dark 14px jumped `+10.2%` (`2315` px) and light 14px stayed balanced (`0.997x`).
+   - **Size-aware all-fonts runtime darkening (`STEM_DARKEN=0.45`, taper `size_est` `10..15`):** `12px +18.7%`, `14px +14.1%`, `16px +10.9%`, `28px 0 differing pixels (1.000x)`. Grayscale 14px dark `+16.7%` with `bld3` barely moving (`11.1% -> 13.4%`), light `+9.1%`.
+   - Verified clean attach + exit (`rc=0`) on both Brave Origin and Electron (`T3 Code`).

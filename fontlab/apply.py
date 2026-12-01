@@ -52,7 +52,7 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
 
     progress("chromium")
     had_session_env = chromium.session_env_enabled()
-    if chromium.apply(state, ctx.shim, fonts.hint_built(sets)):
+    if chromium.apply(state, ctx.shim):
         report.changed.append("chromium")
     if chromium.session_env_enabled() != had_session_env:
         report.notices.append("Chromium shim added to or removed from the session: log out and back in so every app gets it")
