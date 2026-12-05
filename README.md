@@ -1,8 +1,9 @@
 # fontlab
 
 fontlab lets you change how fonts look on Linux from one screen. Pick a value with the
-arrow keys and it applies right away. You can test hinting, antialiasing, font weight,
+arrow keys and it applies right away. You can test hinting, font weight,
 stem darkening and Chromium's text gamma until text looks clear on your monitor.
+Text is always grayscale antialiased.
 
 ![fontlab Settings tab](docs/screenshot-settings.png)
 
@@ -23,7 +24,7 @@ Then run `fontlab`.
 
 You need Python 3.11 or newer and fontconfig. These are optional:
 
-- `gcc` builds the small library fontlab loads into Chromium and Electron apps. It sets their text contrast, gamma, subpixel filter and hinting, and their private font config (fontlab's font aliases and `system-ui` font). Without it, the Chromium settings are greyed out.
+- `gcc` builds the small library fontlab loads into Chromium and Electron apps. It sets their text contrast, gamma, stem darkening and hinting, and their private font config (fontlab's font aliases and `system-ui` font). Without it, the Chromium settings are greyed out.
 - `uv` or `python-fonttools` builds the heavier font weights. If you have neither, fontlab sets up its own copy the first time.
 
 Log out and back in after the first install, so every app you start gets the Chromium
@@ -37,7 +38,7 @@ from `/usr/local/bin`.
 
 The screen has two tabs: Settings and Fonts. The bottom panel explains the selected
 row and which apps it affects. A setting that can't do anything right now is locked
-(for example the LCD filter with grayscale antialiasing): it keeps your value, fontlab
+(for example a Chromium setting before the shim is built): it keeps your value, fontlab
 uses the default meanwhile, and your value comes back when the setting unlocks.
 
 | key | does |
@@ -75,20 +76,16 @@ a new terminal window for terminal fonts.
 
 | setting | label | what it does |
 |---|---|---|
-| `antialias` | Antialiasing | `grayscale`, or `rgb`/`bgr` for subpixel text |
 | `hinting` | Desktop hinting | how hard letters snap to the pixel grid in GTK, Qt, terminals and Firefox (`none`, `slight`, `medium`, `full`). Chromium uses `chromium_hinting` instead |
 | `mono_hinting` | Monospace hinting | the same, for monospace fonts in terminals and editors |
-| `lcdfilter` | Desktop LCD filter | subpixel fringe filter for native FreeType apps (`default`, `light`, `legacy`, `none`). Chromium ignores it |
 | `small_bold` | GTK fake bold (<14px) | fontconfig synthetic bold for text smaller than 14px. GTK/Pango apps use it; Chromium and Qt ignore it |
 | `ui_weight` | Inter weight | static weight built for Inter Regular and Italic, from `400` (stock) to `500` |
 | `mono_weight` | JetBrains Mono weight | static weight built for JetBrains Mono Regular and Italic |
-| `web_fonts` | Default sans/web font | what `sans-serif`, `system-ui`, Arial and Segoe UI resolve to: `system`, `inter` or `windows` (Windows 11 fonts in Chromium, Inter elsewhere) |
+| `web_fonts` | Default sans/web font | what `sans-serif`, `system-ui`, Arial and Segoe UI resolve to: `system` or `inter` |
 | `vencord_fonts` | Discord font (Vencord) | `on` (default) replaces Discord's `gg sans` with your `sans-serif` and `monospace` in Vesktop/Vencord/Equibop. Restart the client after changing it |
-| `chromium_hinting` | Chromium hinting | grid fitting inside Chromium and Electron (`none`, `slight`, `medium`, `full`; default `slight`). `none` matches Windows DirectWrite's smooth 2D antialiasing on Inter and web fonts; `slight` snaps horizontal strokes vertically |
-| `chromium_lcd_filter` | Subpixel filter (RGB) | patches Skia's RGB subpixel filter in Chromium and Electron memory (`stock`, `box`, `ft-default`, `cleartype`). Works only with `antialias` `rgb` or `bgr` |
-| `contrast`, `gamma` | Contrast / Gamma (all text) | Skia `--text-contrast` and `--text-gamma` for both RGB and grayscale text in Chromium and Electron. Higher gamma makes light text on dark backgrounds heavier. Defaults `0.2` and `1.2` match stock Linux Chromium |
-| `chromium_gray_gamma`, `chromium_gray_contrast` | Grayscale-only gamma / contrast | separate Skia gamma and contrast LUT applied **only** to grayscale (`kA8`) text in Chromium and Electron (Electron apps and composited dark web layers), leaving RGB subpixel text untouched. Default `match` follows `gamma`/`contrast` |
-| `chromium_darkening` | Small-text darkening | size-aware runtime stem darkening in Skia for **all** fonts in Chromium and Electron (`off`, `light`, `medium`, `strong`), including web fonts. Full at 12–14px, fading linearly to 0 by 28px. Avoid stacking with high `chromium_gray_gamma` |
+| `chromium_hinting` | Chromium hinting | grid fitting inside Chromium and Electron (`none`, `slight`, `medium`, `full`; default `slight`). `slight` snaps horizontal strokes to whole pixel rows; `none` leaves outlines unsnapped |
+| `contrast`, `gamma` | Contrast / Gamma | Skia `--text-contrast` and `--text-gamma` in Chromium and Electron. Higher gamma makes light text on dark backgrounds heavier. Defaults `0.2` and `1.2` match stock Linux Chromium; `0.0` and `1.0` blend like Firefox |
+| `chromium_darkening` | Stem darkening | FreeType-style stem darkening for every font in Chromium and Electron, web fonts included: glyph outlines get wider before Skia draws them, most at small sizes, so text gets bolder without getting blurrier. `match` follows `freetype_darkening` (darkening only when FreeType's autofitter darkens, with its curve), `freetype` and `lucidglyph` pick a curve, `off` is stock. With `gamma 1.0` and `contrast 0.0` it matches Firefox within 2% |
 | `freetype_darkening` | FreeType stem darkening | FreeType's own darkening for GTK, Qt, terminals and Firefox (`keep`, `off`, `cff`, `all`, `strong`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values. Needs sudo (`!`) and a new login; `keep` leaves `/etc/environment` alone |
 | `qt_no_synth_bold` | Qt disable fake bold | sets `QT_NO_SYNTHESIZED_BOLD=1` for Qt versions that draw bold variable fonts too heavy. Same sudo and login rules as above |
 
@@ -110,10 +107,6 @@ The repo has no font files in it. fontlab downloads or builds each one on your c
 | Inter | downloaded from github.com/rsms/inter |
 | JetBrains Mono | downloaded, then built on top of your installed JetBrains Mono or its Nerd Font version, so the icons still work |
 | Google Sans Flex | downloaded from github.com/google/fonts, optional. Kept at its stock weight with no darkening, so it matches the web font Google sometimes sends. Google's pages ask for "Google Sans" by name but don't always load it, so without a local copy the same search titles switch between Inter and Google's font. fontlab points "Google Sans", "Google Sans Text" and "Google Sans Display" at it |
-| Windows 11 fonts | copied from a Windows Fonts folder. fontlab looks for mounted Windows drives. Only Chromium apps use them |
-
-The Windows fonts need a Windows license. fontlab asks you to accept that before it
-installs them.
 
 ## What it changes
 
@@ -147,6 +140,13 @@ one check. 32-bit programs can't load it and may print a harmless `wrong ELF cla
 warning. While contrast, gamma, hinting and fonts are at Chromium's own values, the
 shim changes nothing. Flatpak and Snap apps run in a sandbox that fontlab can't reach,
 so they keep Chromium's values.
+
+Chromium dropped FreeType in version 139, so `FREETYPE_PROPERTIES` no longer reaches it.
+For `chromium_darkening` the shim finds the Skia function that turns a glyph outline into
+pixels, makes the outline wider the way FreeType's stem darkening does, and lets Skia
+draw that. Tested working in Brave (Chromium 158) and Vesktop (Chromium 156). In older Electron
+and CEF apps (Antigravity on Chromium 152, Spotify) Skia has an older form of that
+function, and the shim leaves their text alone.
 
 ## Uninstall
 

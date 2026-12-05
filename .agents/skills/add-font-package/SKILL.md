@@ -18,7 +18,7 @@ Update every layer below so CLI, TUI, `apply()`, `preview.compare_setup()`, `ava
 
 2. **Package (`fontlab/packages.py`)**:
    - Subclass `Package` with `id`, `name`, `summary`, `optional`, and `license_note` if needed.
-   - Set how `fonts.py` installs it: `weight_key` (the setting that picks its weight) and `installs=False` when it is not a desktop font (Windows fonts).
+   - Set `weight_key` (the setting that picks its weight) when it has heavier weights.
    - Override `install_sources()` when it is not a plain download (imported from a folder with `ask=True`, detected folders). The TUI and CLI only render that list.
    - These attributes are the only place package-to-setting links live: `availability.needs()`, `unlocking()`, `unlocks()` (Fonts tab) and `fonts.families()` derive from them.
    - Pin downloads with SHA-256 hashes via `download.fetch(..., sha256)`.
@@ -28,7 +28,7 @@ Update every layer below so CLI, TUI, `apply()`, `preview.compare_setup()`, `ava
 
 3. **Fontconfig and Chromium (`fontlab/fontconfig.py` and `fontlab/chromium.py`)**:
    - Use `mode="prepend" binding="strong"` for all family aliases (Chromium ignores weak matches).
-   - Put global aliases in `70-fontlab-render.conf` (applies under `web_fonts=system` and Chromium's `windows` private conf, like `googlesans`), and web-font-only aliases in `71-fontlab-web.conf`.
+   - Put global aliases in `70-fontlab-render.conf` (applies under `web_fonts=system` too, like `googlesans`), and web-font-only aliases in `71-fontlab-web.conf`.
    - A new `web_fonts` choice is one `WebFont(family, system_ui, package)` entry in `settings.WEB_FONTS`; `fontconfig.web_conf()`, `chromium.system_ui_rule()` and availability read it. Apply and the comparison window both get their fontconfig text from `fontconfig.confs()`.
 
 4. **Settings (`fontlab/settings.py`)**:

@@ -16,7 +16,6 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from pathlib import Path
 
 from . import desktop, paths, state as statefile
 from .apply import apply
@@ -409,43 +408,19 @@ class Screen:
         """Installed packages, and why each other one cannot be installed (it walks the font
         folders, so it is not done per frame)."""
         self.ctx = Context.detect()
-        self.blockers = {p.id: p.unavailable() for p in PACKAGES}
+        self.blockers = {p.id: p.blocker() for p in PACKAGES}
 
     def install(self, p: Package) -> None:
-        sources = p.install_sources()
-        if len(sources) == 1:
-            source = sources[0]
-        else:
-            label = self.pick(p.name, [s.label for s in sources])
-            source = next((s for s in sources if s.label == label), None)
-            if source is None:
-                return
-        folder = source.folder
-        if source.ask and (folder := self.ask_folder(f"{p.name} folder: ")) is None:
-            return
-        if blocker := p.blocker(folder):
+        if blocker := p.blocker():
             self.message = blocker
-            return
-        if p.license_note and not self.confirm(f"{p.name} license", p.license_note):
-            self.message = "not installed"
             return
 
         def job(progress: Callable[[str], None]) -> None:
-            p.install(progress, folder)
+            p.install(progress)
             self.refresh_ctx()
             self.worker.request(self.state)
 
         self.worker.task(f"installing {p.name}", job)
-
-    def ask_folder(self, label: str) -> Path | None:
-        text = self.prompt(label)
-        if not text:
-            return None
-        folder = Path(text).expanduser()
-        if not folder.is_dir():
-            self.message = f"{folder} is not a folder"
-            return None
-        return folder
 
     def remove(self, p: Package) -> None:
         if not p.installed:

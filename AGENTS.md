@@ -1,6 +1,6 @@
 # fontlab
 
-`fontlab` configures Linux font rendering from a single file (`~/.config/fontlab/state.toml`). It writes fontconfig rules, builds static weighted fonts, updates GNOME `gsettings` and Vencord/Vesktop QuickCSS, optionally edits `/etc/environment`, and injects Skia `--text-contrast`, `--text-gamma`, a private `FONTCONFIG_FILE`, and runtime Skia LCD/grayscale/darkening patches into Chromium and Electron apps through `chromium/text-shim.c`.
+`fontlab` configures Linux font rendering from a single file (`~/.config/fontlab/state.toml`). It writes fontconfig rules, builds static weighted fonts, updates GNOME `gsettings` and Vencord/Vesktop QuickCSS, optionally edits `/etc/environment`, and injects Skia `--text-contrast`, `--text-gamma`, a private `FONTCONFIG_FILE`, and runtime FreeType-style stem darkening (outline widening inside Skia) into Chromium and Electron apps through `chromium/text-shim.c`. Text is grayscale only.
 
 ## Docs
 
@@ -28,7 +28,7 @@ fontlab/
   state.py                   state.toml and presets/<name>.toml read/write/normalize/validate
   paths.py                   Every input, output, and cache path on paths.P
   availability.py            Context.detect(): gates settings/choices on installed packages and shim
-  packages.py                Download/import stock files and manifests (inter, jbm, googlesans, windows)
+  packages.py                Download stock files and manifests (inter, jbm, googlesans)
   download.py                HTTPS fetch with progress and SHA-256 check
   toolchain.py               Finds a Python with fontTools and runs builders/run.py
   fsutil.py                  write_if_changed, replace_dir, marked-block and link helpers
@@ -76,7 +76,7 @@ fontlab doctor
 
 2. **Keep `state.toml` as the single source of truth and `apply()` idempotent.**
    - Writers use `write_if_changed()` or atomic `replace_dir()`. Running `fontlab apply` twice must report `"already applied"` on the second run.
-   - At Chromium's Linux defaults (`contrast=0.2`, `gamma=1.2`, `chromium_lcd_filter=stock`, `chromium_gray_gamma=match`, `chromium_gray_contrast=match`, `chromium_darkening=off`, `web_fonts=system`), `fontlab` writes no text conf. It writes `chromium-fonts.conf` only for a real reason: the Windows web-font map, a differing `chromium_hinting`, or `system-ui` remapping. `ChromiumDefaultsTest` covers this; the session `LD_PRELOAD` block is still written whenever the shim is installed, and the shim then changes nothing.
+   - At Chromium's Linux defaults (`contrast=0.2`, `gamma=1.2`, `chromium_darkening=off`, `web_fonts=system`), `fontlab` writes no text conf. It writes `chromium-fonts.conf` only for a real reason: a differing `chromium_hinting` or `system-ui` remapping. `ChromiumDefaultsTest` covers this; the session `LD_PRELOAD` block is still written whenever the shim is installed, and the shim then changes nothing.
 
 3. **Never edit `/usr/share`.**
    - Replaced system fonts are hidden through `<rejectfont><glob>` in `70-fontlab-render.conf`.
@@ -88,7 +88,7 @@ fontlab doctor
 5. **Preserve fontconfig and C shim details.**
    - `fc-cache` has 1-second mtime granularity, so directory swaps must keep `fonts.newer_than()` to avoid skipped cache updates on rapid applies.
    - Chromium ignores weak fontconfig aliases. Every family rewrite in `fontconfig.py` and `chromium.py` uses `mode="prepend" binding="strong"`.
-   - `chromium/text-shim.c` must stay async-signal-safe between `fork()` and `exec*()`. `FONTCONFIG_FILE` is set by the shim inside the Chromium process only and dropped from children (`child_env()`); never export it from the session environment, or every program an Electron app starts inherits Chromium's private fontconfig. The shim is the only route into Chromium apps (session `LD_PRELOAD`); it adds the text flags to a browser's own argv in `__libc_start_main` (browsers only, `BROWSER_EXES`) and to renderers via `sendmsg`/`exec*`. Every process in the session maps it, so `install.sh` replaces the file by rename, never in place. Resolve `dlsym()` handles and read config files eagerly in `__attribute__((constructor)) shim_init()`, but call the real functions through `REAL()`, which resolves on first use: constructors of a program's own libraries run before `shim_init()` and may exec or spawn. Non-Chromium processes exit `shim_init()` right after checking for `icudtl.dat` plus `resources.pak` or `v8_context_snapshot.bin`, and Chromium strips `fontlab-text-shim.so` from `LD_PRELOAD` so child processes do not inherit it, except when an in-memory Skia patch (`LCD_FILTER`, `GRAY_GAMMA`/`GRAY_CONTRAST`, or `STEM_DARKEN`) is active, where every Chromium process keeps it and patches Skia in its constructor (never after `fork()`).
+   - `chromium/text-shim.c` must stay async-signal-safe between `fork()` and `exec*()`. `FONTCONFIG_FILE` is set by the shim inside the Chromium process only and dropped from children (`child_env()`); never export it from the session environment, or every program an Electron app starts inherits Chromium's private fontconfig. The shim is the only route into Chromium apps (session `LD_PRELOAD`); it adds the text flags to a browser's own argv in `__libc_start_main` (browsers only, `BROWSER_EXES`) and to renderers via `sendmsg`/`exec*`. Every process in the session maps it, so `install.sh` replaces the file by rename, never in place. Resolve `dlsym()` handles and read config files eagerly in `__attribute__((constructor)) shim_init()`, but call the real functions through `REAL()`, which resolves on first use: constructors of a program's own libraries run before `shim_init()` and may exec or spawn. Non-Chromium processes exit `shim_init()` right after checking for `icudtl.dat` plus `resources.pak` or `v8_context_snapshot.bin`, and Chromium strips `fontlab-text-shim.so` from `LD_PRELOAD` so child processes do not inherit it, except when `DARKEN` is set, where every Chromium process keeps it and hooks Skia in its constructor (never after `fork()`). The darkening hook must never write to a glyph's shared path data (other threads may draw it): it works on a copy, and passes through anything whose layout it does not recognize.
    - `packages.py` marks files in `~/.local/share/fontlab/sources/` as `0o444` because `fonts.py` hard-links them into `~/.local/share/fonts/fontlab/`.
 
 6. **Keep core `fontlab` stdlib-only.**

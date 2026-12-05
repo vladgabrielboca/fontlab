@@ -5,13 +5,12 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
-from pathlib import Path
 
 from . import chromium, desktop, fonts, paths, state as statefile, toolchain
 from .apply import Report, apply, uninstall
 from .availability import Context
 from .download import DownloadError
-from .packages import BY_ID, PACKAGES, PackageError, WindowsFonts
+from .packages import BY_ID, PACKAGES, PackageError
 from .settings import BY_KEY, SETTINGS
 from .state import StateError
 
@@ -19,8 +18,7 @@ EPILOG = """examples:
   fontlab                          open the interactive screen
   fontlab fonts                    font packages and whether they are installed
   fontlab fonts install inter
-  fontlab fonts install windows --from /run/media/me/Windows/Windows/Fonts
-  fontlab set gamma=1.4 hinting=slight
+  fontlab set gamma=1.0 contrast=0.0 chromium_darkening=match
   fontlab preset save mac-half
   fontlab preview --compare mac-half   live settings and a saved preset side by side
   fontlab doctor                   check this system
@@ -122,13 +120,10 @@ def cmd_fonts(args) -> None:
         for p in PACKAGES:
             m = p.manifest()
             mark = "✓" if m else " "
-            detail = m or p.unavailable() or "not installed"
+            detail = m or p.blocker() or "not installed"
             kind = "optional" if p.optional else ""
             print(f" {mark} {p.id:<10} {p.name:<18} {kind:<9} {detail}")
             print(f"   {'':<10} {p.summary}")
-        found = WindowsFonts.detect()
-        if found:
-            print("\nWindows fonts found at: " + ", ".join(map(str, found)))
         return
     if not args.package or args.package not in BY_ID:
         raise StateError(f"fonts {args.action} needs a package: {' '.join(BY_ID)}")
@@ -138,17 +133,7 @@ def cmd_fonts(args) -> None:
         print(f"removed {pkg.name}")
         print_report(apply(statefile.load()))
         return
-    if pkg.license_note and not args.accept_license:
-        raise StateError(f"{pkg.license_note}\nRun again with --accept-license to install.")
-    if args.from_dir:
-        folder = Path(args.from_dir).expanduser()
-    else:
-        ready = [s for s in pkg.install_sources() if not s.ask]
-        if not ready:
-            raise StateError(f"{pkg.name}: give the folder with --from DIR")
-        folder = ready[0].folder
-    version = pkg.install(lambda msg: print(f"  {msg}", end="\r" if "%" in msg else "\n", flush=True),
-                          folder)
+    version = pkg.install(lambda msg: print(f"  {msg}", end="\r" if "%" in msg else "\n", flush=True))
     print(f"\ninstalled {pkg.name} ({version})")
     print_report(apply(statefile.load()))
 
@@ -223,8 +208,6 @@ def parser() -> argparse.ArgumentParser:
     f = sub.add_parser("fonts", help="list, install or remove font packages")
     f.add_argument("action", nargs="?", choices=("install", "remove"))
     f.add_argument("package", nargs="?")
-    f.add_argument("--from", dest="from_dir", metavar="DIR", help="import from a folder instead of downloading")
-    f.add_argument("--accept-license", action="store_true", help="accept the font's license (windows)")
     f.set_defaults(func=cmd_fonts)
     sub.add_parser("doctor", help="check this system").set_defaults(func=cmd_doctor)
     pv = sub.add_parser("preview", help="open the preview window once")

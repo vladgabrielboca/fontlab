@@ -4,7 +4,6 @@ A package fills ~/.local/share/fontlab/sources/<id>/ and writes manifest.json th
 
     400/        the full stock family (absent when the system font is the base)
     variable/   variable fonts that heavier Regular/Italic faces are made from
-    fonts/      flat font folder (Windows fonts)
 
 Packages only fetch stock files. fonts.py builds the chosen weight from them when
 settings are applied, and caches the result.
@@ -15,7 +14,6 @@ leaves the previous one untouched.
 from __future__ import annotations
 
 import fnmatch
-import glob
 import json
 import shutil
 import tempfile
@@ -72,14 +70,6 @@ def find_fonts(*patterns: str) -> list[Path]:
     return sorted(found)
 
 
-@dataclass(frozen=True)
-class Source:
-    """One way to install a package."""
-    label: str
-    folder: Path | None = None   # import from this folder (None: download or build locally)
-    ask: bool = False            # the user types the folder
-
-
 def _extract_zip(archive: Path, dest: Path) -> Path:
     with zipfile.ZipFile(archive) as z:
         z.extractall(dest)
@@ -91,21 +81,8 @@ class Package:
     name: str = ""
     summary: str = ""
     optional: bool = False
-    license_note: str | None = None     # shown and confirmed before installing
-    # How fonts.py installs the files into ~/.local/share/fonts/fontlab:
-    installs: bool = True               # False: not a desktop font (Windows fonts, Chromium only)
     weight_key: str | None = None       # setting that picks the weight; None = always 400
     VARIABLE: tuple[str, ...] = ()      # files in variable/ that heavier weights are made from
-
-    def install_sources(self) -> list[Source]:
-        """Ways to install, first one is the default."""
-        return [Source("Download")]
-
-    def unavailable(self) -> str | None:
-        """Why no source can work here, or None. A source the user types never counts as blocked."""
-        if any(s.ask for s in self.install_sources()):
-            return None
-        return self.blocker()
 
     @property
     def root(self) -> Path:
@@ -133,16 +110,16 @@ class Package:
         every apply, so a system copy installed later is hidden too."""
         return []
 
-    def blocker(self, folder: Path | None = None) -> str | None:
+    def blocker(self) -> str | None:
         """Why this package cannot be installed here, or None."""
         return None
 
-    def build(self, stage: Path, work: Path, progress: Progress, folder: Path | None) -> str:
+    def build(self, stage: Path, work: Path, progress: Progress) -> str:
         """Fills stage/ and returns the version string for manifest.json."""
         raise NotImplementedError
 
-    def install(self, progress: Progress, folder: Path | None = None) -> str:
-        reason = self.blocker(folder)
+    def install(self, progress: Progress) -> str:
+        reason = self.blocker()
         if reason:
             raise PackageError(f"{self.name}: {reason}")
         paths.P.sources.mkdir(parents=True, exist_ok=True)
@@ -152,7 +129,7 @@ class Package:
         paths.P.cache_dir.mkdir(parents=True, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(dir=paths.P.cache_dir, prefix=f"{self.id}-") as work:
-                version = self.build(stage, Path(work), progress, folder)
+                version = self.build(stage, Path(work), progress)
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
@@ -176,7 +153,7 @@ class Inter(Package):
     SHA256 = "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     VARIABLE = ("InterVariable.ttf", "InterVariable-Italic.ttf")
 
-    def build(self, stage, work, progress, folder):
+    def build(self, stage, work, progress):
         release = _extract_zip(fetch(self.URL, work / "inter.zip", progress, self.SHA256), work / "inter")
         (stage / "400").mkdir()
         for f in (release / "extras/ttf").glob("Inter-*.ttf"):
@@ -215,10 +192,10 @@ class JetBrainsMono(Package):
                     return regular, regular.parent / italic_name
         return None
 
-    def blocker(self, folder=None):
+    def blocker(self):
         return None if self.system_files() else "JetBrains Mono (static Regular/Italic) is not installed"
 
-    def build(self, stage, work, progress, folder):
+    def build(self, stage, work, progress):
         release = _extract_zip(fetch(self.URL, work / "jbm.zip", progress, self.SHA256), work / "jbm")
         (stage / "variable").mkdir()
         for v in self.VARIABLE:
@@ -251,7 +228,7 @@ class GoogleSansFlex(Package):
     OFL_URL = f"{BASE}/OFL.txt"
     OFL_SHA256 = "fc13d69f63e36d284b6e383d4d1463d8ad404f0aa065e57cf961252d51063137"
 
-    def build(self, stage, work, progress, folder):
+    def build(self, stage, work, progress):
         # One variable font, shipped as is. Its named instances match Google's web font,
         # so a fresh load (local copy) and an in-page load (web font) look the same.
         # Weight is left out on purpose: Google's web font is always stock.
@@ -261,41 +238,7 @@ class GoogleSansFlex(Package):
         return "5.000 " + self.COMMIT[:7]
 
 
-class WindowsFonts(Package):
-    id, name = "windows", "Windows 11 fonts"
-    summary = "Arial, Segoe UI, Consolas... Chromium only. Import from a Windows Fonts folder."
-    optional = True
-    installs = False
-    license_note = ("Microsoft licenses these fonts for use with Windows. Import them only if "
-                    "your license allows it.")
-    REQUIRED = ("arial.ttf", "segoeui.ttf")
-    CANDIDATES = ("/run/media/*/*/Windows/Fonts", "/media/*/*/Windows/Fonts", "/mnt/*/Windows/Fonts",
-                  "/mnt/Windows/Fonts")
-
-    @classmethod
-    def detect(cls) -> list[Path]:
-        """Mounted Windows partitions."""
-        return [Path(p) for pat in cls.CANDIDATES for p in glob.glob(pat)]
-
-    def install_sources(self):
-        return [Source(str(f), folder=f) for f in self.detect()] + [Source("Type a folder path", ask=True)]
-
-    def blocker(self, folder=None):
-        if folder is None:
-            return "needs a folder with the Windows fonts (C:\\Windows\\Fonts)"
-        names = {p.name.lower() for p in folder.iterdir()} if folder.is_dir() else set()
-        missing = [n for n in self.REQUIRED if n not in names]
-        return f"{folder} has no {', '.join(missing)}" if missing else None
-
-    def build(self, stage, work, progress, folder):
-        (stage / "fonts").mkdir()
-        for f in folder.iterdir():
-            if f.is_file() and f.suffix.lower() in (".ttf", ".ttc", ".otf"):
-                shutil.copy2(f, stage / "fonts" / f.name)
-        return f"imported from {folder}"
-
-
-PACKAGES: tuple[Package, ...] = (Inter(), JetBrainsMono(), GoogleSansFlex(), WindowsFonts())
+PACKAGES: tuple[Package, ...] = (Inter(), JetBrainsMono(), GoogleSansFlex())
 BY_ID: dict[str, Package] = {p.id: p for p in PACKAGES}
 
 

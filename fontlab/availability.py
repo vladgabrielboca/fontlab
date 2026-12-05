@@ -5,8 +5,8 @@ the Chromium shim (installed by install.sh) or on a Vencord client. Unavailable 
 are shown greyed out, refused by `fontlab set`, and replaced by their default when a
 state or preset from another machine is applied.
 
-A setting can also depend on another setting (Setting.active_when): the LCD filters do
-nothing with grayscale antialiasing. Such a setting is locked: state.toml keeps its
+A setting can also depend on another setting (Setting.active_when; no setting uses it
+since subpixel rendering went, 2026-12-05). Such a setting is locked: state.toml keeps its
 value, apply uses the default, and the value is back once the other setting allows it.
 """
 

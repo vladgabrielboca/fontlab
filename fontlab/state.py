@@ -18,9 +18,18 @@ State = dict[str, str]
 # Settings that no longer exist. Old state files and presets still load; the key is dropped.
 # 2026-11-28: the session shim is always on with the shim; the SF package was dropped.
 # 2026-12-01: static outline `darkening` and `hint_darkening` replaced by `chromium_darkening`.
-REMOVED = {"session_shim", "sf_weight", "darkening", "hint_darkening"}
-# web_fonts choices whose packages were dropped (2026-11-28): the distro decides again.
-REMOVED_WEB_FONTS = {"ubuntu", "sf"}
+# 2026-12-05: grayscale only (no subpixel), so `antialias`, `lcdfilter`, `chromium_lcd_filter`
+# and the grayscale-only Skia gamma/contrast went.
+REMOVED = {"session_shim", "sf_weight", "darkening", "hint_darkening", "antialias", "lcdfilter",
+           "chromium_lcd_filter", "chromium_gray_gamma", "chromium_gray_contrast"}
+# Choices that no longer exist, and what they load as.
+# 2026-11-28: the ubuntu and sf web font packages were dropped: the distro decides again.
+# 2026-12-05: the Windows fonts package was dropped (Chromium got Windows fonts, other apps
+# Inter). chromium_darkening's mask lift (light, medium, strong) became outline darkening.
+REMOVED_CHOICES = {
+    "web_fonts": {"ubuntu": "system", "sf": "system", "windows": "inter"},
+    "chromium_darkening": {"light": "off", "medium": "off", "strong": "off"},
+}
 
 PRESET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -42,8 +51,8 @@ def normalize(key: str, value: str) -> str:
     choices = BY_KEY[key].choices if key in BY_KEY else ()
     if value in choices:
         return value
-    if key == "web_fonts" and value in REMOVED_WEB_FONTS:
-        return "system"
+    if value in REMOVED_CHOICES.get(key, {}):
+        return REMOVED_CHOICES[key][value]
     try:
         number = float(value)
     except ValueError:

@@ -16,7 +16,7 @@ from unittest import mock
 from fontlab import chromium, desktop, fontconfig, fonts, packages, paths, vencord
 from fontlab import state as statefile
 from fontlab.availability import Context
-from fontlab.packages import BY_ID, WindowsFonts
+from fontlab.packages import BY_ID, Package, PackageError
 from fontlab.settings import BY_KEY, DEFAULTS, SETTINGS
 
 
@@ -85,8 +85,8 @@ class SharedTablesTest(unittest.TestCase):
         self.assertEqual(needs(BY_KEY["mono_weight"]), ("jbm",))
         self.assertEqual(needs(BY_KEY["gamma"]), ("shim",))
         self.assertEqual(needs(BY_KEY["chromium_darkening"]), ("shim",))
-        self.assertEqual(unlocks(BY_ID["windows"]), ["web font windows"])
-        self.assertEqual([p.id for p in fonts.families()][-1], "googlesans")  # windows is Chromium only
+        self.assertEqual(unlocks(BY_ID["inter"]), ["Inter weight", "web font inter"])
+        self.assertEqual([p.id for p in fonts.families()], ["inter", "jbm", "googlesans"])
 
     def test_replace_block(self) -> None:
         import re
@@ -120,12 +120,21 @@ class StateTest(TempHome):
     def test_removed_settings_are_dropped(self) -> None:
         f = paths.P.state_file
         self.fake_font(f, 'session_shim = "on"\nsf_weight = "450"\ndarkening = "0.35"\n'
-                          'hint_darkening = "medium"\nweb_fonts = "ubuntu"\ngamma = "1.3"\n')
+                          'hint_darkening = "medium"\nweb_fonts = "ubuntu"\ngamma = "1.3"\n'
+                          'antialias = "rgb"\nlcdfilter = "light"\nchromium_lcd_filter = "box"\n'
+                          'chromium_gray_gamma = "1.8"\nchromium_gray_contrast = "0.8"\n'
+                          'chromium_darkening = "medium"\n')
         self.assertEqual(statefile.load(), dict(DEFAULTS, gamma="1.3"))
         statefile.save(statefile.load())
         saved = f.read_text()
-        for old in ("session_shim", "sf_weight", "darkening", "hint_darkening"):
+        for old in statefile.REMOVED:
             self.assertNotIn(f"\n{old} =", saved)
+
+    def test_removed_choices_load_as_their_replacement(self) -> None:
+        self.assertEqual(statefile.normalize("web_fonts", "windows"), "inter")
+        self.assertEqual(statefile.normalize("web_fonts", "sf"), "system")
+        for old in ("light", "medium", "strong"):        # the old mask lift, not a curve
+            self.assertEqual(statefile.normalize("chromium_darkening", old), "off")
 
     def test_presets(self) -> None:
         st = dict(DEFAULTS, gamma="1.6")
@@ -151,15 +160,21 @@ class AvailabilityTest(TempHome):
         self.assertEqual(len(notices), 2)
 
     def test_locked_setting_keeps_its_value_but_applies_the_default(self) -> None:
-        ctx = Context.detect()
-        st = dict(DEFAULTS, lcdfilter="legacy")                       # grayscale: does nothing
-        self.assertIn("Antialiasing", ctx.locks(st)["lcdfilter"])
-        effective, notices = ctx.effective(st)
-        self.assertEqual((effective["lcdfilter"], notices), ("light", []))
-        self.assertEqual(st["lcdfilter"], "legacy")                    # the state keeps it
-        rgb = dict(st, antialias="rgb")
-        self.assertIsNone(ctx.locks(rgb)["lcdfilter"])
-        self.assertEqual(ctx.effective(rgb)[0]["lcdfilter"], "legacy")
+        import dataclasses
+        from fontlab import availability
+        # No setting uses active_when right now: pretend fake bold needs full hinting.
+        bold = dataclasses.replace(BY_KEY["small_bold"], active_when=(("hinting", ("full",)),))
+        patched = tuple(bold if s.key == "small_bold" else s for s in SETTINGS)
+        with mock.patch.object(availability, "SETTINGS", patched):
+            ctx = Context.detect()
+            st = dict(DEFAULTS, small_bold="on")
+            self.assertIn("Desktop hinting", ctx.locks(st)["small_bold"])
+            effective, notices = ctx.effective(st)
+            self.assertEqual((effective["small_bold"], notices), ("off", []))
+            self.assertEqual(st["small_bold"], "on")                       # the state keeps it
+            full = dict(st, hinting="full")
+            self.assertIsNone(ctx.locks(full)["small_bold"])
+            self.assertEqual(ctx.effective(full)[0]["small_bold"], "on")
 
     def test_vencord_needs_a_client(self) -> None:
         self.assertIn("Vencord", Context.detect().setting_blocker(BY_KEY["vencord_fonts"]))
@@ -221,8 +236,9 @@ class FontsTest(TempHome):
         self.assertEqual(self.installed("inter/Inter-Regular.ttf").read_text(), "450 Inter-Regular.ttf")
 
     def test_missing_package_installs_nothing(self) -> None:
+        shutil.rmtree(paths.P.sources / "googlesans")
         fonts.install(dict(DEFAULTS))
-        self.assertFalse(self.installed("windows").exists())
+        self.assertFalse(self.installed("googlesans").exists())
 
     def test_system_copy_installed_later_is_hidden(self) -> None:
         ttc = self.system_fonts / "inter/Inter.ttc"
@@ -289,31 +305,38 @@ class FontsTest(TempHome):
         self.assertTrue(fonts.install(dict(DEFAULTS))[0])
 
 
-class PackagesTest(TempHome):
-    def test_windows_needs_core_files(self) -> None:
-        folder = self.home / "Fonts"
-        self.fake_font(folder / "ARIAL.TTF")
-        self.assertIn("segoeui.ttf", WindowsFonts().blocker(folder))
-        self.fake_font(folder / "segoeui.ttf")
-        self.assertIsNone(WindowsFonts().blocker(folder))
+class LocalPackage(Package):
+    id, name = "local", "Local"
+    fail = False
 
+    def build(self, stage, work, progress):
+        (stage / "400").mkdir()
+        (stage / "400" / "A.ttf").write_text("a")
+        if self.fail:
+            raise PackageError("broken")
+        return "1"
+
+
+class PackagesTest(TempHome):
     def test_install_is_atomic_and_read_only(self) -> None:
-        folder = self.home / "Fonts"
-        for n in ("arial.ttf", "segoeui.ttf", "notes.txt"):
-            self.fake_font(folder / n)
-        version = WindowsFonts().install(lambda _m: None, folder)
-        self.assertEqual(version, f"imported from {folder}")
-        files = sorted(p.name for p in paths.P.windows_fonts.iterdir())
-        self.assertEqual(files, ["arial.ttf", "segoeui.ttf"])
-        self.assertEqual((paths.P.windows_fonts / "arial.ttf").stat().st_mode & 0o222, 0)
-        self.assertFalse((paths.P.sources / ".windows.stage").exists())
+        pkg = LocalPackage()
+        self.assertEqual(pkg.install(lambda _m: None), "1")
+        self.assertEqual(pkg.base_files(), [pkg.root / "400/A.ttf"])
+        self.assertEqual((pkg.root / "400/A.ttf").stat().st_mode & 0o222, 0)
+        self.assertFalse((paths.P.sources / ".local.stage").exists())
+        pkg.fail = True
+        with self.assertRaises(PackageError):
+            pkg.install(lambda _m: None)
+        self.assertEqual(pkg.manifest(), "1")                        # the old install is untouched
+        self.assertFalse((paths.P.sources / ".local.stage").exists())
 
 
 class FontconfigTest(TempHome):
     def test_render_conf(self) -> None:
-        st = dict(DEFAULTS, antialias="rgb", hinting="none", mono_hinting="slight")
+        st = dict(DEFAULTS, hinting="none", mono_hinting="slight")
         xml = fontconfig.render_conf(st, ["/x/A&B.ttf"])
-        self.assertIn("<const>rgb</const>", xml)
+        self.assertIn('<edit name="rgba" mode="assign"><const>none</const>', xml)   # always grayscale
+        self.assertNotIn("lcdfilter", xml)
         self.assertIn('<bool>false</bool></edit>\n    <edit name="hintstyle" mode="assign"><const>hintnone', xml)
         self.assertIn("<const>hintslight</const>", xml)
         self.assertIn("<glob>/x/A&amp;B.ttf</glob>", xml)
@@ -336,12 +359,9 @@ class FontconfigTest(TempHome):
         self.assertIn('binding="strong"><string>Google Sans Flex</string>', xml)
 
     def test_web_conf(self) -> None:
-        self.assertIsNone(fontconfig.web_conf(dict(DEFAULTS), inter_available=True))
-        self.assertIn("<string>Inter</string>", fontconfig.web_conf(dict(DEFAULTS, web_fonts="inter"), True))
-        self.assertIn("<string>Roboto</string>", fontconfig.web_conf(dict(DEFAULTS, web_fonts="inter"), True))
-        # windows: other apps keep Inter when it is installed, else the system default
-        self.assertIn("<string>Inter</string>", fontconfig.web_conf(dict(DEFAULTS, web_fonts="windows"), True))
-        self.assertIsNone(fontconfig.web_conf(dict(DEFAULTS, web_fonts="windows"), False))
+        self.assertIsNone(fontconfig.web_conf(dict(DEFAULTS)))
+        self.assertIn("<string>Inter</string>", fontconfig.web_conf(dict(DEFAULTS, web_fonts="inter")))
+        self.assertIn("<string>Roboto</string>", fontconfig.web_conf(dict(DEFAULTS, web_fonts="inter")))
 
     def test_system_rewrites_are_detected(self) -> None:
         confd = self.home / "conf.d"
@@ -395,26 +415,10 @@ class ChromiumTest(TempHome):
             self.assertIn(f"<include ignore_missing=\"yes\">{paths.SYSTEM_FONTCONFIG_DIR.parent}/fonts.conf</include>", xml)
             self.assertLess(xml.index("fonts.conf"), xml.index("Adwaita Sans"))
             self.assertNotIn("conf.d", xml)
-            self.assertNotIn("web-windows.conf", xml)
-            win = chromium.fonts_conf(dict(plain, web_fonts="windows"))
-            self.assertIn("<string>Segoe UI</string>", win)
-            self.assertNotIn("50-user.conf", win)
         with self.ui_font("Inter"):                                         # already the web font
             self.assertIsNone(chromium.fonts_conf(dict(plain, web_fonts="inter")))
         with self.ui_font(None):                                            # no gsettings
             self.assertIsNone(chromium.fonts_conf(dict(plain, web_fonts="inter")))
-
-    def test_private_conf_skips_user_conf_d(self) -> None:
-        xml = chromium.private_fonts_conf("", windows=True)
-        self.assertNotIn("50-user.conf", xml)
-        self.assertIn("web-windows.conf", xml)
-        self.assertIn(str(paths.P.render_conf), xml)
-        self.assertIn(str(paths.P.windows_fonts), xml)
-        # Mac-only names come back first after 50-omarchy.conf's Liberation Sans alias.
-        late = xml.index('mode="prepend_first" binding="strong"><string>-apple-system')
-        self.assertLess(xml.index(str(paths.P.render_conf)), late)
-        self.assertIn("BlinkMacSystemFont", xml[late:])
-        self.assertNotIn("prepend_first", chromium.private_fonts_conf("", windows=False))
 
     def test_chromium_hinting_can_differ(self) -> None:
         """FreeType wants full, Chromium wants slight; the second rule must win for Chromium only."""
@@ -422,11 +426,9 @@ class ChromiumTest(TempHome):
         self.assertEqual(chromium.hint_rule(plain), "")                # defaults agree: nothing to add
         full = dict(plain, hinting="full")                             # chromium_hinting stays slight
         self.assertIn("hintslight", chromium.hint_rule(full))
-        for choice in ("system", "inter", "windows"):
+        for choice in ("system", "inter"):
             xml = chromium.fonts_conf(dict(full, web_fonts=choice))
             self.assertIn("<const>hintslight</const>", xml, choice)    # override is present
-            if choice == "windows":                                     # and comes after the render conf
-                self.assertLess(xml.index(str(paths.P.render_conf)), xml.index("<const>hintslight</const>"))
         # The native side keeps its own value in 70-fontlab-render.conf (mono keeps mono_hinting).
         native = fontconfig.render_conf(dict(full), [])
         self.assertIn("<const>hintfull</const>", native)
@@ -517,7 +519,6 @@ class CompareTest(TempHome):
         self.assertNotIn(str(paths.P.render_conf), conf)
         self.assertNotIn(str(paths.P.web_conf), conf)
         self.assertIn(str(paths.P.fontconfig_dir / "10-mine.conf"), conf)
-        self.assertNotIn("web-windows.conf", conf)
         self.assertIn("<string>Adwaita Sans</string>", conf)               # CSS system-ui -> Inter
         self.assertEqual(env["FONTCONFIG_FILE"], str(d / "fonts.conf"))
         self.assertEqual(env["GSETTINGS_BACKEND"], "keyfile")
@@ -556,43 +557,37 @@ class ChromiumDefaultsTest(TempHome):
         self.assertIsNone(chromium.text_conf(dict(DEFAULTS)))
         self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS)))
         self.assertIn("GAMMA=1.4", chromium.text_conf(dict(DEFAULTS, gamma="1.4")))
-        self.assertIsNotNone(chromium.fonts_conf(dict(DEFAULTS, web_fonts="windows")))
 
-    def test_lcd_filter_needs_subpixel_text(self) -> None:
-        self.fake_font(paths.P.shim)
-        box = dict(DEFAULTS, chromium_lcd_filter="box")
-        effective, notices = Context.detect().effective(box)
-        self.assertIsNone(chromium.text_conf(effective))    # grayscale: locked to stock
-        self.assertEqual(notices, [])
-        self.assertEqual(chromium.text_conf(dict(box, antialias="rgb")),
-                         "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=box\n")
-        self.assertEqual(chromium.text_conf(dict(DEFAULTS, antialias="rgb", chromium_lcd_filter="ft-default")),
-                         "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=ft-default\n")
-        self.assertEqual(chromium.text_conf(dict(DEFAULTS, antialias="rgb", chromium_lcd_filter="cleartype")),
-                         "CONTRAST=0.2\nGAMMA=1.2\nLCD_FILTER=cleartype\n")
-        self.assertNotIn("LCD_FILTER", chromium.text_conf(dict(DEFAULTS, antialias="rgb", gamma="1.6")))
+    def env(self, freetype: str | None):
+        values = {"FREETYPE_PROPERTIES": freetype} if freetype else {}
+        return mock.patch.object(desktop, "current_environment", return_value=values)
 
-    def test_gray_override_and_runtime_darkening(self) -> None:
-        self.assertEqual(
-            chromium.text_conf(dict(DEFAULTS, chromium_gray_gamma="1.8", chromium_gray_contrast="0.8")),
-            "CONTRAST=0.2\nGAMMA=1.2\nGRAY_CONTRAST=0.8\nGRAY_GAMMA=1.8\n")
-        self.assertEqual(
-            chromium.text_conf(dict(DEFAULTS, chromium_darkening="medium")),
-            "CONTRAST=0.2\nGAMMA=1.2\nSTEM_DARKEN=0.45\n")
-        self.assertEqual(statefile.normalize("chromium_gray_gamma", "2"), "2.0")
+    def test_darkening_writes_the_curve(self) -> None:
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, chromium_darkening="freetype")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nDARKEN=0.28\nDARKEN_PARAMS=500,400,1000,275,1667,275,2333,0\n")
+        self.assertIn("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\n",
+                      chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph", gamma="1.0")))
 
-    def test_shim_lcd_tables_keep_ink(self) -> None:
-        """text-shim.c: all filter tables have 3 rows of 12 taps summing to 0x110, G is
-        symmetric, and B mirrors R (BGR panels swap the rows in Skia)."""
-        src = (Path(__file__).resolve().parent.parent / "chromium/text-shim.c").read_text()
+    def test_match_follows_freetype_darkening(self) -> None:
+        match = dict(DEFAULTS, chromium_darkening="match")
+        strong = desktop.FREETYPE["strong"]
+        with self.env(strong):
+            self.assertIn("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0", chromium.text_conf(match))  # keep
+            self.assertIn("DARKEN_PARAMS=500,400,1000,275,1667,275,2333,0",
+                          chromium.text_conf(dict(match, freetype_darkening="all")))
+            self.assertIsNone(chromium.text_conf(dict(match, freetype_darkening="cff")))   # TrueType: none
+            self.assertIsNone(chromium.text_conf(dict(match, freetype_darkening="off")))
+        with self.env(None):
+            self.assertIsNone(chromium.text_conf(match))                  # FreeType's default: off
+        with self.env("autofitter:no-stem-darkening=0 autofitter:darkening-parameters=1,2"):
+            self.assertIn("DARKEN_PARAMS=500,400,1000,275", chromium.text_conf(match))   # bad list
+
+    def test_shim_default_curve_is_freetypes(self) -> None:
         import re
-        for name in ("LCD_STOCK", "LCD_BOX", "LCD_FT_DEFAULT", "LCD_CLEARTYPE"):
-            body = re.search(rf"{name}\[36\] = {{(.*?)}};", src, re.S).group(1)
-            t = [int(x) for x in body.replace("\n", " ").split(",")]
-            rows = [t[0:12], t[12:24], t[24:36]]
-            self.assertEqual([sum(r) for r in rows], [0x110] * 3, name)
-            self.assertEqual(rows[1], rows[1][::-1], name)
-            self.assertEqual(rows[2], rows[0][::-1], name)
+        from fontlab.settings import DARKEN_CURVES
+        src = (Path(__file__).resolve().parent.parent / "chromium/text-shim.c").read_text()
+        body = re.search(r"darken_params\[8\] = {(.*?)};", src).group(1)
+        self.assertEqual(tuple(int(x) for x in body.split(",")), DARKEN_CURVES["freetype"])
 
 
 class VencordTest(TempHome):

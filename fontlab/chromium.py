@@ -6,10 +6,12 @@ gets the same value. Every process loads it; all but Chromium's leave it after o
 It is the only way fontlab reaches these apps, however they are started (app launcher,
 keybind, terminal, AppImage). Flatpak and Snap apps run sandboxed and are out of reach.
 
-Text contrast/gamma (chromium-text.conf): the shim adds --text-contrast/--text-gamma to a
-browser's own command line (browser UI) and to every renderer launch (web pages); Chromium
-does not forward these switches to renderers by itself. The file only exists when the
-values differ from Chromium's own, so at the defaults every app renders as without fontlab.
+Text contrast/gamma and stem darkening (chromium-text.conf): the shim adds
+--text-contrast/--text-gamma to a browser's own command line (browser UI) and to every
+renderer launch (web pages); Chromium does not forward these switches to renderers by
+itself. With DARKEN it also widens glyph outlines inside Skia, like FreeType's stem
+darkening. The file only exists when something differs from Chromium's own defaults, so at
+the defaults every app renders as without fontlab.
 
 Private fontconfig (chromium-fonts.conf), set as FONTCONFIG_FILE by the shim inside the
 Chromium process only (children do not inherit it, see text-shim.c child_env), whenever
@@ -19,10 +21,8 @@ web_fonts is not "system" or chromium_hinting differs from the desktop's hinting
   it. The private file maps that family to the web font, for Chromium apps only; GTK apps
   keep their font. Chromium's own tabs and menus use the web font too. The family is read
   when fontlab applies, so a changed GTK font needs another apply.
-- Not windows: the desktop's own /etc/fonts/fonts.conf, then fontlab's rules for Chromium.
-  Read live by fontconfig, so a fontconfig or distro update needs no new apply.
-- windows: the system config minus the user's conf.d, plus the Windows web-font map and
-  fontlab's own render settings. This one lists the system files when fontlab applies.
+The file includes the desktop's own /etc/fonts/fonts.conf, then adds fontlab's rules for
+Chromium. fontconfig reads it live, so a fontconfig or distro update needs no new apply.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from pathlib import Path
 
 from . import desktop, fontconfig, paths
 from .fsutil import remove, replace_block, write_if_changed
-from .settings import BY_KEY, CHROMIUM_DARKENING, WEB_FONTS
+from .settings import BY_KEY, DARKEN_AMOUNT, DARKEN_CURVES, WEB_FONTS
 from .state import State
 
 # Browsers for the preview windows (they can show a test page with --app).
@@ -55,27 +55,42 @@ def browser() -> str | None:
     return None
 
 
+def freetype_curve(properties: str | None) -> tuple[int, ...] | None:
+    """The darkening curve FreeType's autofitter uses with these FREETYPE_PROPERTIES, or
+    None when it does not darken (its default). Inter and most web fonts are TrueType,
+    which hintslight sends through the autofitter; CFF darkening does not reach them."""
+    values = dict(t.split("=", 1) for t in (properties or "").split() if "=" in t)
+    if values.get("autofitter:no-stem-darkening") != "0":
+        return None
+    try:
+        curve = tuple(int(v) for v in values.get("autofitter:darkening-parameters", "").split(","))
+    except ValueError:
+        curve = ()
+    return curve if len(curve) == 8 else DARKEN_CURVES["freetype"]
+
+
+def darkening_curve(state: State) -> tuple[int, ...] | None:
+    """The FreeType curve Chromium's stem darkening follows, or None for off. match reads
+    FREETYPE_PROPERTIES as /etc/environment has it once fontlab applies."""
+    choice = state["chromium_darkening"]
+    if choice == "off":
+        return None
+    if choice == "match":
+        return freetype_curve(desktop.freetype_properties(state))
+    return DARKEN_CURVES[choice]
+
+
 def text_conf(state: State) -> str | None:
-    """None when contrast, gamma, LCD filter, grayscale gamma/contrast and runtime
-    stem darkening are all at Chromium's own defaults: nothing to add.
-    Any in-memory Skia patch (LCD_FILTER, GRAY_*, STEM_DARKEN) also keeps the shim in
-    LD_PRELOAD for Chromium's child processes (chromium/text-shim.c)."""
-    lf = state["chromium_lcd_filter"]
-    gg = state["chromium_gray_gamma"]
-    gc = state["chromium_gray_contrast"]
-    sd = CHROMIUM_DARKENING[state["chromium_darkening"]]
+    """None when contrast and gamma are at Chromium's own defaults and darkening is off:
+    nothing to add. DARKEN also keeps the shim in LD_PRELOAD for Chromium's child processes,
+    which each hook their own Skia (chromium/text-shim.c)."""
+    curve = darkening_curve(state)
     if (state["contrast"] == BY_KEY["contrast"].default and state["gamma"] == BY_KEY["gamma"].default
-            and lf == "stock" and gg == "match" and gc == "match" and sd is None):
+            and curve is None):
         return None
     lines = [f"CONTRAST={state['contrast']}", f"GAMMA={state['gamma']}"]
-    if lf != "stock":
-        lines.append(f"LCD_FILTER={lf}")
-    if gc != "match":
-        lines.append(f"GRAY_CONTRAST={gc}")
-    if gg != "match":
-        lines.append(f"GRAY_GAMMA={gg}")
-    if sd is not None:
-        lines.append(f"STEM_DARKEN={sd}")
+    if curve is not None:
+        lines += [f"DARKEN={DARKEN_AMOUNT}", "DARKEN_PARAMS=" + ",".join(map(str, curve))]
     return "\n".join(lines) + "\n"
 
 
@@ -101,9 +116,9 @@ def system_ui_rule(state: State) -> str:
 def hint_rule(state: State) -> str:
     """fontconfig rule giving Chromium its own grid fitting (chromium_hinting).
 
-    Chromium and FreeType want opposite values: none/slight keeps subpixel spacing, while
-    full runs bytecode hints that land glyphs off the pixels Windows puts them on. The rule
-    comes after 70-fontlab-render.conf, so it wins for Chromium only, monospace included.
+    Chromium (Fontations) and FreeType hint differently: Fontations runs the bytecode
+    interpreter for full and its own autohinter for slight. The rule comes after
+    70-fontlab-render.conf, so it wins for Chromium only, monospace included.
     Empty when hinting and mono_hinting both equal chromium_hinting. With FreeType/GTK
     darkening on, the icon font rules are repeated after it so icon fonts stay unhinted."""
     style = state["chromium_hinting"]
@@ -119,8 +134,6 @@ def hint_rule(state: State) -> str:
 def fonts_conf(state: State) -> str | None:
     """The private fontconfig file, None when Chromium can use the normal one."""
     rules = hint_rule(state) + system_ui_rule(state)
-    if state["web_fonts"] == "windows":
-        return private_fonts_conf(rules, windows=True)
     if not rules:
         return None
     return _document(f'  <include ignore_missing="yes">{escape(str(paths.SYSTEM_FONTCONFIG_DIR.parent / "fonts.conf"))}</include>\n'
@@ -133,55 +146,26 @@ def _document(body: str) -> str:
             f"<fontconfig>\n{body}</fontconfig>\n")
 
 
-# Mac-only CSS names. Windows has no font by these names, so Chrome there skips them and
-# takes the next family in the list (usually "Segoe UI"). Omarchy's 50-omarchy.conf aliases
-# them to Liberation Sans with <prefer>, and Chromium takes any font whose family is the
-# first one after substitution, whatever the binding. Putting the name itself first again
-# matches no font, so Chromium moves on, as on Windows.
-WINDOWS_UNKNOWN = ("-apple-system", "BlinkMacSystemFont")
-
-
-def windows_late_rules() -> str:
-    """Rules that must run after the system confs in Windows mode."""
-    return ("  <!-- Mac-only names resolve to nothing, as on Windows. -->\n" + "".join(
-        '  <match target="pattern">\n'
-        f'    <test name="family" qual="any"><string>{escape(n)}</string></test>\n'
-        f'    <edit name="family" mode="prepend_first" binding="strong"><string>{escape(n)}</string></edit>\n'
-        "  </match>\n" for n in WINDOWS_UNKNOWN))
-
-
-def private_fonts_conf(rules: str, *, windows: bool, user_confs: list[Path] | None = None,
-                       preview_fonts: Path | None = None) -> str:
-    """The system config with the user's conf.d swapped for user_confs (default: the
-    render conf). windows adds the Windows web-font map and font folder. rules (fontconfig
-    XML) go right after user_confs. preview_fonts: the comparison window's own font
-    folder, scanned instead of ~/.local/share/fonts/fontlab."""
+def private_fonts_conf(rules: str, user_confs: list[Path], preview_fonts: Path) -> str:
+    """The system config with the user's conf.d swapped for user_confs, for the preset
+    comparison window. rules (fontconfig XML) go right after user_confs. preview_fonts:
+    the window's own font folder, scanned instead of ~/.local/share/fonts/fontlab."""
     p = paths.P
-    windows_map = paths.DATA_DIR / "web-windows.conf"
-    user = [p.render_conf] if user_confs is None else user_confs
-    if windows:
-        rules = windows_late_rules() + rules
     includes: list[Path | str] = []          # str: inline rules
     for f in sorted(paths.SYSTEM_FONTCONFIG_DIR.glob("*.conf")):
-        if windows and windows_map not in includes and f.name >= "45":
-            includes.append(windows_map)        # before distro rules, like Chrome on Windows
         if f.name == "50-user.conf":
-            includes += [*user, rules]
+            includes += [*user_confs, rules]
         else:
             includes.append(f)
-    if windows and windows_map not in includes:
-        includes.append(windows_map)
     if rules not in includes:
         includes.append(rules)
-    dirs = ([p.windows_fonts] if windows else []) + ([preview_fonts] if preview_fonts else [])
     body = "".join(f if isinstance(f, str) else f'  <include ignore_missing="yes">{escape(str(f))}</include>\n'
                    for f in includes)
-    if preview_fonts:
-        body += f"  <selectfont><rejectfont><glob>{escape(str(p.installed_fonts))}/*</glob></rejectfont></selectfont>\n"
+    body += f"  <selectfont><rejectfont><glob>{escape(str(p.installed_fonts))}/*</glob></rejectfont></selectfont>\n"
     return _document("  <dir>/usr/share/fonts</dir>\n"
                      "  <dir>/usr/local/share/fonts</dir>\n"
                      '  <dir prefix="xdg">fonts</dir>\n'
-                     + "".join(f"  <dir>{escape(str(d))}</dir>\n" for d in dirs) +
+                     f"  <dir>{escape(str(preview_fonts))}</dir>\n"
                      "  <cachedir>/var/cache/fontconfig</cachedir>\n"
                      '  <cachedir prefix="xdg">fontconfig</cachedir>\n'
                      + body)
@@ -314,10 +298,7 @@ def apply(state: State, shim: bool) -> bool:
     conf = fonts_conf(state)
     if conf is None:
         changed |= remove(p.chromium_fonts_conf)
-    elif write_if_changed(p.chromium_fonts_conf, conf):
-        changed = True
-        if state["web_fonts"] == "windows":
-            env = dict(os.environ, FONTCONFIG_FILE=str(p.chromium_fonts_conf))
-            subprocess.run(["fc-cache", str(p.windows_fonts)], env=env, check=False)
+    else:
+        changed |= write_if_changed(p.chromium_fonts_conf, conf)
     changed |= apply_session_env(True)
     return changed

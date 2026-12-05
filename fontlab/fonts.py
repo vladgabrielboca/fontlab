@@ -31,7 +31,7 @@ MARKER = ".fontlab-key"
 
 def families() -> list[Package]:
     """Packages whose files fontlab installs as desktop fonts, one folder each."""
-    return [p for p in PACKAGES if p.installs]
+    return list(PACKAGES)
 
 
 @dataclass(frozen=True)

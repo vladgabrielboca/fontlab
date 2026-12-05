@@ -1,6 +1,6 @@
 """Desktop-wide settings outside fontconfig.
 
-gsettings: GTK and the Chromium UI read antialiasing and hinting from here (GNOME schema;
+gsettings: GTK and the Chromium UI read antialiasing (always grayscale) and hinting from here (GNOME schema;
 skipped where it is not installed).
 /etc/environment: FREETYPE_PROPERTIES for FreeType apps, QT_NO_SYNTHESIZED_BOLD for Qt. Root-owned and read at
 login, so changing it needs sudo and a new login.
@@ -53,12 +53,7 @@ def restart_shell() -> None:
 
 
 def gsettings_values(state: State) -> dict[str, str]:
-    aa = state["antialias"]
-    values = {"font-antialiasing": "grayscale" if aa == "grayscale" else "rgba",
-              "font-hinting": state["hinting"]}
-    if aa != "grayscale":
-        values["font-rgba-order"] = aa
-    return values
+    return {"font-antialiasing": "grayscale", "font-hinting": state["hinting"]}
 
 
 def gsettings_available() -> bool:
@@ -134,6 +129,12 @@ def current_environment() -> dict[str, str]:
     if not paths.ENVIRONMENT_FILE.exists():
         return {}
     return _parse(paths.ENVIRONMENT_FILE.read_text())
+
+
+def freetype_properties(state: State) -> str | None:
+    """FREETYPE_PROPERTIES as /etc/environment holds it once fontlab applies (keep: as now)."""
+    current = current_environment().get("FREETYPE_PROPERTIES")
+    return _desired("FREETYPE_PROPERTIES", " ".join(current.split()) if current else None, state)
 
 
 def environment_text(current_text: str, state: State) -> str:

@@ -3,23 +3,19 @@
 //    __libc_start_main) and injects them into renderers (Chromium does not forward these
 //    Skia switches to renderers), via both the zygote fork socket and no-zygote exec*.
 //  - sets FONTCONFIG_FILE to ~/.config/fontlab/chromium-fonts.conf (when present and not
-//    already set), so CSS system-ui and Windows web fonts work even when an app is launched
-//    from a keybind, a terminal or the app launcher. Only the Chromium process that loaded
-//    the shim reads it: every exec*/posix_spawn from it drops the variable again, so a
-//    terminal, editor or helper the app starts keeps the desktop's own fontconfig.
+//    already set), so CSS system-ui works even when an app is launched from a keybind, a
+//    terminal or the app launcher. Only the Chromium process that loaded the shim reads it:
+//    every exec*/posix_spawn from it drops the variable again, so a terminal, editor or
+//    helper the app starts keeps the desktop's own fontconfig.
+//  - with DARKEN=<amount>, hooks SkScalerContext::generateImageFromPath and widens each
+//    glyph outline horizontally before Skia rasterizes it, the way FreeType's stem
+//    darkening does (FT_Outline_EmboldenXY, size curve from af_loader_compute_darkening).
+//    The shim then stays in LD_PRELOAD so every Chromium process patches its own Skia.
 // Safe to load session-wide via LD_PRELOAD: non-Chromium processes exit shim_init() after
 // a single access() check and hit a one-branch fast path in every hooked call. All real_*
 // symbols are resolved in shim_init() so forked children never call dlsym(). REAL() still
 // resolves one on first use, because constructors of the program's own libraries run
 // before shim_init() and may spawn or exec (fork() comes later, when all are set).
-//  - with LCD_FILTER=box|ft-default|cleartype, swaps Skia's subpixel (LCD) filter table in
-//    memory in every Chromium process (see patch_skia), and stays in LD_PRELOAD so zygote,
-//    GPU and utility processes load it too.
-//  - with GRAY_GAMMA/GRAY_CONTRAST or STEM_DARKEN, hooks SkScalerContext::GenerateImageFromPath
-//    (located dynamically from the unique LCD_STOCK table reference, failing safely to no-op on
-//    unrecognized builds) to give grayscale (kA8) text its own linear-light gamma/contrast LUT
-//    (fixing Electron apps and composited dark layers) and/or apply size-aware, grid-preserving
-//    stem darkening to every font including web fonts.
 // Values: ~/.config/fontlab/chromium-text.conf, written by fontlab, or $FONTLAB_TEXT_CONF.
 // Missing file = no change.
 // Fork message (base::Pickle): u32 payload_size | i32 cmd | str process_type | i32 argc | argc x str | rest
@@ -57,24 +53,18 @@ static int is_chromium = 0;
 static int is_browser = 0;   // a web browser (BROWSER_EXES), not an Electron or CEF app
 static char fc_env[600];     // "FONTCONFIG_FILE=<path>" when the shim set it, else empty
 
-enum lcd_mode { LCD_STOCK_MODE = 0, LCD_BOX_MODE = 1, LCD_FT_DEFAULT_MODE = 2, LCD_CLEARTYPE_MODE = 3 };
-static int lcd_mode = LCD_STOCK_MODE;
-static double cfg_contrast = 0.2;
-static double cfg_gamma = 1.2;
-static int have_gray_override = 0;
-static double gray_contrast = 0.2;
-static double gray_gamma = 1.2;
-static double stem_boost = 0.0;
+// Stem darkening: total x widening in pixels =
+//   darken_amount * curve(STEM_PER_1000 * ppem) / 400 * ppem / 16.
+// curve() is FreeType's darkening-parameters (4 points, x = stem width scaled to 1000 units
+// at that ppem, y = darkening in 1/1000 em). Default: FreeType's own default.
+static double darken_amount = 0.0;
+static double darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
+#define STEM_PER_1000 90.0   // Inter's vertical stems (180 of 2048 units); FreeType measures per font
 
 static void load_conf(void) {
   have_extra = 0;
-  lcd_mode = LCD_STOCK_MODE;
-  cfg_contrast = 0.2;
-  cfg_gamma = 1.2;
-  have_gray_override = 0;
-  stem_boost = 0.0;
-  char path[512], line[128], c[32] = "", g[32] = "", lf[32] = "";
-  char gc[32] = "", gg[32] = "", sd[32] = "";
+  darken_amount = 0.0;
+  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
   const char *home = getenv("HOME");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
@@ -83,32 +73,24 @@ static void load_conf(void) {
   FILE *f = fopen(path, "r");
   if (!f) return;
   while (fgets(line, sizeof line, f)) {
+    double q[8];
     sscanf(line, "CONTRAST=%31[0-9.]", c);
     sscanf(line, "GAMMA=%31[0-9.]", g);
-    sscanf(line, "LCD_FILTER=%31[a-z-]", lf);
-    sscanf(line, "GRAY_CONTRAST=%31[0-9.]", gc);
-    sscanf(line, "GRAY_GAMMA=%31[0-9.]", gg);
-    sscanf(line, "STEM_DARKEN=%31[0-9.]", sd);
+    sscanf(line, "DARKEN=%31[0-9.]", d);
+    if (sscanf(line, "DARKEN_PARAMS=%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+               q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7) == 8 &&
+        q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6])
+      memcpy(darken_params, q, sizeof q);
   }
   fclose(f);
-  if (!strcmp(lf, "box")) lcd_mode = LCD_BOX_MODE;
-  else if (!strcmp(lf, "ft-default")) lcd_mode = LCD_FT_DEFAULT_MODE;
-  else if (!strcmp(lf, "cleartype")) lcd_mode = LCD_CLEARTYPE_MODE;
   if (*c && *g) {
-    cfg_contrast = strtod(c, NULL);
-    cfg_gamma = strtod(g, NULL);
     snprintf(extra[0], sizeof extra[0], "--text-contrast=%s", c);
     snprintf(extra[1], sizeof extra[1], "--text-gamma=%s", g);
     have_extra = 1;
   }
-  if (*gc || *gg) {
-    gray_contrast = *gc ? strtod(gc, NULL) : cfg_contrast;
-    gray_gamma = *gg ? strtod(gg, NULL) : cfg_gamma;
-    have_gray_override = 1;
-  }
-  if (*sd) {
-    double v = strtod(sd, NULL);
-    if (v > 0.0 && v <= 1.5) stem_boost = v;
+  if (*d) {
+    double v = strtod(d, NULL);
+    if (v > 0.0 && v <= 2.0) darken_amount = v;
   }
 }
 
@@ -124,202 +106,233 @@ static void load_fontconfig(void) {
   }
 }
 
-// ---- Math helpers without libm (keeps the session-wide preload free of libm.so) ----
-static double clamp01(double x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
-
-static double pow01(double x, double p) {
-  if (x <= 0.0) return 0.0;
-  if (x >= 1.0) return 1.0;
-  // Range-reduced natural log: x = m * 2^e, m in [0.5, 1.0], then log(m) via atanh series.
-  int e = 0;
-  double m = x;
-  while (m < 0.5) { m *= 2.0; e--; }
-  while (m > 1.0) { m *= 0.5; e++; }
-  double t = (m - 1.0) / (m + 1.0), t2 = t * t;
-  double lnm = 2.0 * t * (1.0 + t2 * (1.0/3.0 + t2 * (1.0/5.0 + t2 * (1.0/7.0 + t2 * (1.0/9.0 + t2 * (1.0/11.0))))));
-  double y = p * (lnm + (double)e * 0.69314718055994530942);
-  // exp(y) = 2^k * exp(r), |r| <= ln(2)/2
-  double kf = y * 1.44269504088896340736;
-  int k = (int)(kf >= 0.0 ? kf + 0.5 : kf - 0.5);
-  double r = y - (double)k * 0.69314718055994530942;
-  double er = 1.0 + r * (1.0 + r * (0.5 + r * (1.0/6.0 + r * (1.0/24.0 + r * (1.0/120.0 + r * (1.0/720.0 + r / 5040.0))))));
-  while (k > 0) { er *= 2.0; k--; }
-  while (k < 0) { er *= 0.5; k++; }
-  return clamp01(er);
-}
-
-static uint8_t round_u8(double v, int maxv) {
-  long n = (long)(clamp01(v) * (double)maxv + 0.5);
-  return (uint8_t)(n < 0 ? 0 : (n > maxv ? maxv : n));
-}
-
-// Exact port of Skia's SkTMaskGamma_build_correcting_lut (src/core/SkMaskGamma.cpp).
-static void build_gamma_lut(uint8_t lut[256], double src, double contrast, double gamma) {
-  double dst = 1.0 - src;
-  double lin_src = pow01(src, gamma);
-  double lin_dst = pow01(dst, gamma);
-  double adj_c = contrast * lin_dst;
-  double diff = src - dst;
-  int near_mid = (diff > -1e-4 && diff < 1e-4);
-  for (int i = 0; i < 256; i++) {
-    double raw = (double)i / 255.0;
-    double a = raw + (1.0 - raw) * adj_c * raw;
-    double lin_out = lin_src * a + (1.0 - a) * lin_dst;
-    double out = pow01(lin_out, 1.0 / gamma);
-    double res = near_mid ? a : (out - dst) / diff;
-    lut[i] = round_u8(res, 255);
-  }
-}
-
-// ---- Skia LCD filter + GenerateImageFromPath hook ----
-// Skia renders subpixel glyphs from outlines (Chromium uses Fontations, so all of them)
-// with pack4xHToMask() in SkScalerContext.cpp: 4 samples per pixel, then a 12-tap FIR per
-// colour channel from a compiled-in uint32[36] table (a Gaussian, sigma 5/3 sample). That
-// is wider than ClearType, so text looks soft. The shim finds the table by content in the
-// read-only segments of the main executable (Chromium, Electron) and of libcef.so /
-// libelectron*.so (CEF apps such as Spotify), and overwrites it in this process only
-// (copy-on-write page). Renderers forked from the zygote inherit the patched page.
-// Measurements: docs/research/experiments.md, Experiments 5 and 13.
+// ---- Locating SkScalerContext::generateImageFromPath ----
+// pack4xHToMask() in SkScalerContext.cpp is the only code that reads Skia's compiled-in
+// LCD filter table (uint32[36]). The shim finds the table by content in the read-only
+// segments of the main executable (Chromium, Electron) or libcef.so / libelectron*.so,
+// then the one instruction that loads its address, then the function around it, and its
+// single caller, generateImageFromPath. Any mismatch leaves Skia untouched.
 static const uint32_t LCD_STOCK[36] = {
   3, 11, 28, 51, 64, 57, 36, 16, 5, 1, 0, 0,
   0, 2, 8, 22, 43, 61, 61, 43, 22, 8, 2, 0,
   0, 0, 1, 5, 16, 36, 57, 64, 51, 28, 11, 3};
-// Each table has 3 rows of 12 taps summing to 0x110 (272), B = reversed(R), G symmetric.
-// box: 1-pixel box filter (sharpest, exact Windows chroma 0.415 with hinting=none).
-static const uint32_t LCD_BOX[36] = {
-  0, 0, 23, 68, 68, 68, 45, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 68, 68, 68, 68, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 45, 68, 68, 68, 23, 0, 0};
-// ft-default: FreeType FT_LCD_FILTER_DEFAULT [8, 77, 86, 77, 8]/256 on Skia's 4x grid.
-static const uint32_t LCD_FT_DEFAULT[36] = {
-  0, 4, 25, 61, 69, 64, 43, 6, 0, 0, 0, 0,
-  0, 0, 2, 6, 61, 67, 67, 61, 6, 2, 0, 0,
-  0, 0, 0, 0, 6, 43, 64, 69, 61, 25, 4, 0};
-// cleartype: tight 5-tap [1, 3, 4, 3, 1]/12 — lower R/B fringe peak, curbs 3D pop-out.
-static const uint32_t LCD_CLEARTYPE[36] = {
-  0, 11, 28, 51, 68, 57, 40, 17, 0, 0, 0, 0,
-  0, 0, 6, 17, 51, 62, 62, 51, 17, 6, 0, 0,
-  0, 0, 0, 0, 17, 40, 57, 68, 51, 28, 11, 0};
-
-// Precomputed tables for hook_generate_image_from_path (zero float math on hot path).
-// 9 luminance buckets match Skia's SkMaskGamma<3, 3, 3> quantization (src = b / 8.0).
-static uint8_t gray_luts[9][256];
-static uint8_t ref_mid[9];
-static uint8_t ref_q1[9];
-// 6 size-taper levels: idx 0 = off (size >= 15), idx 5 = full (size <= 10).
-static uint8_t darken_a8[6][256];
-static uint8_t darken_r5[6][32];
-static uint8_t darken_g6[6][64];
-
-static void init_hook_tables(void) {
-  if (have_gray_override) {
-    uint8_t tmp[256];
-    for (int b = 0; b < 9; b++) {
-      double src = (double)b / 8.0;
-      build_gamma_lut(tmp, src, cfg_contrast, cfg_gamma);
-      ref_mid[b] = tmp[128];
-      ref_q1[b] = tmp[64];
-      build_gamma_lut(gray_luts[b], src, gray_contrast, gray_gamma);
-    }
-  }
-  if (stem_boost > 0.0) {
-    for (int idx = 0; idx < 6; idx++) {
-      double k = stem_boost * ((double)idx / 5.0);
-      for (int i = 0; i < 256; i++) {
-        double a = (double)i / 255.0;
-        darken_a8[idx][i] = round_u8(a + k * a * (1.0 - a), 255);
-      }
-      for (int i = 0; i < 32; i++) {
-        double a = (double)i / 31.0;
-        darken_r5[idx][i] = round_u8(a + k * a * (1.0 - a), 31);
-      }
-      for (int i = 0; i < 64; i++) {
-        double a = (double)i / 63.0;
-        darken_g6[idx][i] = round_u8(a + k * a * (1.0 - a), 63);
-      }
-    }
-  }
-}
 
 #if defined(__x86_64__)
-// Exact ABI layouts of SkMaskBuilder (same prefix as SkMask) and SkMaskGamma::PreBlend.
-typedef struct {
-  uint8_t *fImage;
-  int32_t fLeft, fTop, fRight, fBottom;
-  uint32_t fRowBytes;
-  uint8_t fFormat;   // 1 = kA8_Format, 4 = kLCD16_Format
-} SkMaskView;
-
-typedef struct {
-  const void *fParent;
-  const uint8_t *fR;
-  const uint8_t *fG;
-  const uint8_t *fB;
-} SkPreBlendView;
-
-typedef void (*gen_img_fn)(const SkMaskView *mask, const void *path,
-                           const SkPreBlendView *preBlend,
-                           int doBGR, int doVert, int a8LCD, int hairline);
+// The hook passes 7 integer arguments through, so it forwards both known signatures:
+//   current Skia:  void SkScalerContext::generateImageFromPath(const SkGlyph&, void* image)
+//   older Skia:    static GenerateImageFromPath(SkMaskBuilder&, const SkPath&, PreBlend&, 4 x bool)
+// Only the first is darkened; the second is passed through unchanged.
+typedef void (*gen_img_fn)(void *, void *, void *, long, long, long, long);
 static gen_img_fn orig_gen_img = NULL;
+static uintptr_t skia_lo, skia_hi;   // mapped range of the object holding Skia
 
-static int pick_lum_bucket(const SkPreBlendView *pb) {
-  int mid = (pb && pb->fG) ? pb->fG[128] : 128;
-  int q1  = (pb && pb->fG) ? pb->fG[64]  : 64;
-  int best = 4, best_err = 1000000;
-  for (int b = 0; b < 9; b++) {
-    int dm = mid - (int)ref_mid[b];
-    int dq = q1  - (int)ref_q1[b];
-    int err = dm * dm * 4 + dq * dq;
-    if (err < best_err) { best_err = err; best = b; }
-  }
-  return best;
+// Layouts checked on Skia in Chromium 139 to 158 (x86-64):
+//   SkScalerContext: vtable, then fRec: fTextSize at +12, fPost2x2[1][1] at +36.
+//   SkGlyph: u16 width, u16 height, i16 top, i16 left, void* fImage at +8, PathData* at +16.
+//   SkGlyph::PathData: SkPath at +8, whose first field is sk_sp<SkPathData>.
+//   SkPathData: spans {ptr, count} for points +48, conics +64, verbs +80; float bounds[4]
+//   at +96; header 128 bytes, then the points, then the verbs, stored inline.
+#define SPD_HEADER 128
+#define MAX_POINTS 8192
+
+typedef struct { float x, y; } Pt;
+
+static double sqrt_pos(double x) {   // no libm in the session-wide preload
+  double r = x > 1.0 ? x : 1.0;
+  for (int i = 0; i < 40; i++) r = 0.5 * (r + x / r);
+  return r;
 }
 
-static void hook_generate_image_from_path(const SkMaskView *mask, const void *path,
-                                          const SkPreBlendView *preBlend,
-                                          int doBGR, int doVert, int a8LCD, int hairline) {
-  SkPreBlendView custom;
-  const SkPreBlendView *use_pb = preBlend;
-  if (have_gray_override && mask && mask->fFormat == 1 && preBlend) {
-    int b = pick_lum_bucket(preBlend);
-    custom.fParent = preBlend->fParent;
-    custom.fR = gray_luts[b];
-    custom.fG = gray_luts[b];
-    custom.fB = gray_luts[b];
-    use_pb = &custom;
-  }
-  orig_gen_img(mask, path, use_pb, doBGR, doVert, a8LCD, hairline);
-  if (stem_boost > 0.0 && mask && mask->fImage && (mask->fFormat == 1 || mask->fFormat == 4)) {
-    int w = mask->fRight - mask->fLeft;
-    int h = mask->fBottom - mask->fTop;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
-    if (h <= 3 && w <= 4) return;   // skip tiny punctuation
-    int size_est = (mask->fTop < 0) ? -mask->fTop : h;
-    if (size_est >= 15) return;
-    int idx = (size_est <= 10) ? 5 : (15 - size_est);
-    if (mask->fFormat == 1) {
-      if (mask->fRowBytes < (uint32_t)w) return;
-      const uint8_t *lut = darken_a8[idx];
-      for (int y = 0; y < h; y++) {
-        uint8_t *row = mask->fImage + (size_t)y * mask->fRowBytes;
-        for (int x = 0; x < w; x++) row[x] = lut[row[x]];
-      }
-    } else if (mask->fFormat == 4) {
-      if (mask->fRowBytes < (uint32_t)w * 2) return;
-      const uint8_t *lr = darken_r5[idx];
-      const uint8_t *lg = darken_g6[idx];
-      for (int y = 0; y < h; y++) {
-        uint16_t *row = (uint16_t *)(mask->fImage + (size_t)y * mask->fRowBytes);
-        for (int x = 0; x < w; x++) {
-          uint16_t v = row[x];
-          if (!v || v == 0xffff) continue;
-          row[x] = (uint16_t)(((uint16_t)lr[v >> 11] << 11) |
-                              ((uint16_t)lg[(v >> 5) & 63] << 5) |
-                              (uint16_t)lr[v & 31]);
-        }
-      }
+static double darken_curve(double stem) {
+  const double *p = darken_params;
+  if (stem < p[0]) return p[1];
+  for (int i = 0; i < 3; i++)
+    if (stem < p[2 * i + 2]) {
+      double x0 = p[2 * i], y0 = p[2 * i + 1], x1 = p[2 * i + 2], y1 = p[2 * i + 3];
+      return x1 > x0 ? y0 + (stem - x0) * (y1 - y0) / (x1 - x0) : y1;
     }
+  return p[7];
+}
+
+// FreeType FT_Outline_EmboldenXY for one closed contour, x only, y-up coordinates. Grows
+// the outline by 2*xs: the left edge stays, the right edge moves by 2*xs.
+static void embolden_x(Pt *p, int first, int last, double xs, int truetype) {
+  double inx = 0, iny = 0, ax = 0, ay = 0, l_in = 0, l_anchor = 0;
+  int i, j, k;
+  for (i = last, j = first, k = -1; j != i && i != k; j = j < last ? j + 1 : first) {
+    double ox, oy, l_out;
+    if (j != k) {
+      ox = (double)p[j].x - p[i].x;
+      oy = (double)p[j].y - p[i].y;
+      l_out = sqrt_pos(ox * ox + oy * oy);
+      if (l_out < 1e-6) continue;
+      ox /= l_out;
+      oy /= l_out;
+    } else {
+      ox = ax; oy = ay; l_out = l_anchor;
+    }
+    if (l_in != 0) {
+      if (k < 0) { k = i; ax = inx; ay = iny; l_anchor = l_in; }
+      double d = inx * ox + iny * oy, sx = 0;
+      if (d > -0.9375) {   // skip near-reversals, like FreeType
+        d += 1.0;
+        sx = iny + oy;
+        double q = ox * iny - oy * inx;
+        if (truetype) { sx = -sx; q = -q; }
+        double l = l_in < l_out ? l_in : l_out;
+        sx = (xs * q <= l * d) ? sx * xs / d : sx * l / q;
+      }
+      for (; i != j; i = i < last ? i + 1 : first) p[i].x += (float)(xs + sx);
+    } else {
+      i = j;
+    }
+    inx = ox; iny = oy; l_in = l_out;
   }
+}
+
+static int verb_points(uint8_t v) {   // SkPathVerb: Move, Line, Quad, Conic, Cubic, Close
+  static const int n[6] = {1, 1, 2, 2, 3, 0};
+  return v < 6 ? n[v] : -1;
+}
+
+// Calls fn(first, last) for each contour. Returns 0 on an unknown verb or a count mismatch.
+#define FOR_CONTOURS(verbs, nv, np, BODY) do {                         \
+  size_t pi_ = 0; int first = -1;                                      \
+  for (size_t v_ = 0; v_ < (nv); v_++) {                               \
+    int n_ = verb_points((verbs)[v_]);                                 \
+    if (n_ < 0) return 0;                                              \
+    if ((verbs)[v_] == 0) first = (int)pi_;                            \
+    pi_ += (size_t)n_;                                                 \
+    if (pi_ > (np)) return 0;                                          \
+    if (first >= 0 && (v_ + 1 == (nv) || (verbs)[v_ + 1] == 0)) {      \
+      int last = (int)pi_ - 1;                                         \
+      BODY                                                             \
+      first = -1;                                                      \
+    }                                                                  \
+  }                                                                    \
+  if (pi_ != (np)) return 0;                                           \
+} while (0)
+
+// Widens the outline in pts by amount px, centred on the original, kept inside [lo, hi]
+// (the mask Skia already sized from the original outline). Returns 0 if the path is not
+// one it understands; pts may then be partly changed.
+static int darken_points(Pt *pts, size_t np, const uint8_t *verbs, size_t nv,
+                         double amount, float lo, float hi, float *mnx, float *mxx) {
+  for (size_t i = 0; i < np; i++) pts[i].y = -pts[i].y;   // y-up, as in FreeType
+  double area = 0;
+  FOR_CONTOURS(verbs, nv, np, {
+    for (int a = first, b = last; a <= last; b = a, a++)
+      area += ((double)pts[a].y - pts[b].y) * ((double)pts[a].x + pts[b].x);
+  });
+  int truetype = area < 0;   // FT_Outline_Get_Orientation
+  FOR_CONTOURS(verbs, nv, np, {
+    int closed = last > first && pts[last].x == pts[first].x && pts[last].y == pts[first].y;
+    if (closed) last--;
+    if (last - first >= 2) embolden_x(pts, first, last, amount / 2, truetype);
+    if (closed) pts[last + 1] = pts[first];
+  });
+  float a = 1e30f, b = -1e30f;
+  for (size_t i = 0; i < np; i++) {
+    pts[i].y = -pts[i].y;
+    pts[i].x -= (float)(amount / 2);   // grow both sides by half, not just the right
+    if (pts[i].x < a) a = pts[i].x;
+    if (pts[i].x > b) b = pts[i].x;
+  }
+  float dx = 0;
+  if (b - a >= hi - lo) dx = ((lo + hi) - (a + b)) / 2;   // wider than the mask: centre it
+  else if (a < lo) dx = lo - a;
+  else if (b > hi) dx = hi - b;
+  if (dx != 0)
+    for (size_t i = 0; i < np; i++) pts[i].x += dx;
+  *mnx = a + dx;
+  *mxx = b + dx;
+  return 1;
+}
+
+static int readable_ptr(const void *p) {
+  uintptr_t a = (uintptr_t)p;
+  return a >= 4096 && !(a & 7) && a < ((uintptr_t)1 << 47);
+}
+
+// Builds a darkened copy of the glyph's SkPathData in buf and points pd_copy (a copy of
+// the glyph's PathData) at it. The original path is never written: other threads may
+// share it. Returns 0 when the glyph does not match the expected layout.
+static int darkened_path(void *ctx, uint8_t *glyph, uint8_t *pd_copy,
+                         uint8_t **buf_out) {
+  if (!readable_ptr(ctx) || !readable_ptr(glyph)) return 0;
+  uintptr_t vtbl = *(uintptr_t *)ctx;
+  if (vtbl < skia_lo || vtbl >= skia_hi) return 0;   // not a C++ object: older signature
+  if (*(uintptr_t *)(glyph + 8) < 4096) return 0;   // fImage: the mask being filled (A8: any alignment)
+  const uint8_t *rec = (const uint8_t *)ctx + 8;
+  float size, yy;
+  memcpy(&size, rec + 4, 4);
+  memcpy(&yy, rec + 28, 4);
+  double ppem = (double)size * (yy < 0 ? -yy : yy);
+  if (!(ppem > 1.0 && ppem < 512.0)) return 0;
+  double amount = darken_amount * darken_curve(STEM_PER_1000 * ppem) / 400.0 * ppem / 16.0;
+  if (amount < 0.005) return 0;
+  uint8_t *pd = *(uint8_t **)(glyph + 16);
+  if (!readable_ptr(pd)) return 0;
+  uint8_t *sp = *(uint8_t **)(pd + 8);
+  if (!readable_ptr(sp)) return 0;
+  Pt *pts = *(Pt **)(sp + 48);
+  size_t np = *(size_t *)(sp + 56), nc = *(size_t *)(sp + 72), nv = *(size_t *)(sp + 88);
+  const uint8_t *verbs = *(const uint8_t **)(sp + 80);
+  if ((uint8_t *)pts != sp + SPD_HEADER || verbs != (uint8_t *)(pts + np) || nc != 0 ||
+      np < 3 || np > MAX_POINTS || nv < 2 || nv > MAX_POINTS) return 0;
+  uint16_t w, h;
+  int16_t top, left;
+  memcpy(&w, glyph, 2); memcpy(&h, glyph + 2, 2);
+  memcpy(&top, glyph + 4, 2); memcpy(&left, glyph + 6, 2);
+  const float *bounds = (const float *)(sp + 96);
+  if (!w || !h || bounds[0] < left - 2 || bounds[2] > left + w + 2 ||
+      bounds[1] < top - 2 || bounds[3] > top + h + 2) return 0;
+
+  size_t used = SPD_HEADER + np * sizeof(Pt) + nv;
+  uint8_t *buf = malloc((used + 15) & ~(size_t)15);
+  if (!buf) return 0;
+  memcpy(buf, sp, used);
+  intptr_t shift = buf - sp;
+  for (int off = 48; off <= 80; off += 16) {   // spans that point inside the inline storage
+    uint8_t *p = *(uint8_t **)(sp + off);
+    if (p >= sp && p <= sp + used) *(uint8_t **)(buf + off) = p + shift;
+  }
+  for (int off = 8; off < 48; off += 8) {      // listener array: inline storage pointer
+    uint8_t *p = *(uint8_t **)(sp + off);
+    if (p >= sp && p < sp + SPD_HEADER) *(uint8_t **)(buf + off) = p + shift;
+  }
+  *(int32_t *)buf = 1 << 24;   // refcount nobody can drop to zero: Skia never frees it
+  float mnx, mxx;
+  if (!darken_points((Pt *)(buf + SPD_HEADER), np, buf + SPD_HEADER + np * sizeof(Pt), nv,
+                     amount, (float)left, (float)(left + w), &mnx, &mxx)) {
+    free(buf);
+    return 0;
+  }
+  float *nb = (float *)(buf + 96);
+  nb[0] = mnx;
+  nb[2] = mxx;
+  memcpy(pd_copy, pd, 32);
+  *(uint8_t **)(pd_copy + 8) = buf;
+  *buf_out = buf;
+  return 1;
+}
+
+static void hook_generate_image_from_path(void *a0, void *a1, void *a2, long a3, long a4,
+                                          long a5, long a6) {
+  uint8_t pd_copy[32] __attribute__((aligned(16)));
+  uint8_t *buf = NULL;
+  if (darken_amount > 0.0 && darkened_path(a0, a1, pd_copy, &buf)) {
+    // The glyph is being filled in by this thread under its strike's lock; point it at
+    // the copy for this call only.
+    void **slot = (void **)((uint8_t *)a1 + 16);
+    void *saved = *slot;
+    *slot = pd_copy;
+    orig_gen_img(a0, a1, a2, a3, a4, a5, a6);
+    *slot = saved;
+    if (*(int32_t *)buf == 1 << 24) free(buf);   // else Skia kept a reference: leak it
+    return;
+  }
+  orig_gen_img(a0, a1, a2, a3, a4, a5, a6);
 }
 
 // Decode only safe, position-independent x86-64 prologue instructions. Returns total
@@ -395,6 +408,7 @@ static uintptr_t find_unique_call(uintptr_t start, uintptr_t end, uintptr_t targ
   return hit;
 }
 
+
 static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintptr_t lcd_table_addr) {
   if (orig_gen_img || exec_end <= exec_start + 16) return;
   const uint8_t *b = (const uint8_t *)exec_start;
@@ -414,8 +428,8 @@ static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintp
   if (lea_hits != 1) return;
   uint8_t *fn = find_enclosing_prologue(exec_start, lea_pc);
   if (!fn) return;
-  // Distinguish non-inlined pack4xHToMask (exactly 1 direct caller: GenerateImageFromPath)
-  // from inlined GenerateImageFromPath (>= 2 callers across SkScalerContext backends).
+  // pack4xHToMask, when not inlined, has exactly one direct caller: GenerateImageFromPath.
+  // Otherwise the lea already sits in it, and it has callers in several scaler backends.
   int callers = 0;
   uintptr_t call_pc = find_unique_call(exec_start, exec_end, (uintptr_t)fn, &callers);
   if (callers == 1) {
@@ -463,8 +477,8 @@ static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintp
 struct skia_scan {
   uint32_t *hit;
   int hits;
-  uintptr_t exec_start;
-  uintptr_t exec_end;
+  uintptr_t exec_start, exec_end;   // largest executable segment of that object
+  uintptr_t lo, hi;                 // whole mapped image of that object
 };
 
 static int skia_object(const char *name) {
@@ -478,12 +492,16 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
   (void)size;
   struct skia_scan *s = data;
   if (!skia_object(info->dlpi_name)) return 0;
-  uintptr_t ex_s = 0, ex_e = 0;
+  uintptr_t ex_s = 0, ex_e = 0, lo = UINTPTR_MAX, hi = 0;
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) && ph->p_filesz > (ex_e - ex_s)) {
-      ex_s = info->dlpi_addr + ph->p_vaddr;
-      ex_e = ex_s + ph->p_filesz;
+    if (ph->p_type != PT_LOAD) continue;
+    uintptr_t a = info->dlpi_addr + ph->p_vaddr;
+    if (a < lo) lo = a;
+    if (a + ph->p_memsz > hi) hi = a + ph->p_memsz;
+    if ((ph->p_flags & PF_X) && ph->p_filesz > (ex_e - ex_s)) {
+      ex_s = a;
+      ex_e = a + ph->p_filesz;
     }
   }
   for (int i = 0; i < info->dlpi_phnum; i++) {
@@ -497,6 +515,8 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
         s->hits++;
         s->exec_start = ex_s;
         s->exec_end = ex_e;
+        s->lo = lo;
+        s->hi = hi;
       }
     }
   }
@@ -504,26 +524,14 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void patch_skia(void) {
-  struct skia_scan s = {0, 0, 0, 0};
+#if defined(__x86_64__)
+  struct skia_scan s = {0};
   dl_iterate_phdr(scan_object, &s);
   if (s.hits != 1) return;
-#if defined(__x86_64__)
-  if (have_gray_override || stem_boost > 0.0) {
-    init_hook_tables();
-    install_gen_img_hook(s.exec_start, s.exec_end, (uintptr_t)s.hit);
-  }
+  skia_lo = s.lo;
+  skia_hi = s.hi;
+  install_gen_img_hook(s.exec_start, s.exec_end, (uintptr_t)s.hit);
 #endif
-  if (lcd_mode != LCD_STOCK_MODE) {
-    const uint32_t *tbl = (lcd_mode == LCD_BOX_MODE) ? LCD_BOX :
-                          (lcd_mode == LCD_FT_DEFAULT_MODE) ? LCD_FT_DEFAULT : LCD_CLEARTYPE;
-    long pg = sysconf(_SC_PAGESIZE);
-    if (pg <= 0) return;
-    uintptr_t a = (uintptr_t)s.hit & ~(uintptr_t)(pg - 1);
-    uintptr_t e = ((uintptr_t)s.hit + sizeof LCD_BOX + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
-    if (mprotect((void *)a, e - a, PROT_READ | PROT_WRITE)) return;
-    memcpy(s.hit, tbl, sizeof LCD_BOX);
-    mprotect((void *)a, e - a, PROT_READ);
-  }
 }
 
 // The login session preloads this .so into every process (~/.config/uwsm/env and
@@ -531,8 +539,8 @@ static void patch_skia(void) {
 // The first Chromium binary (its folder holds icudtl.dat) keeps the hook, sets
 // FONTCONFIG_FILE if needed, and drops the .so from LD_PRELOAD, so zygote, GPU, renderers
 // and anything the app opens (a terminal inside an editor, say) do not load it.
-// With an in-memory Skia patch active (LCD_FILTER, GRAY_GAMMA/GRAY_CONTRAST, or STEM_DARKEN)
-// it stays in LD_PRELOAD so each exec'd Chromium process (including the zygote) patches its own copy.
+// With DARKEN set it stays in LD_PRELOAD, so each exec'd Chromium process (the zygote
+// too) hooks its own Skia; renderers forked from the zygote inherit the hook.
 static int file_in_dir(const char *dir, const char *name) {
   char p[1024];
   snprintf(p, sizeof p, "%s/%s", dir, name);
@@ -571,7 +579,7 @@ __attribute__((constructor)) static void shim_init(void) {
   is_chromium = 1;
   load_conf();   // now, not after fork: fopen allocates, a forked child must not
   load_fontconfig();
-  if (lcd_mode != LCD_STOCK_MODE || have_gray_override || stem_boost > 0.0) {
+  if (darken_amount > 0.0) {
     patch_skia();
     return;
   }

@@ -26,11 +26,6 @@ class Paths:
         variable/ the variable fonts heavier weights are made from (packages.py)."""
         return self.home / ".local/share/fontlab/sources"
 
-    @property
-    def windows_fonts(self) -> Path:
-        """Windows fonts package. Not under a scanned font folder: Chromium only."""
-        return self.sources / "windows/fonts"
-
     # --- state --------------------------------------------------------------
     @property
     def config_dir(self) -> Path:

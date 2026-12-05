@@ -25,6 +25,9 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Size-aware darkening via Blink synthetic bold (thinned outlines + OS/2 weight 150) | Experiment 11 | Ink tapers right (+14% at 14px, stock at 36px+), but Skia strokes after hinting, so horizontal edges sit ~0.3-0.5px off grid: blurry, clearest at 32px. |
 | `font-variation-settings` / auto `opsz` on fontconfig system fonts | Experiment 11, 2026-11-22 scratch test | Ignored, pixel-identical. Only `@font-face` web fonts get variations. |
 | Fontconfig `pixelsize` family/`FC_MATRIX`/`FC_EMBOLDEN` selection in Chromium | Experiment 12, 2026-11-30 | Typeface matching has no size, so size rules only reach render params (hintstyle/rgba); Fontations ignores `FC_MATRIX` and `FC_EMBOLDEN` for the matched face. Use a `prep` CVT taper plus a size-dependent hintstyle, and a glyph-program `SHPIX` waiver for x stems. |
+| Mask coverage lift (`chromium_darkening` light/medium/strong, `STEM_DARKEN`, 2026-12-01 to 2026-12-05) | Experiment 15, user's eye | Lifts partial coverage (`a + k*a*(1-a)`), so edge pixels get brighter instead of stems getting wider: the user saw it as bolder but blurrier. Replaced by outline darkening, which lowers the partial-pixel share instead. |
+| Grayscale-only gamma/contrast (`GRAY_GAMMA`, `GRAY_CONTRAST`) on Chromium 158 | Experiment 15 | On Brave 158.1.100.62 the hooked function is the member `SkScalerContext::generateImageFromPath(const SkGlyph&, ...)`, not the static `GenerateImageFromPath(SkMaskBuilder&, ...)` the hook assumed, so these hooks read the wrong arguments. Removed with subpixel support. |
+| `FREETYPE_PROPERTIES` interpreter version 35 vs 40 in Firefox | Experiment 15, headless Zen 1.25b | Pixel-identical at hintslight on Inter: hintslight sends TrueType fonts through the autofitter, which never runs the bytecode interpreter. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -372,3 +375,72 @@ User report after `539e30c`: the thin `s`/`a`/`S` spine is gone, but the address
    - **Split grayscale gamma/contrast (`GRAY_GAMMA=1.8 GRAY_CONTRAST=0.8`):** `0` differing pixels on LCD 14px (`ink 1.000x`, `chroma 77.2`), while `will-change: transform` grayscale dark 14px jumped `+10.2%` (`2315` px) and light 14px stayed balanced (`0.997x`).
    - **Size-aware all-fonts runtime darkening (`STEM_DARKEN=0.45`, taper `size_est` `10..15`):** `12px +18.7%`, `14px +14.1%`, `16px +10.9%`, `28px 0 differing pixels (1.000x)`. Grayscale 14px dark `+16.7%` with `bld3` barely moving (`11.1% -> 13.4%`), light `+9.1%`.
    - Verified clean attach + exit (`rc=0`) on both Brave Origin and Electron (`T3 Code`).
+
+## Experiment 14 (2026-12-01): clarity-vs-boldness sweep of the post-`fd40093` levers
+
+Goal: with the static `darken.py` and the Inter `prep`/`SHPIX` bytecode darkening gone, the remaining Chromium levers are `chromium_darkening` (runtime, size-aware), `contrast`, `gamma`, `chromium_gray_*`, `chromium_hinting` and `ui_weight`. The user reported "anything that makes text a little bolder also makes it slightly blurry", wants the crispest point that is still visibly heavier, and says recommendations look worse in Brave than in the benchmarks.
+
+- **Setup**: Brave Origin `158.1.100.59` (Chromium 158, Fontations), 27" 1440p `scale=1`, 760x1400 page, isolated `FONTCONFIG_FILE` (Inter 4.1 Regular or instanced 430/450 only), isolated `gsettings` keyfile, `FONTLAB_TEXT_CONF` + shim built from HEAD, `env -u LD_PRELOAD`. Captures over CDP (`--screenshot` hangs, see Experiment 10), plus a real Wayland window on DP-1 captured with `grim` for four of the configs.
+- **Sweep**: 62 configs: `w400/430/450` x `chromium_hinting none/slight` x `darkening off/0.25/0.45/0.70` x `contrast 0.2–0.8` x `gamma 1.2–1.4` x gray-only `match/(1.6,0.4)/(1.8,0.8)`, plus 5 `rgb` variants.
+- **Metrics** (per text line, 11–16px body, 20–28px headings): linear-light ink vs stock; `vS`/`hS` edge steepness; `w10` stem width at 10% coverage; `bld3` share of 3-column stems; `bloom` share of bright pixels with a bright horizontal neighbour; `density` = stem mass per covered column. **Clarity index** = `sqrt(vS*hS) / sqrt((bld3/bld3_0)*(bloom/bloom_0))`, so `1.00` = stock.
+
+### Findings
+
+1. **A real Brave window is pixel-identical to the headless harness** for the same config (mean L1 `0.03/255`, max diff `2`, four configs, both grayscale hint styles). GPU raster and Wayland change nothing here, so the "recommendations look worse in Brave" reports are not a rasterizer difference. What the bench cannot show is **size**: the shim's ink gain is `+19–25%` at 11–13px, `+16%` at 14px, `+4%` at 20px and `0` at 28px. Small UI text and compact site text (11–13px) is exactly where that gain peaks, while the bench's 14–16px rows average it away — so a config tuned on body-size rows reads heavier in small UI text than the numbers suggest.
+2. **`gamma 1.3` is the softness in the previous live config.** At identical outlines and darkening, `medium c0.4 g1.2` measures ink `1.150x` with clarity `0.804`; `medium c0.4 g1.3` measures `1.170x` with clarity `0.756` (dark ink `+20.6%`, small text `+22.5%`). The extra ink comes from lifting partial coverage everywhere, so edges stop being binary. Dropping gamma back to Chromium's own `1.2` is the cheapest clarity win available.
+3. **Runtime darkening is the crisp boldening lever; real weight is not.** `darkening 0.45` adds `+15%` ink while stems grow `2.09 -> 2.19px` (`+4.8%`) and 3-column stems `18.8% -> 22.1%`. `ui_weight 450` adds only `+10%` ink but pushes stems to `2.21px` and 3-column stems to `24.9%` (`bloom 16.9% -> 18.6%`), so it spends more width per unit of ink; it also lifts headings by the same `+10%`. `ui_weight 430` is milder (`+6.7%`, `bld3 20.5%`) but still loses to `darkening 0.25` (`+8.8%`, `bld3 20.8%`).
+4. **`contrast` is the cheapest lever in light mode.** At `darkening=off`, `contrast 0.8` gives `+3.6%` overall ink at clarity `0.995`, because it only touches dark-on-light text; it never affects white-on-dark.
+5. **`chromium_hinting=slight` sharpens edges but widens stems.** At equal ink (`1.150x`) `slight` gives edge steepness `1.060` vs `1.035` for `none`, but `w10 2.25` vs `2.19` and `bld3 25.1%` vs `22.1%`. Line widths are identical (Skrifa keeps linear metrics at `kSlight`), and 20px+ text converges. On 1:1 crops at 11–13px the snapped bars read cleaner by eye; the metric composite still prefers `none`. Kept as an alternative preset rather than the default.
+6. **The gray-only override stacks badly with darkening.** `GRAY_GAMMA=1.8 GRAY_CONTRAST=0.8` plus `darkening 0.45` is the chalkiest config measured: ink `1.284x`, clarity `0.622`, bloom `0.291`.
+7. **Ceiling.** Every config above `~1.15x` ink buys the extra weight mostly as width and 3-column stems. `1.15x` (darkening `medium`, `g1.2`) is the practical crisp limit at 109 PPI; `1.10x` (`light`, `contrast 0.6`) is the limit if edge structure matters more than weight.
+
+### Frontier (all grayscale, `chromium_hinting=none`, `w400`, `gamma 1.2` unless noted)
+
+| Config | Ink dark / light | Small 11–13px | Headings | Clarity | `w10` | `bld3` | `bloom` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| stock (`d0 c0.2 g1.2`) | `1.000 / 1.000` | `1.000` | `1.000` | `1.000` | `2.09` | `18.8%` | `16.9%` |
+| `contrast 0.8` only | `1.000 / 1.112` | `1.028` | `1.021` | `0.995` | `2.09` | — | — |
+| `darkening light c0.6` | `1.088 / 1.123` | `1.117` | `1.025` | `0.892` | `2.15` | `21.3%` | `19.7%` |
+| `darkening light c0.8` | `1.088 / 1.156` | `1.125` | `1.031` | `0.893` | `2.16` | `21.5%` | `19.7%` |
+| `Inter 430` | `1.067 / 1.041` | `1.066` | `1.058` | `0.926` | `2.13` | `20.5%` | `18.8%` |
+| `darkening medium c0.4` | `1.163 / 1.123` | `1.192` | `1.026` | `0.804` | `2.19` | `22.1%` | `23.9%` |
+| `medium c0.4 g1.3` (old live) | `1.206 / 1.101` | `1.225` | `1.039` | `0.756` | `2.21` | `23.5%` | `25.1%` |
+| `darkening strong c0.4` | `1.265 / 1.163` | `1.303` | `1.037` | `0.748` | `2.22` | `23.6%` | `27.4%` |
+| `slight + light c0.5` | `1.108 / 1.085` | `1.120` | `1.045` | `0.803` | `2.22` | `24.1%` | `22.5%` |
+| `Inter 450` | `1.110 / 1.070` | `1.106` | `1.098` | `0.846` | `2.21` | `24.9%` | `18.6%` |
+| `medium + gray 1.8/0.8` | `1.398 / 1.084` | `1.386` | `1.103` | `0.622` | `2.32` | `29.3%` | `29.1%` |
+
+### Shipped as presets
+
+`crisp_light` (`darkening light`, `contrast 0.6`, `gamma 1.2`), `crisp_bold` (`medium`, `contrast 0.4`, `gamma 1.2`), `crisp_snap` (`slight`, `light`, `contrast 0.5`). Compare without applying: `fontlab preview --compare crisp_light`.
+
+### Ruled out this run
+
+| Hypothesis | Measured outcome |
+|---|---|
+| `ui_weight 450` (or 430) as the boldness lever | Worse ink-per-clarity than darkening at every level: `+10%` ink for `+5.7%` stem width and 3-column stems at `24.9%`, versus `+8.8%` ink and `20.8%` for `darkening 0.25`. |
+| `gamma 1.3–1.4` with darkening, at these sizes | Raises small-text ink to `+22–25%` while clarity drops `0.804 -> 0.756/0.68`; this is the "bolder but slightly blurry" report. |
+| `GRAY_GAMMA 1.6–2.0` stacked with `chromium_darkening` | Ink `1.22–1.28x`, clarity `0.62–0.67`, bloom `0.27–0.29` and small text `+23–39%`: chalky white stems on navy/blue. |
+| Judging "Brave renders differently" from screenshots | Real window vs headless is identical (`L1 0.03`); the difference is the 11–13px size band, not the raster path. |
+| `rgb` subpixel configs in this comparison | `lcd` + `box4` + `light` measures `1.134x` ink, but a luminance-only `bld3` counts subpixel fringe columns as 3-column bleed, so the numbers are not comparable to the grayscale rows; the user also finds `rgb` softer by eye (Experiment 10). Left out of the ranking. |
+
+## Experiment 15 (2026-12-05): FreeType stem darkening in Chromium by widening outlines
+
+Goal: make Brave look like Zen (Firefox, FreeType) with the `/etc/environment` settings, in grayscale. The user finds Zen clear even where it is bolder, and Chromium flat. Windows captures are no longer a target (their alignment could not be trusted).
+
+- **Setup**: Brave Origin `158.1.100.62` (Chromium 158, Fontations), Zen `1.25b` (WebRender glyphs through FreeType), 27" 1440p `scale=1`, Inter 4.1 from `~/.local/share/fonts/fontlab`. Headless: isolated `FONTCONFIG_FILE` with Inter prepended, grayscale `hintslight`, Wikipedia text plus glyph lines at 13, 14, 16, 16.8 and 17.5px, light (`#202122` on `#fff`) and dark (`#eaecf0` on `#101418`). Brave captured over CDP, Zen with `--screenshot`. Real windows: both browsers on workspace 6 at 125% zoom, captured with `grim`.
+- **Metrics**: linear-light ink per size relative to Zen, edge steepness, and the partial-pixel share (covered pixels that are neither empty nor full: higher reads blurrier).
+
+### Findings
+
+1. **Zen's extra weight is FreeType stem darkening, not gamma.** Zen with darkening off has the same ink as Brave at `--text-gamma=1.0 --text-contrast=0` (`0.995/0.929` vs `0.996/0.934`, light/dark). Firefox blends coverage linearly; Chromium's Linux default `gamma 1.2, contrast 0.2` makes dark text slightly heavier and light text slightly thinner. With darkening (`all` or `strong`), Zen has `+6–10%` ink over stock Brave and a lower partial share (`0.381/0.605` vs `0.412/0.650`): its stems are wider, not softer.
+2. **The live Zen session runs `all`, not `strong`.** The session started before `/etc/environment` changed, so `FREETYPE_PROPERTIES` in it is `cff:no-stem-darkening=0 autofitter:no-stem-darkening=0`. A new login picks up `strong`.
+3. **Outline darkening reproduces it.** The shim now hooks `generateImageFromPath`, copies the glyph's path, widens it in x with a port of `FT_Outline_EmboldenXY`, and lets Skia rasterize the copy. The amount follows FreeType's `af_loader_compute_darkening`: `width px = A * curve(90 * ppem) / 400 * ppem / 16`, with Inter's stems (`180/2048` em, so `90` per 1000) and FreeType's curve or `darkening-parameters`. The outline grows by half on each side, inside the mask Skia already sized (shifted when it would clip; about 6% of glyphs touch an edge). FreeType darkens before hinting and in y too; x only, after Skrifa's hinting, measured the same on `e` crossbars.
+4. **`A = 0.28` matches Zen within 2% at every size** (gamma 1.0, contrast 0): light `0.988–1.008`, dark `0.985–1.020` against Zen `all`; the same `A` with the lucidglyph curve matches Zen `strong`. Partial share stays at Zen's level (`0.396/0.624` vs `0.392/0.616`), while stock Brave measures `0.417/0.657`.
+5. **Real windows agree.** Same Wikipedia block on workspace 6: stock Brave `-6.4%` ink vs Zen `all`; Brave with the shim `-0.9%`. With fontlab's own `match` conf against Zen `strong`: ink ratio `0.998`, and 1:1 crops look the same.
+6. **Electron and CEF**: Vesktop (Chromium 156) has the member signature and gets darkened. Antigravity (Chromium 152) still has the static signature; the vtable check passes it through untouched. Spotify (CEF, Chromium 151): the hook is not placed. No crashes in any of them.
+7. A first version rejected glyphs whose mask pointer was not 8-byte aligned. A8 masks are byte-aligned, so some glyphs were skipped; fixed before the numbers above.
+
+### Shipped
+
+`chromium_darkening = off | match | freetype | lucidglyph` (`match` follows `freetype_darkening`, reading `/etc/environment` for `keep`). Pair it with `gamma 1.0` and `contrast 0.0`. Subpixel text, the LCD filters, the grayscale-only gamma/contrast, the mask lift and the Windows fonts package are gone.

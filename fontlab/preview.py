@@ -9,7 +9,7 @@ The comparison window shows a saved preset without applying it. It starts the br
 the preset's render rules and font files, the user's other fontconfig files, fontlab's
 installed fonts hidden, plus an isolated GLib keyfile so GTK/Chromium reads the preset's
 antialiasing and hinting. When the preset changes Chromium text flags or hooks, the shim
-reads the preset's values instead. FreeType darkening is left out: Chromium uses Fontations.
+reads the preset's values instead, stem darkening included.
 
 Each window has its own profile under ~/.cache/fontlab/preview, so it never touches the
 main browser session and the two windows are separate Chromium processes.
@@ -73,8 +73,7 @@ def compare_setup(state: State) -> dict[str, str]:
     render, web = fontconfig.confs(state, sets)
     ours = {p.render_conf.name: d / "render.conf"}
     write_if_changed(ours[p.render_conf.name], render)
-    windows = state["web_fonts"] == "windows"
-    if web and not windows:        # windows: Chromium's private config has no web conf
+    if web:
         write_if_changed(d / "web.conf", web)
         ours[p.web_conf.name] = d / "web.conf"
     own = {f.name: f for f in sorted(p.fontconfig_dir.glob("*.conf"))
@@ -84,21 +83,18 @@ def compare_setup(state: State) -> dict[str, str]:
     conf = d / "fonts.conf"
     write_if_changed(conf, chromium.private_fonts_conf(
         chromium.hint_rule(state) + chromium.system_ui_rule(state),
-        windows=windows, user_confs=user, preview_fonts=font_dir))
+        user_confs=user, preview_fonts=font_dir))
     env = dict(os.environ, FONTCONFIG_FILE=str(conf))
     subprocess.run(["fc-cache", str(font_dir)], env=env, check=False,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # Isolate gsettings via GLib's keyfile backend so Chromium reads the preset's
-    # antialiasing/rgba/hinting instead of the live desktop's dconf (Experiment 13).
+    # grayscale antialiasing and hinting instead of the live desktop's dconf (Experiment 13).
     xdg = d / "xdg"
     keyfile = xdg / "glib-2.0/settings/keyfile"
     keyfile.parent.mkdir(parents=True, exist_ok=True)
-    aa = "grayscale" if state["antialias"] == "grayscale" else "rgba"
-    order = state["antialias"] if state["antialias"] in ("rgb", "bgr") else "rgb"
     keyfile.write_text(f"[org/gnome/desktop/interface]\n"
-                       f"font-antialiasing='{aa}'\n"
-                       f"font-rgba-order='{order}'\n"
+                       f"font-antialiasing='grayscale'\n"
                        f"font-hinting='{state['chromium_hinting']}'\n")
     env["GSETTINGS_BACKEND"] = "keyfile"
     env["XDG_CONFIG_HOME"] = str(xdg)

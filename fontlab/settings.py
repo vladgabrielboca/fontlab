@@ -14,7 +14,13 @@ def steps(start: float, stop: float, step: float, digits: int) -> tuple[str, ...
 
 HINT_STYLES = ("none", "slight", "medium", "full")
 WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight above 400
-CHROMIUM_DARKENING = {"off": None, "light": "0.25", "medium": "0.45", "strong": "0.70"}
+# chromium_darkening: off, match (follow freetype_darkening), or a FreeType curve
+# (darkening-parameters). The shim widens outlines by DARKEN_AMOUNT * curve (chromium.py).
+DARKEN_CURVES = {
+    "freetype": (500, 400, 1000, 275, 1667, 275, 2333, 0),     # FreeType's default
+    "lucidglyph": (500, 400, 1000, 400, 2500, 400, 4000, 0),   # freetype_darkening "strong"
+}
+DARKEN_AMOUNT = "0.28"  # matches Firefox's ink on Inter at 13-17.5px within 2% (Experiment 15)
 
 
 @dataclass(frozen=True)
@@ -28,11 +34,7 @@ class WebFont:
 WEB_FONTS: dict[str, WebFont] = {
     "system": WebFont(None, None, None),
     "inter": WebFont("Inter", "Inter", "inter"),
-    "windows": WebFont(None, "Segoe UI", "windows"),   # Chromium only; other apps keep Inter
 }
-
-
-SUBPIXEL = (("antialias", ("rgb", "bgr")),)
 
 
 @dataclass(frozen=True)
@@ -52,21 +54,15 @@ class Setting:
 
 
 SETTINGS: tuple[Setting, ...] = (
-    # Rendering: fontconfig (every app) and gsettings (GTK, Chromium UI).
-    Setting("antialias", "Rendering", "Antialiasing", ("grayscale", "rgb", "bgr"), "grayscale",
-            "grayscale: no colour fringes. rgb/bgr: subpixel text using the monitor's RGB/BGR stripes.",
-            "every app"),
+    # Rendering: fontconfig (every app) and gsettings (GTK, Chromium UI). Antialiasing is
+    # always grayscale.
     Setting("hinting", "Rendering", "Desktop hinting", HINT_STYLES, "slight",
             "Grid fitting for native desktop apps (not Chromium). slight snaps vertically only. "
-            "full snaps to whole pixels like Windows on hinted fonts.",
+            "full snaps to whole pixels on hinted fonts.",
             "GTK, Qt, terminals, Firefox (Chromium uses its own below)"),
     Setting("mono_hinting", "Rendering", "Monospace hinting", HINT_STYLES, "slight",
             "Grid fitting for monospace fonts, kept apart so terminal cell widths stay stable.",
             "terminals and code editors (Chromium uses its own below)"),
-    Setting("lcdfilter", "Rendering", "Desktop LCD filter", ("default", "light", "legacy", "none"), "light",
-            "Subpixel fringe filter for native FreeType apps (Chromium ignores this). light: crisp "
-            "with minimal fringes. none: sharpest, most fringes.",
-            "GTK, Qt, terminals, Firefox (not Chromium)", active_when=SUBPIXEL),
     Setting("small_bold", "Rendering", "GTK fake bold (<14px)", ("off", "on"), "off",
             "fontconfig synthetic bold for text smaller than 14px. Icon fonts are excluded.",
             "GTK/Pango apps only (Chromium and Qt ignore it)"),
@@ -79,7 +75,7 @@ SETTINGS: tuple[Setting, ...] = (
             "JetBrains Mono; open a new terminal window to see it"),
     Setting("web_fonts", "Fonts", "Default sans/web font", tuple(WEB_FONTS), "system",
             "What sans-serif, system-ui, Arial, Helvetica and Segoe UI resolve to. system: distro "
-            "default. inter: Inter. windows: Windows 11 fonts in Chromium, Inter elsewhere.",
+            "default. inter: Inter.",
             "web pages and apps asking for generic sans/system-ui"),
     Setting("vencord_fonts", "Fonts", "Discord font (Vencord)", ("off", "on"), "on",
             "on: replaces Discord's gg sans with your sans-serif and monospace via a marked block "
@@ -88,37 +84,28 @@ SETTINGS: tuple[Setting, ...] = (
     # Chromium & Electron: Skia text settings applied via the session preload shim.
     # Defaults match stock Linux Chromium (shim changes nothing when all are at default).
     Setting("chromium_hinting", "Chromium", "Chromium hinting", HINT_STYLES, "slight",
-            "Grid fitting inside Chromium and Electron. none: smooth 2D AA matching Windows "
-            "DirectWrite on Inter/web fonts. slight: snaps horizontal bars to 1px rows.",
+            "Grid fitting inside Chromium and Electron. slight: snaps horizontal bars to 1px rows, "
+            "like FreeType's slight. none: smooth, unsnapped outlines.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("chromium_lcd_filter", "Chromium", "Subpixel filter (RGB)", ("stock", "box", "ft-default", "cleartype"), "stock",
-            "Skia's RGB subpixel filter (patched in memory). box: sharpest 1px box. ft-default: "
-            "FreeType 5-tap, sharp with gentler fringes. cleartype: tight 5-tap, lowest fringe peak.",
-            "Chromium browsers and Electron apps; restart the app", needs=("shim",), active_when=SUBPIXEL),
-    Setting("contrast", "Chromium", "Contrast (all text)", steps(0, 1, 0.1, 1), "0.2",
-            "Skia text contrast for both RGB and grayscale (mostly affects dark text on light "
-            "backgrounds). 0.2 is Chromium's Linux default.",
+    Setting("contrast", "Chromium", "Contrast", steps(0, 1, 0.1, 1), "0.2",
+            "Skia text contrast (mostly affects dark text on light backgrounds). 0.2 is "
+            "Chromium's Linux default. 0.0 blends like Firefox.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("gamma", "Chromium", "Gamma (all text)", steps(1, 2.2, 0.1, 1), "1.2",
-            "Skia text gamma for both RGB and grayscale. Higher = heavier light-on-dark text, "
-            "thinner dark-on-light. 1.2 is Chromium's Linux default.",
+    Setting("gamma", "Chromium", "Gamma", steps(1, 2.2, 0.1, 1), "1.2",
+            "Skia text gamma. Higher = heavier light-on-dark text, thinner dark-on-light. 1.2 is "
+            "Chromium's Linux default. 1.0 blends like Firefox.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("chromium_gray_gamma", "Chromium", "Grayscale-only gamma", ("match", "1.4", "1.6", "1.8", "2.0", "2.2"), "match",
-            "Separate gamma for grayscale text ONLY (Electron apps and composited dark web layers), "
-            "leaving RGB subpixel text untouched. 1.8 gives Windows-crisp dark mode with no fringes.",
-            "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("chromium_gray_contrast", "Chromium", "Grayscale-only contrast", ("match", "0.2", "0.4", "0.6", "0.8", "1.0"), "match",
-            "Separate contrast for grayscale text ONLY. Pair 0.8 with Grayscale-only gamma 1.8 "
-            "so light-mode grayscale stays balanced while dark mode gets crisper.",
-            "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("chromium_darkening", "Chromium", "Small-text darkening", tuple(CHROMIUM_DARKENING), "off",
-            "Size-aware stem darkening in Skia for ALL fonts (including web fonts and Electron). "
-            "Full at 12-14px, fading to 0 by 28px. Don't stack with high Grayscale-only gamma.",
+    Setting("chromium_darkening", "Chromium", "Stem darkening", ("off", "match", *DARKEN_CURVES), "off",
+            "FreeType-style stem darkening: glyph outlines get wider before Skia draws them, so "
+            "small text gets bolder without blur. match: follow FreeType stem darkening below "
+            "(off unless the autofitter darkens). freetype, lucidglyph: that size curve. Pair with gamma "
+            "1.0 and contrast 0.0 to match Firefox.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
     # System: needs sudo and a new login.
     Setting("freetype_darkening", "System", "FreeType stem darkening", ("keep", "off", "cff", "all", "strong"),
-            "keep", "FREETYPE_PROPERTIES in /etc/environment for native apps (ignored by Chromium). "
-            "keep: leave alone. all: CFF + autofitter. strong: lucidglyph values.",
+            "keep", "FREETYPE_PROPERTIES in /etc/environment for native apps. Chromium ignores it, "
+            "except through Stem darkening = match. keep: leave alone. all: CFF + autofitter. "
+            "strong: lucidglyph values.",
             "GTK, Qt, terminals, Firefox; needs sudo (!) and a new login"),
     Setting("qt_no_synth_bold", "System", "Qt disable fake bold", ("keep", "off", "on"), "keep",
             "QT_NO_SYNTHESIZED_BOLD=1 in /etc/environment. Fixes bold looking too heavy with "
