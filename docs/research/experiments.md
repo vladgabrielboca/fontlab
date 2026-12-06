@@ -28,6 +28,7 @@ Benchmarks already run on this repo. Check this log before testing new settings,
 | Mask coverage lift (`chromium_darkening` light/medium/strong, `STEM_DARKEN`, 2026-12-01 to 2026-12-05) | Experiment 15, user's eye | Lifts partial coverage (`a + k*a*(1-a)`), so edge pixels get brighter instead of stems getting wider: the user saw it as bolder but blurrier. Replaced by outline darkening, which lowers the partial-pixel share instead. |
 | Grayscale-only gamma/contrast (`GRAY_GAMMA`, `GRAY_CONTRAST`) on Chromium 158 | Experiment 15 | On Brave 158.1.100.62 the hooked function is the member `SkScalerContext::generateImageFromPath(const SkGlyph&, ...)`, not the static `GenerateImageFromPath(SkMaskBuilder&, ...)` the hook assumed, so these hooks read the wrong arguments. Removed with subpixel support. |
 | `FREETYPE_PROPERTIES` interpreter version 35 vs 40 in Firefox | Experiment 15, headless Zen 1.25b | Pixel-identical at hintslight on Inter: hintslight sends TrueType fonts through the autofitter, which never runs the bytecode interpreter. |
+| Post-hint x-only outline widening in `generateImageFromPath` (Experiment 15/16) | Experiment 17, Brave 158 vs Zen 1.25b | 6–14 of 31 glyphs overflow Skia's pre-sized undarkened mask and clip or shift sideways; `-amount/2` centering smears left stem edges; +43% X over-widening compensates for 0% Y darkening; hardcoded `STEM_PER_1000=90` under-darkens JetBrains Mono (`0.89x`, `relL1 0.22`) and Liberation Serif (`0.97x`, `relL1 0.15`). Replaced by real `libfreetype.so.6` inside `SkFontationsScalerContext`. |
 
 ## Experiment 1 (2026-11-23): Google Search title weight flip (`google-sans-titles`)
 
@@ -464,3 +465,37 @@ Goal: the user finds Brave's address bar and tabs thin and choppy next to Zen ev
 - **Shipped**: `browser_ui_darkening = off | medium`. `medium` writes `UI_DARKEN=0.34` to `chromium-text.conf`; the shim adds it, on the lucidglyph curve, to the page amount only in a `BROWSER_EXES` process started without `--type=` (from the constructor's `argv`). Total `0.62` with `match`/`strong`; with page darkening off it lands at about 94% of Medium.
 - **Real window check**: Brave 158 with a temp profile in a nested headless sway (`WLR_BACKENDS=headless`), captured with `grim`. With `UI_DARKEN=0.34` over the live conf: address bar text `+14%` ink, tab titles `+10%`, web page pixels identical (max diff `0`). By eye at 3x it reads as Medium-weight without blobs.
 - **Note**: Brave Origin's headless `--screenshot` now hangs on its `chrome://brave-origin-startup/` page; capture over CDP instead, and seed a temp profile's `Local State` with `{"brave":{"origin":{"free_tier_accepted":true}}}` for a headful window.
+
+## Experiment 17 (2026-12-06): real FreeType (`libfreetype.so.6`) inside Chromium's `SkFontationsScalerContext`
+
+Goal: eliminate the choppiness, clipping, thin small sizes, and per-font inconsistency of Experiment 15/16's post-hint x-only outline widening, and match Zen (FreeType) pixel-for-pixel across fonts, sizes, surfaces, and browser UI.
+
+- **Setup**: Brave Origin `158.1.100.62` (Chromium 158), Zen `1.25b` (FreeType), 27" 1440p `scale=1`, isolated `FONTCONFIG_FILE` and `gsettings`, `env -u LD_PRELOAD` (or pointed at the new shim with `FONTLAB_TEXT_CONF`). Tested across 5 surfaces (`#fff/#000`, `#fff/#121723`, `#e6e6e6/#24272e`, `#fff/#49659e`, `#1a1a1a/#fff`), 11–24px, all 4 subpixel phases (`0.00, 0.25, 0.50, 0.75`), static fonts (`Inter 400/700`, `Liberation Serif`, `JetBrainsMono Nerd Font`), `@font-face` web font, variable font (`Adwaita Sans` 300/400/500/700 + italic), color emoji (`🚀🎉🔥`), `hintfull` + `truetype:interpreter-version=35`, real Wayland Brave browser chrome in nested headless `sway` (`grim`), and Electron (`t3code`) smoke test.
+
+### Findings
+
+1. **GPU OOP-R was not the gap.** In nested headless `sway`, GPU OOP-R and `--disable-gpu-rasterization` produced `L1 = 0.0` at both `gamma=1.0` and `gamma=2.2`: Chromium's renderer applies `SkMaskGamma::PreBlend` before uploading masks.
+2. **Why Experiment 15/16's outline hook still read choppy and thin next to Zen:**
+   - Widening in `generateImageFromPath` ran *after* `GenerateMetricsFromPath` locked the mask box to the undarkened glyph: 6–14 of 31 glyphs at 12–24px clipped or shifted by arbitrary `dx`.
+   - Centering (`pts[i].x -= amount/2`) smeared left stem edges that FreeType's `FT_Outline_EmboldenXY` leaves pinned (`xMin` identical to `1/64 px`).
+   - X-only darkening needed `+0.247px` at 14px (crossing the 1.50px 3-column blur cliff) vs. FreeType's `+0.173px` X + pre-hint Y darkening with blue-zone downscaling.
+   - Hardcoding `STEM_PER_1000=90` left JetBrains Mono at `0.888–0.896x` of Zen (`relL1 0.22`) and Liberation Serif at `0.969–0.982x` (`relL1 0.15`), while over-darkening Bold.
+   - Even with darkening off (`brave-lin` vs. `zen-none`), Skia's `SkScan::AntiFillPath` quantized horizontal bars to `0.25` steps and rendered asymmetric curves (`0` bottom arc ~30% dimmer than top; `relL1 0.049`).
+3. **Real `libfreetype.so.6` inside `SkFontationsScalerContext` matches Zen `0.0000`:**
+   - `/usr/lib/libfreetype.so.6` is already linked into Brave, Electron (`t3code`), and CEF (`libcef.so`). `text-shim.c` loads its symbols with `dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL)` in Chromium processes only (no compile-time FreeType headers or `-lfreetype` linkage).
+   - At startup in `patch_skia()`, the shim finds `SkFontationsScalerContext`'s vtable via the tail-caller of `generateImageFromPath` (falling back to lazy discovery on the first `SkScalerContext::getImage` call) and installs CFI-safe inline trampolines on `generateMetrics` and `generateImage`.
+   - Font bytes `(data, len, ttc_index)` are read zero-copy from `fBridgeFontRef` (`ctx + 0xb8`), normalized variable-font axes (`F2Dot14`) from `fBridgeNormalizedCoords` (`ctx + 0xc0`) and passed to `FT_Set_Var_Blend_Coordinates`. `FT_Face` handles live in a bounded LRU cache keyed by `(data, len, ttc, header/tail FNV-1a hash)` with a 1-slot bitmap bridge from `generateMetrics` → `generateImage`. Non-A8/COLR/bitmap/stroked/rotated/huge (`>128px`) glyphs pass straight through to Fontations.
+   - `FT_Init_FreeType` inherits `FREETYPE_PROPERTIES` (including `truetype:interpreter-version=35`), and `FT_Property_Set` applies `DARKEN_PARAMS`. `fPreBlend.fG` LUT still applies whenever `gamma != 1.0` or `contrast != 0.0`.
+4. **Measured results (new shim vs. Zen):**
+   - **Inter 11–24px (all 31 glyphs × all 9 sizes × all 4 subpixel phases `0, 0.25, 0.5, 0.75`):** `relL1 = 0.0000`, `shapeDiff = 0`, `inkRatio = 1.0000` (down from `0.107–0.153`, `3–14` shape diffs).
+   - **Multi-font dark & light prose:** JetBrains Mono `1.000x / relL1 0.0000` (was `0.89x / 0.220`), Liberation Serif `1.000x / 0.0000` (was `0.97x / 0.154`), Inter 400/700 `1.000x` (`0.005–0.039` from Blink vs. Gecko line kerning).
+   - **5-surface linear ink vs. Zen `lucidglyph`:** `1.002 / 1.001 / 1.001 / 1.001 / 0.999`, `part 0.692` (Zen `0.692`), `sol 0.232` (Zen `0.231`), color emoji untouched (`chroma 255.0`).
+   - **Variable font (`Adwaita Sans` 14px, 300/400/500/700 + italic):** `1.000` exact ink ratio to Zen on all 5 styles.
+   - **`hintfull` + `truetype:interpreter-version=35` on Liberation Serif:** `L1 = 0.00` to Zen (`v40` differs by `639.62`).
+   - **`strong_small` (`500,500,1000,500,2500,400,4000,0`):** matches Zen at `1.038/1.036/1.035/1.032/1.020` with *lower* partial-pixel blur (`0.684` vs. `0.692`) and *more* solid pixels (`0.242` vs. `0.231`), tapering to `+0.1%` on Bold.
+   - **Real Wayland Brave UI (headless `sway` + `grim`):** `browser_ui_darkening=medium` (`UI_WEIGHT=500`) promotes Regular variable UI fonts (`Adwaita Sans`) to real `wght=500` via `FT_Get_MM_Var` + `FT_Set_Var_Blend_Coordinates`, removing the choppiness of the old `UI_DARKEN=0.34` (omnibox partial share `0.803` vs. `0.807`, clean native Medium look).
+   - **Electron (`t3code --version`):** clean attach and exit (`rc=0`).
+
+### Shipped
+
+`chromium/text-shim.c` now delegates `SkFontationsScalerContext` to `libfreetype.so.6` (`FREETYPE=1`, `DARKEN_PARAMS=...`, `UI_WEIGHT=500`). Added `strong_small` (`500,500,1000,500,2500,400,4000,0`) to both `chromium_darkening` and `freetype_darkening`.

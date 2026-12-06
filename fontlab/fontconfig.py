@@ -42,7 +42,7 @@ DARKENING_REJECTS = ("Droid Sans Fallback", "Droid Sans Japanese")
 
 
 def darkening_on(state: State) -> bool:
-    return state["freetype_darkening"] in ("all", "strong") or state["small_bold"] == "on"
+    return state["freetype_darkening"] in ("all", "strong", "strong_small") or state["small_bold"] == "on"
 
 
 def icon_rules() -> str:

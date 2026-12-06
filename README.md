@@ -85,12 +85,12 @@ a new terminal window for terminal fonts.
 | `vencord_fonts` | Discord font (Vencord) | `on` (default) replaces Discord's `gg sans` with your `sans-serif` and `monospace` in Vesktop/Vencord/Equibop. Restart the client after changing it |
 | `chromium_hinting` | Chromium hinting | grid fitting inside Chromium and Electron (`none`, `slight`, `medium`, `full`; default `slight`). `slight` snaps horizontal strokes to whole pixel rows; `none` leaves outlines unsnapped |
 | `contrast`, `gamma` | Contrast / Gamma | Skia `--text-contrast` and `--text-gamma` in Chromium and Electron. Higher gamma makes light text on dark backgrounds heavier. Defaults `0.2` and `1.2` match stock Linux Chromium; `0.0` and `1.0` blend like Firefox |
-| `chromium_darkening` | Stem darkening | FreeType-style stem darkening for every font in Chromium and Electron, web fonts included: glyph outlines get wider before Skia draws them, most at small sizes, so text gets bolder without getting blurrier. `match` follows `freetype_darkening` (darkening only when FreeType's autofitter darkens, with its curve), `freetype` and `lucidglyph` pick a curve, `off` is stock. With `gamma 1.0` and `contrast 0.0` it matches Firefox within 2% |
-| `browser_ui_darkening` | Browser UI darkening | extra stem darkening in a browser's own process only: tabs, address bar and menus. Web pages and Electron apps keep `chromium_darkening`. `medium` makes Regular about as thick as Medium, which Firefox and Zen use in their toolbar. It is widened Regular, not Medium's design. Restart the browser after changing it |
-| `freetype_darkening` | FreeType stem darkening | FreeType's own darkening for GTK, Qt, terminals and Firefox (`keep`, `off`, `cff`, `all`, `strong`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values. Needs sudo (`!`) and a new login; `keep` leaves `/etc/environment` alone |
+| `chromium_darkening` | Stem darkening | renders every font in Chromium and Electron (web fonts and variable fonts included) with system FreeType (`libfreetype.so.6`) and the chosen darkening curve, matching Firefox/Zen pixel-for-pixel. `match` follows `freetype_darkening`, `freetype`, `lucidglyph` and `strong_small` (FreeType's max 500 at small sizes) pick a curve, `off` is stock Fontations. Pair with `gamma 1.0` and `contrast 0.0` |
+| `browser_ui_darkening` | Browser UI darkening | heavier text in a browser's own UI only (tabs, address bar, menus). Web pages and Electron apps keep `chromium_darkening`. `medium` promotes Regular variable UI fonts (like Adwaita Sans) to true `wght=500`, or uses `strong_small` darkening on static UI fonts. Restart the browser after changing it |
+| `freetype_darkening` | FreeType stem darkening | FreeType's own darkening for GTK, Qt, terminals and Firefox (`keep`, `off`, `cff`, `all`, `strong`, `strong_small`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values; `strong_small` raises small sizes to FreeType's 500 cap. Needs sudo (`!`) and a new login; `keep` leaves `/etc/environment` alone |
 | `qt_no_synth_bold` | Qt disable fake bold | sets `QT_NO_SYNTHESIZED_BOLD=1` for Qt versions that draw bold variable fonts too heavy. Same sudo and login rules as above |
 
-When `freetype_darkening` is `all` or `strong`, or `small_bold` is on, fontlab also turns
+When `freetype_darkening` is `all`, `strong` or `strong_small`, or `small_bold` is on, fontlab also turns
 hinting and fake bold off for icon fonts, so they don't get too bold, and hides Droid Sans
 Fallback, whose Chinese and Japanese letters get too heavy. It finds icon fonts by name
 (Font Awesome, Nerd Font symbols, Material Symbols, codicon) and by having no letters
@@ -143,11 +143,11 @@ shim changes nothing. Flatpak and Snap apps run in a sandbox that fontlab can't 
 so they keep Chromium's values.
 
 Chromium dropped FreeType in version 139, so `FREETYPE_PROPERTIES` no longer reaches it.
-For `chromium_darkening` the shim finds the Skia function that turns a glyph outline into
-pixels, makes the outline wider the way FreeType's stem darkening does, and lets Skia
-draw that. Tested working in Brave (Chromium 158) and Vesktop (Chromium 156). In older Electron
-and CEF apps (Antigravity on Chromium 152, Spotify) Skia has an older form of that
-function, and the shim leaves their text alone.
+For `chromium_darkening`, the shim loads the system `libfreetype.so.6` inside Chromium
+processes and routes `SkFontationsScalerContext` grayscale outline glyphs through real
+FreeType (honoring `DARKEN_PARAMS` and `FREETYPE_PROPERTIES` such as
+`truetype:interpreter-version=35`), matching Firefox and Zen pixel-for-pixel. Tested on
+Brave (Chromium 158) and Electron (`t3code`); unrecognized layouts fall through untouched.
 
 ## Uninstall
 

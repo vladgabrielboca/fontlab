@@ -14,16 +14,17 @@ def steps(start: float, stop: float, step: float, digits: int) -> tuple[str, ...
 
 HINT_STYLES = ("none", "slight", "medium", "full")
 WEIGHTS = ("400", "430", "450", "475", "500")     # packages build every weight above 400
-# chromium_darkening: off, match (follow freetype_darkening), or a FreeType curve
-# (darkening-parameters). The shim widens outlines by DARKEN_AMOUNT * curve (chromium.py).
+# chromium_darkening: off, match (follow freetype_darkening), or a FreeType autofitter
+# darkening-parameters curve. The shim routes Chromium's grayscale outline glyphs through
+# the system libfreetype.so.6 with that curve (chromium/text-shim.c).
 DARKEN_CURVES = {
-    "freetype": (500, 400, 1000, 275, 1667, 275, 2333, 0),     # FreeType's default
-    "lucidglyph": (500, 400, 1000, 400, 2500, 400, 4000, 0),   # freetype_darkening "strong"
+    "freetype": (500, 400, 1000, 275, 1667, 275, 2333, 0),       # FreeType's default
+    "lucidglyph": (500, 400, 1000, 400, 2500, 400, 4000, 0),     # freetype_darkening "strong"
+    "strong_small": (500, 500, 1000, 500, 2500, 400, 4000, 0),   # FreeType max 500 at small sizes
 }
-DARKEN_AMOUNT = "0.28"  # matches Firefox's ink on Inter at 13-17.5px within 2% (Experiment 15)
-# browser_ui_darkening: extra amount (lucidglyph curve) in a browser's own process. 0.34 on
-# top of DARKEN_AMOUNT gives Adwaita Sans Regular Medium's ink at 13-15px (Experiment 16).
-UI_DARKEN = {"off": None, "medium": "0.34"}
+# browser_ui_darkening: in a browser's own process only (tabs, address bar, menus), lift
+# Regular variable UI fonts to Medium weight (wght=500) or use strong_small on static fonts.
+UI_WEIGHT = {"off": None, "medium": "500"}
 
 
 @dataclass(frozen=True)
@@ -99,21 +100,22 @@ SETTINGS: tuple[Setting, ...] = (
             "Chromium's Linux default. 1.0 blends like Firefox.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
     Setting("chromium_darkening", "Chromium", "Stem darkening", ("off", "match", *DARKEN_CURVES), "off",
-            "FreeType-style stem darkening: glyph outlines get wider before Skia draws them, so "
-            "small text gets bolder without blur. match: follow FreeType stem darkening below "
-            "(off unless the autofitter darkens). freetype, lucidglyph: that size curve. Pair with gamma "
-            "1.0 and contrast 0.0 to match Firefox.",
+            "Render Chromium and Electron glyphs with system FreeType (libfreetype.so.6) and this "
+            "darkening curve, matching Firefox/Zen pixel-for-pixel. match: follow FreeType stem "
+            "darkening below. freetype, lucidglyph, strong_small: that size curve (strong_small "
+            "uses FreeType's max 500 at small sizes). Pair with gamma 1.0 and contrast 0.0.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
-    Setting("browser_ui_darkening", "Chromium", "Browser UI darkening", tuple(UI_DARKEN), "off",
-            "Extra stem darkening in a browser's own process only: tabs, address bar, menus. Web "
-            "pages keep Stem darkening above. medium: Regular gets about as thick as Medium "
-            "(Firefox and Zen use Medium there). It is widened Regular, not Medium's design.",
+    Setting("browser_ui_darkening", "Chromium", "Browser UI darkening", tuple(UI_WEIGHT), "off",
+            "Make a browser's own UI text (tabs, address bar, menus) heavier without affecting web "
+            "pages or Electron apps. medium: uses true wght=500 on variable UI fonts (Adwaita Sans) "
+            "and strong_small FreeType darkening on static UI fonts.",
             "Chromium browsers (not Electron apps); restart the browser", needs=("shim",)),
     # System: needs sudo and a new login.
-    Setting("freetype_darkening", "System", "FreeType stem darkening", ("keep", "off", "cff", "all", "strong"),
-            "keep", "FREETYPE_PROPERTIES in /etc/environment for native apps. Chromium ignores it, "
-            "except through Stem darkening = match. keep: leave alone. all: CFF + autofitter. "
-            "strong: lucidglyph values.",
+    Setting("freetype_darkening", "System", "FreeType stem darkening",
+            ("keep", "off", "cff", "all", "strong", "strong_small"),
+            "keep", "FREETYPE_PROPERTIES in /etc/environment for native apps (and Chromium when "
+            "Stem darkening = match). keep: leave alone. all: CFF + autofitter. strong: lucidglyph "
+            "values. strong_small: FreeType max 500 at small sizes.",
             "GTK, Qt, terminals, Firefox; needs sudo (!) and a new login"),
     Setting("qt_no_synth_bold", "System", "Qt disable fake bold", ("keep", "off", "on"), "keep",
             "QT_NO_SYNTHESIZED_BOLD=1 in /etc/environment. Fixes bold looking too heavy with "

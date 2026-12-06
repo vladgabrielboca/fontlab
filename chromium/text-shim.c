@@ -7,18 +7,20 @@
 //    terminal or the app launcher. Only the Chromium process that loaded the shim reads it:
 //    every exec*/posix_spawn from it drops the variable again, so a terminal, editor or
 //    helper the app starts keeps the desktop's own fontconfig.
-//  - with DARKEN=<amount>, hooks SkScalerContext::generateImageFromPath and widens each
-//    glyph outline horizontally before Skia rasterizes it, the way FreeType's stem
-//    darkening does (FT_Outline_EmboldenXY, size curve from af_loader_compute_darkening).
+//  - with FREETYPE=1 (or DARKEN=<nonzero>), loads the system libfreetype.so.6 in Chromium
+//    processes only and hooks SkFontationsScalerContext::generateMetrics and generateImage
+//    so grayscale outline glyphs (local and @font-face web fonts, static and variable) are
+//    hinted, stem-darkened, and rasterized by real FreeType (FT_Load_Glyph + FT_Render_Glyph).
 //    The shim then stays in LD_PRELOAD so every Chromium process patches its own Skia.
-//  - with UI_DARKEN=<amount>, a browser's own process (tabs, address bar, menus; BROWSER_EXES
-//    without --type=) widens outlines by that much more, on the lucidglyph curve. Web pages
-//    and Electron apps are not affected.
+//  - with UI_WEIGHT=500 (or UI_DARKEN=<nonzero>), a browser's own process (tabs, address bar,
+//    menus; BROWSER_EXES without --type=) promotes Regular variable UI fonts (e.g. Adwaita
+//    Sans) to Medium (wght=500) in FreeType, or uses strong_small darkening on static fonts.
+//    Web pages and Electron apps are not affected.
 // Safe to load session-wide via LD_PRELOAD: non-Chromium processes exit shim_init() after
-// a single access() check and hit a one-branch fast path in every hooked call. All real_*
-// symbols are resolved in shim_init() so forked children never call dlsym(). REAL() still
-// resolves one on first use, because constructors of the program's own libraries run
-// before shim_init() and may spawn or exec (fork() comes later, when all are set).
+// a single access() check (never dlopen'ing libfreetype) and hit a one-branch fast path in
+// every hooked call. All real_* symbols are resolved in shim_init() so forked children never
+// call dlsym(). REAL() still resolves one on first use, because constructors of the program's
+// own libraries run before shim_init() and may spawn or exec (fork() comes later).
 // Values: ~/.config/fontlab/chromium-text.conf, written by fontlab, or $FONTLAB_TEXT_CONF.
 // Missing file = no change.
 // Fork message (base::Pickle): u32 payload_size | i32 cmd | str process_type | i32 argc | argc x str | rest
@@ -26,14 +28,15 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
 static int (*real_execve)(const char *, char *const[], char *const[]);
@@ -50,29 +53,28 @@ static start_fn real_start;
 #define REAL(name) ({ \
   if (!real_##name) real_##name = (__typeof__(real_##name))dlsym(RTLD_NEXT, #name); \
   real_##name; })
+
 static char extra[2][64];
 static int have_extra = 0;
 static int is_chromium = 0;
 static int is_browser = 0;   // a web browser (BROWSER_EXES), not an Electron or CEF app
 static char fc_env[600];     // "FONTCONFIG_FILE=<path>" when the shim set it, else empty
 
-// Stem darkening: total x widening in pixels =
-//   darken_amount * curve(STEM_PER_1000 * ppem) / 400 * ppem / 16.
-// curve() is FreeType's darkening-parameters (4 points, x = stem width scaled to 1000 units
-// at that ppem, y = darkening in 1/1000 em). Default: FreeType's own default.
-static double darken_amount = 0.0;
-static double darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
-// Extra darkening for the browser UI: ui_extra from the conf, ui_amount = ui_extra in a
-// browser process (set in shim_init), else 0.
-static double ui_extra = 0.0, ui_amount = 0.0;
-static const double UI_PARAMS[8] = {500, 400, 1000, 400, 2500, 400, 4000, 0};   // lucidglyph
-#define STEM_PER_1000 90.0   // Inter's vertical stems (180 of 2048 units); FreeType measures per font
+// FreeType stem darkening configuration read from chromium-text.conf.
+// darken_params defaults to FreeType's own autofitter curve; kept in sync with settings.py.
+static int use_ft = 0;          // enable FreeType glyph rasterization in all Chromium processes
+static int ft_darken = 0;       // enable autofitter + CFF stem darkening in FreeType
+static int darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
+static int ui_weight_cfg = 0;   // requested browser UI weight (e.g. 500) from conf
+static int ui_weight = 0;       // active in a browser process (no --type=), else 0
+static const int UI_STRONG_PARAMS[8] = {500, 500, 1000, 500, 2500, 400, 4000, 0};
 
 static void load_conf(void) {
   have_extra = 0;
-  darken_amount = 0.0;
-  ui_extra = 0.0;
-  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "", u[32] = "";
+  use_ft = 0;
+  ft_darken = 0;
+  ui_weight_cfg = 0;
+  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
   const char *home = getenv("HOME");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
@@ -81,15 +83,19 @@ static void load_conf(void) {
   FILE *f = fopen(path, "r");
   if (!f) return;
   while (fgets(line, sizeof line, f)) {
-    double q[8];
+    int q[8];
     sscanf(line, "CONTRAST=%31[0-9.]", c);
     sscanf(line, "GAMMA=%31[0-9.]", g);
+    sscanf(line, "FREETYPE=%31[0-9]", ft);
     sscanf(line, "DARKEN=%31[0-9.]", d);
     sscanf(line, "UI_DARKEN=%31[0-9.]", u);
-    if (sscanf(line, "DARKEN_PARAMS=%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+    sscanf(line, "UI_WEIGHT=%31[0-9]", uw);
+    if (sscanf(line, "DARKEN_PARAMS=%d,%d,%d,%d,%d,%d,%d,%d",
                q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7) == 8 &&
-        q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6])
+        q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6]) {
       memcpy(darken_params, q, sizeof q);
+      ft_darken = 1;
+    }
   }
   fclose(f);
   if (*c && *g) {
@@ -97,13 +103,16 @@ static void load_conf(void) {
     snprintf(extra[1], sizeof extra[1], "--text-gamma=%s", g);
     have_extra = 1;
   }
-  if (*d) {
-    double v = strtod(d, NULL);
-    if (v > 0.0 && v <= 2.0) darken_amount = v;
+  if (*ft && atoi(ft) > 0) use_ft = 1;
+  if (*d && strtod(d, NULL) > 0.0) {
+    use_ft = 1;
+    ft_darken = 1;
   }
-  if (*u) {
-    double v = strtod(u, NULL);
-    if (v > 0.0 && v <= 2.0) ui_extra = v;
+  if (*uw) {
+    int w = atoi(uw);
+    if (w >= 400 && w <= 900) ui_weight_cfg = w;
+  } else if (*u && strtod(u, NULL) > 0.0) {
+    ui_weight_cfg = 500;
   }
 }
 
@@ -119,234 +128,559 @@ static void load_fontconfig(void) {
   }
 }
 
-// ---- Locating SkScalerContext::generateImageFromPath ----
+// ---- FreeType 2 minimal ABI (no compile-time freetype2 headers or -lfreetype needed) ----
+// All offsets verified against libfreetype.so.6 (x86-64 SysV ABI, binary-stable since FT 2.0).
+#if defined(__x86_64__)
+typedef int FT_Error;
+typedef unsigned int FT_UInt;
+typedef int FT_Int;
+typedef int32_t FT_Int32;
+typedef long FT_Long;
+typedef unsigned long FT_ULong;
+typedef long FT_Pos;
+typedef long FT_Fixed;
+typedef long FT_F26Dot6;
+typedef unsigned char FT_Byte;
+typedef unsigned char FT_Bool;
+typedef void *FT_Library;
+typedef uint8_t *FT_Face;
+typedef uint8_t *FT_GlyphSlot;
+
+typedef struct { FT_Pos x, y; } FT_Vector;
+typedef struct { FT_Fixed xx, xy, yx, yy; } FT_Matrix;
+
+// Offsets inside FT_FaceRec, FT_GlyphSlotRec, FT_Bitmap, FT_MM_Var, FT_Var_Axis (x86-64):
+#define FT_FACE_FLAGS_OFF       16
+#define FT_FACE_GLYPH_OFF       152
+#define FT_SLOT_ADVANCE_OFF     128
+#define FT_SLOT_FORMAT_OFF      144
+#define FT_SLOT_BITMAP_OFF      152
+#define FT_SLOT_BM_LEFT_OFF     192
+#define FT_SLOT_BM_TOP_OFF      196
+#define FT_SLOT_OUTLINE_OFF     200
+#define FT_BM_ROWS_OFF          0
+#define FT_BM_WIDTH_OFF         4
+#define FT_BM_PITCH_OFF         8
+#define FT_BM_BUFFER_OFF        16
+#define FT_BM_PIXEL_MODE_OFF    26
+#define FT_MM_NUM_AXIS_OFF      0
+#define FT_MM_AXIS_PTR_OFF      16
+#define FT_AXIS_SIZE            48
+#define FT_AXIS_MIN_OFF         8
+#define FT_AXIS_DEF_OFF         16
+#define FT_AXIS_MAX_OFF         24
+#define FT_AXIS_TAG_OFF         32
+
+#define FT_GLYPH_FORMAT_OUTLINE 0x6f75746cu
+#define FT_FACE_FLAG_MM         0x100L
+#define FT_LOAD_DEFAULT         0x0
+#define FT_LOAD_NO_HINTING      0x2
+#define FT_LOAD_NO_BITMAP       0x8
+#define FT_LOAD_FORCE_AUTOHINT  0x20
+#define FT_LOAD_IGNORE_GLOBAL   0x200
+#define FT_LOAD_TARGET_LIGHT    (1 << 16)
+#define FT_RENDER_MODE_NORMAL   0
+#define FT_PIXEL_MODE_GRAY      2
+#define FT_TAG_WGHT             0x77676874UL
+
+static FT_Error (*pFT_Init_FreeType)(FT_Library *);
+static FT_Error (*pFT_New_Memory_Face)(FT_Library, const FT_Byte *, FT_Long, FT_Long, FT_Face *);
+static FT_Error (*pFT_Done_Face)(FT_Face);
+static FT_Error (*pFT_Set_Char_Size)(FT_Face, FT_F26Dot6, FT_F26Dot6, FT_UInt, FT_UInt);
+static void     (*pFT_Set_Transform)(FT_Face, FT_Matrix *, FT_Vector *);
+static FT_Error (*pFT_Load_Glyph)(FT_Face, FT_UInt, FT_Int32);
+static FT_Error (*pFT_Render_Glyph)(FT_GlyphSlot, int);
+static FT_Error (*pFT_Property_Set)(FT_Library, const char *, const char *, const void *);
+static FT_Error (*pFT_Outline_Embolden)(void *, FT_Pos);
+static FT_Error (*pFT_Set_Var_Blend_Coords)(FT_Face, FT_UInt, FT_Fixed *);
+static FT_Error (*pFT_Get_MM_Var)(FT_Face, void **);
+static FT_Error (*pFT_Done_MM_Var)(FT_Library, void *);
+
+static int ft_ready = 0;
+static pthread_mutex_t ft_lock = PTHREAD_MUTEX_INITIALIZER;
+static FT_Library ft_lib = NULL;
+
+#define MAX_VAR_AXES 16
+#define FACE_CACHE_N 48
+
+typedef struct {
+  const uint8_t *data;
+  size_t len;
+  uint32_t ttc;
+  uint64_t hash;
+  FT_Face face;
+  uint64_t lru;
+  int has_mm;
+  int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
+  int16_t wght_ui_coord;  // normalized F2Dot14 coord for ui_weight on this face
+  int cur_ncoords;        // last coords applied via FT_Set_Var_Blend_Coordinates
+  int16_t cur_coords[MAX_VAR_AXES];
+} FaceEntry;
+
+static FaceEntry face_cache[FACE_CACHE_N];
+static uint64_t face_lru_tick = 0;
+
+// 1-slot cache bridging generateMetrics -> generateImage (called back-to-back for the
+// same glyph by SkScalerContext), avoiding a second FT_Load_Glyph + FT_Render_Glyph.
+static struct {
+  const void *ctx;
+  uint32_t packed;
+  uint16_t w, h;
+  uint8_t *buf;
+  size_t cap;
+  int valid;
+} last_glyph;
+
+static int readable_ptr(const void *p) {
+  uintptr_t a = (uintptr_t)p;
+  return a >= 0x10000 && !(a & 7) && a < ((uintptr_t)1 << 47);
+}
+
+static int is_font_magic(const uint8_t *p) {
+  return (p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 0) ||
+         !memcmp(p, "OTTO", 4) || !memcmp(p, "ttcf", 4) || !memcmp(p, "true", 4);
+}
+
+static uint64_t font_fingerprint(const uint8_t *data, size_t len) {
+  uint64_t h = 14695981039346656037ULL ^ (uint64_t)len;
+  size_t head = len < 64 ? len : 64;
+  for (size_t i = 0; i < head; i++) h = (h ^ data[i]) * 1099511628211ULL;
+  if (len > 64) {
+    for (size_t i = len - 64; i < len; i++) h = (h ^ data[i]) * 1099511628211ULL;
+  }
+  return h;
+}
+
+static void init_freetype(void) {
+  if (ft_ready) return;
+  void *h = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
+  if (!h) return;
+  pFT_Init_FreeType        = dlsym(h, "FT_Init_FreeType");
+  pFT_New_Memory_Face      = dlsym(h, "FT_New_Memory_Face");
+  pFT_Done_Face            = dlsym(h, "FT_Done_Face");
+  pFT_Set_Char_Size        = dlsym(h, "FT_Set_Char_Size");
+  pFT_Set_Transform        = dlsym(h, "FT_Set_Transform");
+  pFT_Load_Glyph           = dlsym(h, "FT_Load_Glyph");
+  pFT_Render_Glyph         = dlsym(h, "FT_Render_Glyph");
+  pFT_Property_Set         = dlsym(h, "FT_Property_Set");
+  pFT_Outline_Embolden     = dlsym(h, "FT_Outline_Embolden");
+  pFT_Set_Var_Blend_Coords = dlsym(h, "FT_Set_Var_Blend_Coordinates");
+  pFT_Get_MM_Var           = dlsym(h, "FT_Get_MM_Var");
+  pFT_Done_MM_Var          = dlsym(h, "FT_Done_MM_Var");
+  if (!pFT_Init_FreeType || !pFT_New_Memory_Face || !pFT_Done_Face ||
+      !pFT_Set_Char_Size || !pFT_Set_Transform || !pFT_Load_Glyph ||
+      !pFT_Render_Glyph) return;
+  // FT_Init_FreeType parses FREETYPE_PROPERTIES from the environment (so properties like
+  // truetype:interpreter-version=35 are inherited automatically).
+  if (pFT_Init_FreeType(&ft_lib) != 0 || !ft_lib) return;
+  if (pFT_Property_Set) {
+    int want_dark = ft_darken || (ui_weight > 0);
+    FT_Bool no_dark = want_dark ? 0 : 1;
+    pFT_Property_Set(ft_lib, "autofitter", "no-stem-darkening", &no_dark);
+    pFT_Property_Set(ft_lib, "cff",        "no-stem-darkening", &no_dark);
+    pFT_Property_Set(ft_lib, "type1",      "no-stem-darkening", &no_dark);
+    pFT_Property_Set(ft_lib, "t1cid",      "no-stem-darkening", &no_dark);
+    if (want_dark) {
+      const int *params = (!ft_darken && ui_weight > 0) ? UI_STRONG_PARAMS : darken_params;
+      pFT_Property_Set(ft_lib, "autofitter", "darkening-parameters", params);
+    }
+  }
+  ft_ready = 1;
+}
+
+static void inspect_face_mm_locked(FaceEntry *e) {
+  e->has_mm = 0;
+  e->wght_idx = -1;
+  e->wght_ui_coord = 0;
+  FT_Long flags;
+  memcpy(&flags, e->face + FT_FACE_FLAGS_OFF, sizeof flags);
+  if (!(flags & FT_FACE_FLAG_MM)) return;
+  e->has_mm = 1;
+  if (!ui_weight || !pFT_Get_MM_Var || !pFT_Done_MM_Var) return;
+  void *mm = NULL;
+  if (pFT_Get_MM_Var(e->face, &mm) != 0 || !mm) return;
+  FT_UInt naxis;
+  uint8_t *axes;
+  memcpy(&naxis, (uint8_t *)mm + FT_MM_NUM_AXIS_OFF, sizeof naxis);
+  memcpy(&axes,  (uint8_t *)mm + FT_MM_AXIS_PTR_OFF, sizeof axes);
+  if (naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
+    for (FT_UInt i = 0; i < naxis; i++) {
+      const uint8_t *ax = axes + (size_t)i * FT_AXIS_SIZE;
+      FT_ULong tag;
+      FT_Fixed amin, adef, amax;
+      memcpy(&tag,  ax + FT_AXIS_TAG_OFF, sizeof tag);
+      memcpy(&amin, ax + FT_AXIS_MIN_OFF, sizeof amin);
+      memcpy(&adef, ax + FT_AXIS_DEF_OFF, sizeof adef);
+      memcpy(&amax, ax + FT_AXIS_MAX_OFF, sizeof amax);
+      if (tag == FT_TAG_WGHT) {
+        FT_Fixed target = (FT_Fixed)ui_weight << 16;
+        if (target > amax) target = amax;
+        if (target < amin) target = amin;
+        double norm = 0.0;
+        if (target > adef && amax > adef)
+          norm = (double)(target - adef) / (double)(amax - adef);
+        else if (target < adef && adef > amin)
+          norm = -(double)(adef - target) / (double)(adef - amin);
+        int c = (int)(norm * 16384.0 + (norm >= 0 ? 0.5 : -0.5));
+        if (c > 16384) c = 16384;
+        if (c < -16384) c = -16384;
+        e->wght_idx = (int)i;
+        e->wght_ui_coord = (int16_t)c;
+        break;
+      }
+    }
+  }
+  pFT_Done_MM_Var(ft_lib, mm);
+}
+
+static FaceEntry *get_face_locked(const uint8_t *data, size_t len, uint32_t ttc) {
+  uint64_t hash = font_fingerprint(data, len);
+  int free_idx = -1, oldest_idx = 0;
+  uint64_t oldest_lru = UINT64_MAX;
+  for (int i = 0; i < FACE_CACHE_N; i++) {
+    FaceEntry *e = &face_cache[i];
+    if (e->face && e->data == data && e->len == len && e->ttc == ttc && e->hash == hash) {
+      e->lru = ++face_lru_tick;
+      return e;
+    }
+    if (!e->face && free_idx < 0) free_idx = i;
+    if (e->face && e->lru < oldest_lru) {
+      oldest_lru = e->lru;
+      oldest_idx = i;
+    }
+  }
+  int slot = free_idx >= 0 ? free_idx : oldest_idx;
+  FaceEntry *e = &face_cache[slot];
+  if (e->face) {
+    // FT_New_Memory_Face uses a memory stream with close=NULL, so FT_Done_Face never
+    // reads stream->base even if the original SkData was already unmapped.
+    pFT_Done_Face(e->face);
+    memset(e, 0, sizeof *e);
+  }
+  FT_Face f = NULL;
+  if (pFT_New_Memory_Face(ft_lib, data, (FT_Long)len, (FT_Long)ttc, &f) != 0 || !f)
+    return NULL;
+  e->data = data;
+  e->len = len;
+  e->ttc = ttc;
+  e->hash = hash;
+  e->face = f;
+  e->lru = ++face_lru_tick;
+  e->cur_ncoords = -1;
+  inspect_face_mm_locked(e);
+  return e;
+}
+
+// Read skrifa::instance::Location inside BridgeNormalizedCoords (ctx + 0xc0).
+// Inline storage (<= 8 axes): tag=0 at +0, len at +8, i16[8] at +16.
+// Heap storage (> 8 axes):    tag=1 at +0, len at +8, ptr at +16.
+static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
+  const uint8_t *nc = *(const uint8_t *const *)(ctx + 0xc0);
+  if (!readable_ptr(nc)) return 0;
+  uint64_t tag;
+  size_t len;
+  memcpy(&tag, nc + 0, 8);
+  memcpy(&len, nc + 8, 8);
+  if (len == 0) return 0;
+  const int16_t *src = NULL;
+  if (tag == 0 && len <= 8) {
+    src = (const int16_t *)(nc + 16);
+  } else if (tag == 1 && len <= MAX_VAR_AXES) {
+    const void *p = *(const void *const *)(nc + 16);
+    if (!readable_ptr(p)) return 0;
+    src = (const int16_t *)p;
+  } else {
+    return 0;
+  }
+  for (size_t i = 0; i < len; i++) {
+    int16_t v = src[i];
+    if (v < -16384 || v > 16384) return 0;   // sanity check: F2Dot14 must lie in [-1, 1]
+    out[i] = v;
+  }
+  return (int)len;
+}
+
+static void apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
+  if (!e->has_mm || !pFT_Set_Var_Blend_Coords) return;
+  int16_t coords[MAX_VAR_AXES];
+  memset(coords, 0, sizeof coords);
+  int n = read_norm_coords(ctx, coords);
+  // In a browser's own UI process with ui_weight set (e.g. 500), lift Regular variable
+  // UI fonts (wght near 0) to Medium weight while leaving Bold/Light instances untouched.
+  if (ui_weight > 0 && e->wght_idx >= 0 && e->wght_idx < MAX_VAR_AXES) {
+    int cur = (e->wght_idx < n) ? coords[e->wght_idx] : 0;
+    if (cur > -1024 && cur < 1024) {
+      if (n <= e->wght_idx) n = e->wght_idx + 1;
+      coords[e->wght_idx] = e->wght_ui_coord;
+    }
+  }
+  int all_zero = 1;
+  for (int i = 0; i < n; i++)
+    if (coords[i] != 0) { all_zero = 0; break; }
+  if (all_zero) n = 0;
+  if (n == e->cur_ncoords && (n == 0 || !memcmp(coords, e->cur_coords, (size_t)n * sizeof(int16_t))))
+    return;
+  if (n == 0) {
+    pFT_Set_Var_Blend_Coords(e->face, 0, NULL);
+  } else {
+    FT_Fixed fixed[MAX_VAR_AXES];
+    for (int i = 0; i < n; i++) fixed[i] = ((FT_Fixed)coords[i]) << 2;   // F2Dot14 -> 16.16
+    pFT_Set_Var_Blend_Coords(e->face, (FT_UInt)n, fixed);
+  }
+  e->cur_ncoords = n;
+  if (n > 0) memcpy(e->cur_coords, coords, (size_t)n * sizeof(int16_t));
+}
+
+// ---- Locating SkFontationsScalerContext via SkScalerContext's LCD table ----
 // pack4xHToMask() in SkScalerContext.cpp is the only code that reads Skia's compiled-in
-// LCD filter table (uint32[36]). The shim finds the table by content in the read-only
-// segments of the main executable (Chromium, Electron) or libcef.so / libelectron*.so,
-// then the one instruction that loads its address, then the function around it, and its
-// single caller, generateImageFromPath. Any mismatch leaves Skia untouched.
+// LCD filter table (uint32[36]). From it we find generateImageFromPath, its caller
+// SkScalerContext::getImage, and SkFontationsScalerContext::generateImage / vtable.
+// Any mismatch leaves Skia untouched.
 static const uint32_t LCD_STOCK[36] = {
   3, 11, 28, 51, 64, 57, 36, 16, 5, 1, 0, 0,
   0, 2, 8, 22, 43, 61, 61, 43, 22, 8, 2, 0,
   0, 0, 1, 5, 16, 36, 57, 64, 51, 28, 11, 3};
 
-#if defined(__x86_64__)
-// The hook passes 7 integer arguments through, so it forwards both known signatures:
-//   current Skia:  void SkScalerContext::generateImageFromPath(const SkGlyph&, void* image)
-//   older Skia:    static GenerateImageFromPath(SkMaskBuilder&, const SkPath&, PreBlend&, 4 x bool)
-// Only the first is darkened; the second is passed through unchanged.
-typedef void (*gen_img_fn)(void *, void *, void *, long, long, long, long);
-static gen_img_fn orig_gen_img = NULL;
-static uintptr_t skia_lo, skia_hi;   // mapped range of the object holding Skia
+typedef void (*get_img_fn)(void *, void *, void *, long, long, long, long);
+typedef void (*gen_metrics_fn)(void *, void *, const void *, void *);
+typedef void (*gen_image_fn)(void *, const void *, void *);
 
-// Layouts checked on Skia in Chromium 139 to 158 (x86-64):
-//   SkScalerContext: vtable, then fRec: fTextSize at +12, fPost2x2[1][1] at +36.
-//   SkGlyph: u16 width, u16 height, i16 top, i16 left, void* fImage at +8, PathData* at +16.
-//   SkGlyph::PathData: SkPath at +8, whose first field is sk_sp<SkPathData>.
-//   SkPathData: spans {ptr, count} for points +48, conics +64, verbs +80; float bounds[4]
-//   at +96; header 128 bytes, then the points, then the verbs, stored inline.
-#define SPD_HEADER 128
-#define MAX_POINTS 8192
+static get_img_fn orig_get_img = NULL;
+static gen_metrics_fn orig_gen_metrics = NULL;
+static gen_image_fn orig_gen_image = NULL;
+static uintptr_t skia_lo, skia_hi;
+static uintptr_t fontations_vtbl = 0;
+static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
-typedef struct { float x, y; } Pt;
+// Tag stored in GlyphMetrics.extraBits / SkGlyph.fScalerContextBits (Fontations uses 1..4).
+#define FT_EXTRA_TAG 0x101u
 
-static double sqrt_pos(double x) {   // no libm in the session-wide preload
-  double r = x > 1.0 ? x : 1.0;
-  for (int i = 0; i < 40; i++) r = 0.5 * (r + x / r);
-  return r;
+static int extract_font_ref(const uint8_t *ctx, const uint8_t **data_out, size_t *len_out, uint32_t *ttc_out) {
+  const uint8_t *bref = *(const uint8_t *const *)(ctx + 0xb8);
+  if (!readable_ptr(bref)) return 0;
+  const uint8_t *fdata = *(const uint8_t *const *)(bref + 0);
+  size_t flen = *(const size_t *)(bref + 8);
+  uint32_t ttc = *(const uint32_t *)(bref + 32);
+  if ((uintptr_t)fdata < 0x10000 || (uintptr_t)fdata >= ((uintptr_t)1 << 47)) return 0;
+  if (flen < 128 || flen > 128 * 1024 * 1024 || ttc > 1024) return 0;
+  if (!is_font_magic(fdata)) return 0;
+  *data_out = fdata;
+  *len_out = flen;
+  *ttc_out = ttc;
+  return 1;
 }
 
-static double darken_curve(const double *p, double stem) {
-  if (stem < p[0]) return p[1];
-  for (int i = 0; i < 3; i++)
-    if (stem < p[2 * i + 2]) {
-      double x0 = p[2 * i], y0 = p[2 * i + 1], x1 = p[2 * i + 2], y1 = p[2 * i + 3];
-      return x1 > x0 ? y0 + (stem - x0) * (y1 - y0) / (x1 - x0) : y1;
-    }
-  return p[7];
-}
+static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
+                                  int *out_left, int *out_top, int *out_w, int *out_h,
+                                  float *out_adv_x, int *out_have_adv,
+                                  const uint8_t **out_buf, int *out_pitch) {
+  const uint8_t *rec = ctx + 8;
+  float tsz, pre_sx, pre_skx, m00, m01, m10, m11, frame_w;
+  memcpy(&tsz,     rec + 4,  4);
+  memcpy(&pre_sx,  rec + 8,  4);
+  memcpy(&pre_skx, rec + 12, 4);
+  memcpy(&m00,     rec + 16, 4);
+  memcpy(&m01,     rec + 20, 4);
+  memcpy(&m10,     rec + 24, 4);
+  memcpy(&m11,     rec + 28, 4);
+  memcpy(&frame_w, rec + 32, 4);
+  uint8_t fmt = rec[52];
+  uint16_t flags;
+  memcpy(&flags, rec + 54, 2);
 
-// FreeType FT_Outline_EmboldenXY for one closed contour, x only, y-up coordinates. Grows
-// the outline by 2*xs: the left edge stays, the right edge moves by 2*xs.
-static void embolden_x(Pt *p, int first, int last, double xs, int truetype) {
-  double inx = 0, iny = 0, ax = 0, ay = 0, l_in = 0, l_anchor = 0;
-  int i, j, k;
-  for (i = last, j = first, k = -1; j != i && i != k; j = j < last ? j + 1 : first) {
-    double ox, oy, l_out;
-    if (j != k) {
-      ox = (double)p[j].x - p[i].x;
-      oy = (double)p[j].y - p[i].y;
-      l_out = sqrt_pos(ox * ox + oy * oy);
-      if (l_out < 1e-6) continue;
-      ox /= l_out;
-      oy /= l_out;
+  // Only grayscale A8 fill glyphs without path effects, mask filters, or rotations.
+  if (fmt != 1) return 0;
+  if (frame_w >= 0.0f) return 0;
+  if (*(void *const *)(ctx + 0x48) != NULL) return 0;   // fPathEffect
+  if (*(void *const *)(ctx + 0x50) != NULL) return 0;   // fMaskFilter
+  if (m01 != 0.0f || m10 != 0.0f || m00 <= 0.0f || m11 <= 0.0f || pre_sx <= 0.0f) return 0;
+  double sx = (double)tsz * (double)pre_sx * (double)m00;
+  double sy = (double)tsz * (double)m11;
+  if (!(sx >= 4.0 && sx <= 128.0 && sy >= 4.0 && sy <= 128.0)) return 0;
+
+  const uint8_t *fdata;
+  size_t flen;
+  uint32_t ttc;
+  if (!extract_font_ref(ctx, &fdata, &flen, &ttc)) return 0;
+
+  FaceEntry *fe = get_face_locked(fdata, flen, ttc);
+  if (!fe) return 0;
+  apply_var_coords_locked(fe, ctx);
+
+  uint32_t packed;
+  memcpy(&packed, glyph + 0x2c, 4);
+  uint16_t gid = (uint16_t)((packed >> 2) & 0xffffu);
+  int subx = (int)(packed & 3u);
+  int suby = (int)((packed >> 18) & 3u);
+
+  unsigned hint = (flags >> 7) & 3u;
+  FT_Int32 lflags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL;
+  if (hint == 0)      lflags |= FT_LOAD_NO_HINTING;
+  else if (hint == 1) lflags |= FT_LOAD_TARGET_LIGHT;
+  else                lflags |= FT_LOAD_DEFAULT;
+  if (flags & 0x0020) lflags |= FT_LOAD_FORCE_AUTOHINT;
+
+  FT_F26Dot6 cw = (FT_F26Dot6)(sx * 64.0 + 0.5);
+  FT_F26Dot6 ch = (FT_F26Dot6)(sy * 64.0 + 0.5);
+  if (pFT_Set_Char_Size(fe->face, cw, ch, 0, 0) != 0) return 0;
+
+  FT_Matrix mat = { 0x10000L, (FT_Fixed)(-pre_skx * 65536.0), 0, 0x10000L };
+  FT_Vector delta = { (FT_Pos)(subx * 16), (FT_Pos)(-suby * 16) };
+  pFT_Set_Transform(fe->face, pre_skx != 0.0f ? &mat : NULL, &delta);
+
+  if (pFT_Load_Glyph(fe->face, gid, lflags) != 0) return 0;
+  FT_GlyphSlot slot = *(FT_GlyphSlot *)(fe->face + FT_FACE_GLYPH_OFF);
+  if (!slot) return 0;
+  uint32_t gfmt;
+  memcpy(&gfmt, slot + FT_SLOT_FORMAT_OFF, 4);
+  if (gfmt != FT_GLYPH_FORMAT_OUTLINE) return 0;
+
+  if ((flags & 0x0008) && pFT_Outline_Embolden) {   // kEmbolden_Flag (synthetic bold)
+    FT_Pos strength = (FT_Pos)(sy * 64.0 / 24.0);
+    pFT_Outline_Embolden(slot + FT_SLOT_OUTLINE_OFF, strength);
+  }
+  if (pFT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) return 0;
+
+  const uint8_t *bm = slot + FT_SLOT_BITMAP_OFF;
+  uint32_t rows, width;
+  int32_t pitch;
+  const uint8_t *buffer;
+  uint8_t pixel_mode;
+  memcpy(&rows,       bm + FT_BM_ROWS_OFF,       4);
+  memcpy(&width,      bm + FT_BM_WIDTH_OFF,      4);
+  memcpy(&pitch,      bm + FT_BM_PITCH_OFF,      4);
+  memcpy(&buffer,     bm + FT_BM_BUFFER_OFF,     8);
+  memcpy(&pixel_mode, bm + FT_BM_PIXEL_MODE_OFF, 1);
+  if (width > 4096 || rows > 4096) return 0;
+  if (width > 0 && rows > 0 && (pixel_mode != FT_PIXEL_MODE_GRAY || !buffer)) return 0;
+
+  int bm_left, bm_top;
+  memcpy(&bm_left, slot + FT_SLOT_BM_LEFT_OFF, 4);
+  memcpy(&bm_top,  slot + FT_SLOT_BM_TOP_OFF,  4);
+  *out_left = bm_left;
+  *out_top  = -bm_top;
+  *out_w    = (int)width;
+  *out_h    = (int)rows;
+  if (out_adv_x && out_have_adv) {
+    // At medium/full hinting without linear metrics, FreeType rounds horizontal advance.
+    int linear = (flags & 0x1000) || hint <= 1;
+    if (!linear) {
+      FT_Vector adv;
+      memcpy(&adv, slot + FT_SLOT_ADVANCE_OFF, sizeof adv);
+      *out_adv_x = (float)adv.x / 64.0f;
+      *out_have_adv = 1;
     } else {
-      ox = ax; oy = ay; l_out = l_anchor;
+      *out_have_adv = 0;
     }
-    if (l_in != 0) {
-      if (k < 0) { k = i; ax = inx; ay = iny; l_anchor = l_in; }
-      double d = inx * ox + iny * oy, sx = 0;
-      if (d > -0.9375) {   // skip near-reversals, like FreeType
-        d += 1.0;
-        sx = iny + oy;
-        double q = ox * iny - oy * inx;
-        if (truetype) { sx = -sx; q = -q; }
-        double l = l_in < l_out ? l_in : l_out;
-        sx = (xs * q <= l * d) ? sx * xs / d : sx * l / q;
+  }
+  if (out_buf)   *out_buf   = buffer;
+  if (out_pitch) *out_pitch = pitch;
+  return 1;
+}
+
+static void copy_mask_with_preblend(uint8_t *dst, const uint8_t *src, int w, int h, int pitch,
+                                    const uint8_t *ctx) {
+  const uint8_t *lut = *(const uint8_t *const *)(ctx + 0x68);   // fPreBlend.fG
+  if (lut && ((uintptr_t)lut < 0x10000 || (uintptr_t)lut >= ((uintptr_t)1 << 47))) lut = NULL;
+  for (int y = 0; y < h; y++) {
+    const uint8_t *row = pitch >= 0 ? (src + (size_t)y * (size_t)pitch)
+                                    : (src + (size_t)(h - 1 - y) * (size_t)(-pitch));
+    uint8_t *out = dst + (size_t)y * (size_t)w;
+    if (lut) {
+      for (int x = 0; x < w; x++) out[x] = lut[row[x]];
+    } else {
+      memcpy(out, row, (size_t)w);
+    }
+  }
+}
+
+static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *alloc) {
+  orig_gen_metrics(sret, ctx, glyph, alloc);
+  if (!ft_ready) return;
+  uint8_t *mx = (uint8_t *)sret;
+  uint8_t mask_fmt = mx[0x18];
+  uint16_t extra;
+  memcpy(&extra, mx + 0x1a, 2);
+  if (extra != 1 || mask_fmt != 1) return;   // PATH + kA8_Format only (leave COLR/bitmap alone)
+
+  uint32_t packed;
+  memcpy(&packed, (const uint8_t *)glyph + 0x2c, 4);
+
+  pthread_mutex_lock(&ft_lock);
+  int l = 0, t = 0, w = 0, h = 0, pitch = 0, have_adv = 0;
+  float adv_x = 0.0f;
+  const uint8_t *bm_buf = NULL;
+  int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
+                                  &l, &t, &w, &h, &adv_x, &have_adv, &bm_buf, &pitch);
+  if (ok) {
+    size_t bytes = (size_t)w * (size_t)h;
+    if (bytes > 0 && bm_buf) {
+      if (bytes > last_glyph.cap) {
+        uint8_t *nb = realloc(last_glyph.buf, bytes);
+        if (nb) { last_glyph.buf = nb; last_glyph.cap = bytes; }
       }
-      for (; i != j; i = i < last ? i + 1 : first) p[i].x += (float)(xs + sx);
+      if (last_glyph.buf && bytes <= last_glyph.cap) {
+        for (int y = 0; y < h; y++) {
+          const uint8_t *row = pitch >= 0 ? (bm_buf + (size_t)y * (size_t)pitch)
+                                          : (bm_buf + (size_t)(h - 1 - y) * (size_t)(-pitch));
+          memcpy(last_glyph.buf + (size_t)y * (size_t)w, row, (size_t)w);
+        }
+        last_glyph.ctx = ctx;
+        last_glyph.packed = packed;
+        last_glyph.w = (uint16_t)w;
+        last_glyph.h = (uint16_t)h;
+        last_glyph.valid = 1;
+      } else {
+        last_glyph.valid = 0;
+      }
     } else {
-      i = j;
+      last_glyph.valid = 0;
     }
-    inx = ox; iny = oy; l_in = l_out;
   }
+  pthread_mutex_unlock(&ft_lock);
+  if (!ok) return;
+
+  if (have_adv && adv_x > 0.0f) memcpy(mx + 0x00, &adv_x, 4);
+  float bounds[4] = { (float)l, (float)t, (float)(l + w), (float)(t + h) };
+  memcpy(mx + 0x08, bounds, 16);
+  uint16_t tag = FT_EXTRA_TAG;
+  memcpy(mx + 0x1a, &tag, 2);
+  mx[0x1d] = 0;   // computeFromPath = false (Skia uses our exact FreeType bounds)
 }
 
-static int verb_points(uint8_t v) {   // SkPathVerb: Move, Line, Quad, Conic, Cubic, Close
-  static const int n[6] = {1, 1, 2, 2, 3, 0};
-  return v < 6 ? n[v] : -1;
-}
+static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
+  uint16_t extra;
+  memcpy(&extra, (const uint8_t *)glyph + 0x2a, 2);
+  if (ft_ready && extra == FT_EXTRA_TAG) {
+    uint16_t gw, gh;
+    uint32_t packed;
+    memcpy(&gw, (const uint8_t *)glyph + 0, 2);
+    memcpy(&gh, (const uint8_t *)glyph + 2, 2);
+    memcpy(&packed, (const uint8_t *)glyph + 0x2c, 4);
+    if (gw == 0 || gh == 0) return;
 
-// Calls fn(first, last) for each contour. Returns 0 on an unknown verb or a count mismatch.
-#define FOR_CONTOURS(verbs, nv, np, BODY) do {                         \
-  size_t pi_ = 0; int first = -1;                                      \
-  for (size_t v_ = 0; v_ < (nv); v_++) {                               \
-    int n_ = verb_points((verbs)[v_]);                                 \
-    if (n_ < 0) return 0;                                              \
-    if ((verbs)[v_] == 0) first = (int)pi_;                            \
-    pi_ += (size_t)n_;                                                 \
-    if (pi_ > (np)) return 0;                                          \
-    if (first >= 0 && (v_ + 1 == (nv) || (verbs)[v_ + 1] == 0)) {      \
-      int last = (int)pi_ - 1;                                         \
-      BODY                                                             \
-      first = -1;                                                      \
-    }                                                                  \
-  }                                                                    \
-  if (pi_ != (np)) return 0;                                           \
-} while (0)
-
-// Widens the outline in pts by amount px, centred on the original, kept inside [lo, hi]
-// (the mask Skia already sized from the original outline). Returns 0 if the path is not
-// one it understands; pts may then be partly changed.
-static int darken_points(Pt *pts, size_t np, const uint8_t *verbs, size_t nv,
-                         double amount, float lo, float hi, float *mnx, float *mxx) {
-  for (size_t i = 0; i < np; i++) pts[i].y = -pts[i].y;   // y-up, as in FreeType
-  double area = 0;
-  FOR_CONTOURS(verbs, nv, np, {
-    for (int a = first, b = last; a <= last; b = a, a++)
-      area += ((double)pts[a].y - pts[b].y) * ((double)pts[a].x + pts[b].x);
-  });
-  int truetype = area < 0;   // FT_Outline_Get_Orientation
-  FOR_CONTOURS(verbs, nv, np, {
-    int closed = last > first && pts[last].x == pts[first].x && pts[last].y == pts[first].y;
-    if (closed) last--;
-    if (last - first >= 2) embolden_x(pts, first, last, amount / 2, truetype);
-    if (closed) pts[last + 1] = pts[first];
-  });
-  float a = 1e30f, b = -1e30f;
-  for (size_t i = 0; i < np; i++) {
-    pts[i].y = -pts[i].y;
-    pts[i].x -= (float)(amount / 2);   // grow both sides by half, not just the right
-    if (pts[i].x < a) a = pts[i].x;
-    if (pts[i].x > b) b = pts[i].x;
-  }
-  float dx = 0;
-  if (b - a >= hi - lo) dx = ((lo + hi) - (a + b)) / 2;   // wider than the mask: centre it
-  else if (a < lo) dx = lo - a;
-  else if (b > hi) dx = hi - b;
-  if (dx != 0)
-    for (size_t i = 0; i < np; i++) pts[i].x += dx;
-  *mnx = a + dx;
-  *mxx = b + dx;
-  return 1;
-}
-
-static int readable_ptr(const void *p) {
-  uintptr_t a = (uintptr_t)p;
-  return a >= 4096 && !(a & 7) && a < ((uintptr_t)1 << 47);
-}
-
-// Builds a darkened copy of the glyph's SkPathData in buf and points pd_copy (a copy of
-// the glyph's PathData) at it. The original path is never written: other threads may
-// share it. Returns 0 when the glyph does not match the expected layout.
-static int darkened_path(void *ctx, uint8_t *glyph, uint8_t *pd_copy,
-                         uint8_t **buf_out) {
-  if (!readable_ptr(ctx) || !readable_ptr(glyph)) return 0;
-  uintptr_t vtbl = *(uintptr_t *)ctx;
-  if (vtbl < skia_lo || vtbl >= skia_hi) return 0;   // not a C++ object: older signature
-  if (*(uintptr_t *)(glyph + 8) < 4096) return 0;   // fImage: the mask being filled (A8: any alignment)
-  const uint8_t *rec = (const uint8_t *)ctx + 8;
-  float size, yy;
-  memcpy(&size, rec + 4, 4);
-  memcpy(&yy, rec + 28, 4);
-  double ppem = (double)size * (yy < 0 ? -yy : yy);
-  if (!(ppem > 1.0 && ppem < 512.0)) return 0;
-  double stem = STEM_PER_1000 * ppem;
-  double amount = (darken_amount * darken_curve(darken_params, stem) +
-                   ui_amount * darken_curve(UI_PARAMS, stem)) / 400.0 * ppem / 16.0;
-  if (amount < 0.005) return 0;
-  uint8_t *pd = *(uint8_t **)(glyph + 16);
-  if (!readable_ptr(pd)) return 0;
-  uint8_t *sp = *(uint8_t **)(pd + 8);
-  if (!readable_ptr(sp)) return 0;
-  Pt *pts = *(Pt **)(sp + 48);
-  size_t np = *(size_t *)(sp + 56), nc = *(size_t *)(sp + 72), nv = *(size_t *)(sp + 88);
-  const uint8_t *verbs = *(const uint8_t **)(sp + 80);
-  if ((uint8_t *)pts != sp + SPD_HEADER || verbs != (uint8_t *)(pts + np) || nc != 0 ||
-      np < 3 || np > MAX_POINTS || nv < 2 || nv > MAX_POINTS) return 0;
-  uint16_t w, h;
-  int16_t top, left;
-  memcpy(&w, glyph, 2); memcpy(&h, glyph + 2, 2);
-  memcpy(&top, glyph + 4, 2); memcpy(&left, glyph + 6, 2);
-  const float *bounds = (const float *)(sp + 96);
-  if (!w || !h || bounds[0] < left - 2 || bounds[2] > left + w + 2 ||
-      bounds[1] < top - 2 || bounds[3] > top + h + 2) return 0;
-
-  size_t used = SPD_HEADER + np * sizeof(Pt) + nv;
-  uint8_t *buf = malloc((used + 15) & ~(size_t)15);
-  if (!buf) return 0;
-  memcpy(buf, sp, used);
-  intptr_t shift = buf - sp;
-  for (int off = 48; off <= 80; off += 16) {   // spans that point inside the inline storage
-    uint8_t *p = *(uint8_t **)(sp + off);
-    if (p >= sp && p <= sp + used) *(uint8_t **)(buf + off) = p + shift;
-  }
-  for (int off = 8; off < 48; off += 8) {      // listener array: inline storage pointer
-    uint8_t *p = *(uint8_t **)(sp + off);
-    if (p >= sp && p < sp + SPD_HEADER) *(uint8_t **)(buf + off) = p + shift;
-  }
-  *(int32_t *)buf = 1 << 24;   // refcount nobody can drop to zero: Skia never frees it
-  float mnx, mxx;
-  if (!darken_points((Pt *)(buf + SPD_HEADER), np, buf + SPD_HEADER + np * sizeof(Pt), nv,
-                     amount, (float)left, (float)(left + w), &mnx, &mxx)) {
-    free(buf);
-    return 0;
-  }
-  float *nb = (float *)(buf + 96);
-  nb[0] = mnx;
-  nb[2] = mxx;
-  memcpy(pd_copy, pd, 32);
-  *(uint8_t **)(pd_copy + 8) = buf;
-  *buf_out = buf;
-  return 1;
-}
-
-static void hook_generate_image_from_path(void *a0, void *a1, void *a2, long a3, long a4,
-                                          long a5, long a6) {
-  uint8_t pd_copy[32] __attribute__((aligned(16)));
-  uint8_t *buf = NULL;
-  if ((darken_amount > 0.0 || ui_amount > 0.0) && darkened_path(a0, a1, pd_copy, &buf)) {
-    // The glyph is being filled in by this thread under its strike's lock; point it at
-    // the copy for this call only.
-    void **slot = (void **)((uint8_t *)a1 + 16);
-    void *saved = *slot;
-    *slot = pd_copy;
-    orig_gen_img(a0, a1, a2, a3, a4, a5, a6);
-    *slot = saved;
-    if (*(int32_t *)buf == 1 << 24) free(buf);   // else Skia kept a reference: leak it
+    pthread_mutex_lock(&ft_lock);
+    if (last_glyph.valid && last_glyph.ctx == ctx && last_glyph.packed == packed &&
+        last_glyph.w == gw && last_glyph.h == gh) {
+      copy_mask_with_preblend((uint8_t *)img_buf, last_glyph.buf, gw, gh, gw, (const uint8_t *)ctx);
+      last_glyph.valid = 0;
+      pthread_mutex_unlock(&ft_lock);
+      return;
+    }
+    int l = 0, t = 0, w = 0, h = 0, pitch = 0;
+    const uint8_t *bm_buf = NULL;
+    int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
+                                    &l, &t, &w, &h, NULL, NULL, &bm_buf, &pitch);
+    if (ok && w == (int)gw && h == (int)gh && bm_buf) {
+      copy_mask_with_preblend((uint8_t *)img_buf, bm_buf, gw, gh, pitch, (const uint8_t *)ctx);
+      pthread_mutex_unlock(&ft_lock);
+      return;
+    }
+    pthread_mutex_unlock(&ft_lock);
+    memset(img_buf, 0, (size_t)gw * (size_t)gh);
     return;
   }
-  orig_gen_img(a0, a1, a2, a3, a4, a5, a6);
+  orig_gen_image(ctx, glyph, img_buf);
 }
 
 // Decode only safe, position-independent x86-64 prologue instructions. Returns total
@@ -388,6 +722,79 @@ static size_t safe_prologue_len(const uint8_t *p) {
   return (off >= 14 && off <= 48) ? off : 0;
 }
 
+static void *install_trampoline(uint8_t *fn, void *hook) {
+  size_t plen = safe_prologue_len(fn);
+  if (!plen) return NULL;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return NULL;
+  uint8_t *tramp = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (tramp == MAP_FAILED) return NULL;
+  memcpy(tramp, fn, plen);
+  tramp[plen]     = 0xff;
+  tramp[plen + 1] = 0x25;
+  memset(tramp + plen + 2, 0, 4);
+  uintptr_t ret_addr = (uintptr_t)fn + plen;
+  memcpy(tramp + plen + 6, &ret_addr, 8);
+  if (mprotect(tramp, (size_t)pg, PROT_READ | PROT_EXEC)) {
+    munmap(tramp, (size_t)pg);
+    return NULL;
+  }
+  uintptr_t pa = (uintptr_t)fn & ~(uintptr_t)(pg - 1);
+  uintptr_t pe = ((uintptr_t)fn + plen + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
+  if (mprotect((void *)pa, pe - pa, PROT_READ | PROT_WRITE)) {
+    munmap(tramp, (size_t)pg);
+    return NULL;
+  }
+  fn[0] = 0xff;
+  fn[1] = 0x25;
+  memset(fn + 2, 0, 4);
+  uintptr_t hook_addr = (uintptr_t)hook;
+  memcpy(fn + 6, &hook_addr, 8);
+  for (size_t i = 14; i < plen; i++) fn[i] = 0x90;
+  mprotect((void *)pa, pe - pa, PROT_READ | PROT_EXEC);
+  return tramp;
+}
+
+static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t exec_e) {
+  if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE)) return 1;
+  pthread_mutex_lock(&hook_lock);
+  if (!fontations_vtbl) {
+    const uintptr_t *vt = (const uintptr_t *)vtbl;
+    uintptr_t gm = vt[2], gi = vt[3];
+    if (gm >= exec_s && gm < exec_e && gi >= exec_s && gi < exec_e) {
+      orig_gen_metrics = (gen_metrics_fn)install_trampoline((uint8_t *)gm, (void *)&hook_gen_metrics);
+      orig_gen_image   = (gen_image_fn)install_trampoline((uint8_t *)gi, (void *)&hook_gen_image);
+      if (orig_gen_metrics && orig_gen_image)
+        __atomic_store_n(&fontations_vtbl, vtbl, __ATOMIC_RELEASE);
+    }
+  }
+  int ok = fontations_vtbl != 0;
+  pthread_mutex_unlock(&hook_lock);
+  return ok;
+}
+
+static uintptr_t skia_exec_lo, skia_exec_hi;
+
+static void hook_get_img(void *a0, void *a1, void *a2, long a3, long a4, long a5, long a6) {
+  if (ft_ready && !__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) && readable_ptr(a0)) {
+    uintptr_t vtbl = *(uintptr_t *)a0;
+    if (vtbl >= skia_lo && vtbl < skia_hi) {
+      const uint8_t *c = (const uint8_t *)a0;
+      float tsz, scy;
+      memcpy(&tsz, c + 12, 4);
+      memcpy(&scy, c + 0x84, 4);
+      const uint8_t *fd;
+      size_t fl;
+      uint32_t ttc;
+      if (tsz > 1.0f && tsz < 512.0f && scy > 1.0f && scy < 512.0f &&
+          extract_font_ref(c, &fd, &fl, &ttc)) {
+        hook_fontations_vtable(vtbl, skia_exec_lo, skia_exec_hi);
+      }
+    }
+  }
+  orig_get_img(a0, a1, a2, a3, a4, a5, a6);
+}
+
 // Walk backwards from pc inside [exec_start, exec_end) to find the enclosing function's
 // `push %rbp; mov %rsp, %rbp` preceded by `int3` padding (0xcc) and aligned to 16 bytes.
 static uint8_t *find_enclosing_prologue(uintptr_t exec_start, uintptr_t pc) {
@@ -422,9 +829,48 @@ static uintptr_t find_unique_call(uintptr_t start, uintptr_t end, uintptr_t targ
   return hit;
 }
 
+// Check if fn looks like SkFontationsScalerContext::generateImage: reads glyph.extraBits()
+// at 0x2a(%rsi) (`0f b7 46 2a`) and compares against PATH=1 (`66 83 f8 01`).
+static int looks_like_fontations_gen_image(const uint8_t *fn) {
+  static const uint8_t pat[8] = {0x0f, 0xb7, 0x46, 0x2a, 0x66, 0x83, 0xf8, 0x01};
+  for (size_t i = 0; i + sizeof pat <= 80; i++)
+    if (!memcmp(fn + i, pat, sizeof pat)) return 1;
+  return 0;
+}
 
-static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintptr_t lcd_table_addr) {
-  if (orig_gen_img || exec_end <= exec_start + 16) return;
+struct skia_scan {
+  uint32_t *hit;
+  int hits;
+  uintptr_t exec_start, exec_end;   // largest executable segment of that object
+  uintptr_t lo, hi;                 // whole mapped image of that object
+  uintptr_t data_s[8], data_e[8];   // non-exec readable PT_LOAD segments (for vtable lookup)
+  int ndata;
+};
+
+static uintptr_t find_vtable_for_gen_image(const struct skia_scan *s, uintptr_t gen_img_va) {
+  for (int k = 0; k < s->ndata; k++) {
+    uintptr_t a = (s->data_s[k] + 7) & ~(uintptr_t)7;
+    uintptr_t e = s->data_e[k];
+    if (e < a + 56) continue;
+    for (uintptr_t p = a + 24; p + 32 <= e; p += 8) {
+      if (*(const uintptr_t *)p != gen_img_va) continue;
+      const uintptr_t *vt = (const uintptr_t *)(p - 24);
+      // Verify vt[0..6] all point into the executable segment (dtor0, dtor1, genMetrics,
+      // genImage, genPath, genDrawable, genFontMetrics).
+      int ok = 1;
+      for (int i = 0; i < 7; i++) {
+        if (vt[i] < s->exec_start || vt[i] >= s->exec_end) { ok = 0; break; }
+      }
+      if (ok) return (uintptr_t)vt;
+    }
+  }
+  return 0;
+}
+
+static void install_skia_hooks(const struct skia_scan *s) {
+  uintptr_t exec_start = s->exec_start, exec_end = s->exec_end;
+  uintptr_t lcd_table_addr = (uintptr_t)s->hit;
+  if (orig_get_img || exec_end <= exec_start + 16) return;
   const uint8_t *b = (const uint8_t *)exec_start;
   size_t len = exec_end - exec_start;
   uintptr_t lea_pc = 0;
@@ -442,10 +888,26 @@ static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintp
   if (lea_hits != 1) return;
   uint8_t *fn = find_enclosing_prologue(exec_start, lea_pc);
   if (!fn) return;
-  // pack4xHToMask, when not inlined, has exactly one direct caller: GenerateImageFromPath.
-  // Otherwise the lea already sits in it, and it has callers in several scaler backends.
+
+  // Startup discovery: find tail-callers (jmp rel32) of generateImageFromPath matching
+  // SkFontationsScalerContext::generateImage, then hook its vtable before the first glyph.
+  uintptr_t fn_va = (uintptr_t)fn;
+  for (size_t i = 0; i + 5 <= len; i++) {
+    if (b[i] != 0xe9) continue;
+    int32_t disp;
+    memcpy(&disp, b + i + 1, 4);
+    if ((uintptr_t)(exec_start + i + 5 + (intptr_t)disp) != fn_va) continue;
+    uint8_t *tail_fn = find_enclosing_prologue(exec_start, exec_start + i);
+    if (tail_fn && looks_like_fontations_gen_image(tail_fn)) {
+      uintptr_t vt = find_vtable_for_gen_image(s, (uintptr_t)tail_fn);
+      if (vt && hook_fontations_vtable(vt, exec_start, exec_end)) return;
+    }
+  }
+
+  // Fallback (e.g. builds where generateImageFromPath is called rather than tail-jumped):
+  // hook SkScalerContext::getImage and discover SkFontationsScalerContext's vtable on first call.
   int callers = 0;
-  uintptr_t call_pc = find_unique_call(exec_start, exec_end, (uintptr_t)fn, &callers);
+  uintptr_t call_pc = find_unique_call(exec_start, exec_end, fn_va, &callers);
   if (callers == 1) {
     fn = find_enclosing_prologue(exec_start, call_pc);
     if (!fn) return;
@@ -455,45 +917,8 @@ static void install_gen_img_hook(uintptr_t exec_start, uintptr_t exec_end, uintp
   } else if (callers < 2) {
     return;
   }
-  size_t plen = safe_prologue_len(fn);
-  if (!plen) return;
-  long pg = sysconf(_SC_PAGESIZE);
-  if (pg <= 0) return;
-  uint8_t *tramp = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (tramp == MAP_FAILED) return;
-  memcpy(tramp, fn, plen);
-  tramp[plen]     = 0xff;
-  tramp[plen + 1] = 0x25;
-  memset(tramp + plen + 2, 0, 4);
-  uintptr_t ret_addr = (uintptr_t)fn + plen;
-  memcpy(tramp + plen + 6, &ret_addr, 8);
-  if (mprotect(tramp, (size_t)pg, PROT_READ | PROT_EXEC)) {
-    munmap(tramp, (size_t)pg);
-    return;
-  }
-  uintptr_t pa = (uintptr_t)fn & ~(uintptr_t)(pg - 1);
-  uintptr_t pe = ((uintptr_t)fn + plen + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
-  if (mprotect((void *)pa, pe - pa, PROT_READ | PROT_WRITE)) {
-    munmap(tramp, (size_t)pg);
-    return;
-  }
-  orig_gen_img = (gen_img_fn)tramp;
-  fn[0] = 0xff;
-  fn[1] = 0x25;
-  memset(fn + 2, 0, 4);
-  uintptr_t hook_addr = (uintptr_t)&hook_generate_image_from_path;
-  memcpy(fn + 6, &hook_addr, 8);
-  for (size_t i = 14; i < plen; i++) fn[i] = 0x90;
-  mprotect((void *)pa, pe - pa, PROT_READ | PROT_EXEC);
+  orig_get_img = (get_img_fn)install_trampoline(fn, (void *)&hook_get_img);
 }
-#endif
-
-struct skia_scan {
-  uint32_t *hit;
-  int hits;
-  uintptr_t exec_start, exec_end;   // largest executable segment of that object
-  uintptr_t lo, hi;                 // whole mapped image of that object
-};
 
 static int skia_object(const char *name) {
   if (!name || !*name) return 1;   // the main executable
@@ -507,6 +932,8 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
   struct skia_scan *s = data;
   if (!skia_object(info->dlpi_name)) return 0;
   uintptr_t ex_s = 0, ex_e = 0, lo = UINTPTR_MAX, hi = 0;
+  uintptr_t ds[8], de[8];
+  int nd = 0;
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
     if (ph->p_type != PT_LOAD) continue;
@@ -516,6 +943,10 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
     if ((ph->p_flags & PF_X) && ph->p_filesz > (ex_e - ex_s)) {
       ex_s = a;
       ex_e = a + ph->p_filesz;
+    } else if (!(ph->p_flags & PF_X) && (ph->p_flags & PF_R) && ph->p_filesz >= 64 && nd < 8) {
+      ds[nd] = a;
+      de[nd] = a + ph->p_filesz;
+      nd++;
     }
   }
   for (int i = 0; i < info->dlpi_phnum; i++) {
@@ -531,6 +962,9 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
         s->exec_end = ex_e;
         s->lo = lo;
         s->hi = hi;
+        s->ndata = nd;
+        memcpy(s->data_s, ds, sizeof ds);
+        memcpy(s->data_e, de, sizeof de);
       }
     }
   }
@@ -538,24 +972,29 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void patch_skia(void) {
-#if defined(__x86_64__)
+  init_freetype();
+  if (!ft_ready) return;
   struct skia_scan s = {0};
   dl_iterate_phdr(scan_object, &s);
   if (s.hits != 1) return;
   skia_lo = s.lo;
   skia_hi = s.hi;
-  install_gen_img_hook(s.exec_start, s.exec_end, (uintptr_t)s.hit);
-#endif
+  skia_exec_lo = s.exec_start;
+  skia_exec_hi = s.exec_end;
+  install_skia_hooks(&s);
 }
+#else
+static void patch_skia(void) {}
+#endif
 
 // The login session preloads this .so into every process (~/.config/uwsm/env and
 // systemd --user, written by fontlab); launch scripts and AppImage runtimes pass it on.
 // The first Chromium binary (its folder holds icudtl.dat) keeps the hook, sets
 // FONTCONFIG_FILE if needed, and drops the .so from LD_PRELOAD, so zygote, GPU, renderers
 // and anything the app opens (a terminal inside an editor, say) do not load it.
-// With DARKEN set it stays in LD_PRELOAD, so each exec'd Chromium process (the zygote
-// too) hooks its own Skia; renderers forked from the zygote inherit the hook. UI_DARKEN
-// alone hooks only the browser process and still drops the .so for its children.
+// With FREETYPE/DARKEN set it stays in LD_PRELOAD, so each exec'd Chromium process (the
+// zygote too) hooks its own Skia; renderers forked from the zygote inherit the hook.
+// UI_WEIGHT alone hooks only the browser process and still drops the .so for its children.
 static int file_in_dir(const char *dir, const char *name) {
   char p[1024];
   snprintf(p, sizeof p, "%s/%s", dir, name);
@@ -596,14 +1035,14 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
   is_chromium = 1;
   load_conf();   // now, not after fork: fopen allocates, a forked child must not
   load_fontconfig();
-  if (is_browser && ui_extra > 0.0 && argv) {   // the browser process: no --type=
+  if (is_browser && ui_weight_cfg > 0 && argv) {   // the browser process: no --type=
     int child = 0;
     for (int i = 1; i < argc && argv[i]; i++)
       if (!strncmp(argv[i], "--type=", 7)) child = 1;
-    if (!child) ui_amount = ui_extra;
+    if (!child) ui_weight = ui_weight_cfg;
   }
-  if (darken_amount > 0.0 || ui_amount > 0.0) patch_skia();
-  if (darken_amount > 0.0) return;
+  if (use_ft || ui_weight > 0) patch_skia();
+  if (use_ft) return;
   const char *lp = getenv("LD_PRELOAD");
   if (!lp) return;
   char keep[4096] = "", item[1024];

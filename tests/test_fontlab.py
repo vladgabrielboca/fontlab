@@ -564,22 +564,26 @@ class ChromiumDefaultsTest(TempHome):
 
     def test_darkening_writes_the_curve(self) -> None:
         self.assertEqual(chromium.text_conf(dict(DEFAULTS, chromium_darkening="freetype")),
-                         "CONTRAST=0.2\nGAMMA=1.2\nDARKEN=0.28\nDARKEN_PARAMS=500,400,1000,275,1667,275,2333,0\n")
+                         "CONTRAST=0.2\nGAMMA=1.2\nFREETYPE=1\nDARKEN_PARAMS=500,400,1000,275,1667,275,2333,0\n")
         self.assertIn("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\n",
                       chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph", gamma="1.0")))
+        self.assertIn("DARKEN_PARAMS=500,500,1000,500,2500,400,4000,0\n",
+                      chromium.text_conf(dict(DEFAULTS, chromium_darkening="strong_small", gamma="1.0")))
 
     def test_browser_ui_darkening_alone_writes_the_conf(self) -> None:
         self.assertEqual(chromium.text_conf(dict(DEFAULTS, browser_ui_darkening="medium")),
-                         "CONTRAST=0.2\nGAMMA=1.2\nUI_DARKEN=0.34\n")
+                         "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=500\n")
         self.assertTrue(chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph",
                                                 browser_ui_darkening="medium")).endswith(
-            "DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\nUI_DARKEN=0.34\n"))
+            "DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\nUI_WEIGHT=500\n"))
 
     def test_match_follows_freetype_darkening(self) -> None:
         match = dict(DEFAULTS, chromium_darkening="match")
         strong = desktop.FREETYPE["strong"]
         with self.env(strong):
             self.assertIn("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0", chromium.text_conf(match))  # keep
+            self.assertIn("DARKEN_PARAMS=500,500,1000,500,2500,400,4000,0",
+                          chromium.text_conf(dict(match, freetype_darkening="strong_small")))
             self.assertIn("DARKEN_PARAMS=500,400,1000,275,1667,275,2333,0",
                           chromium.text_conf(dict(match, freetype_darkening="all")))
             self.assertIsNone(chromium.text_conf(dict(match, freetype_darkening="cff")))   # TrueType: none
@@ -634,6 +638,9 @@ class EnvironmentTest(unittest.TestCase):
         strong = desktop.environment_text(cur, dict(DEFAULTS, freetype_darkening="strong"))
         self.assertIn("darkening-parameters=500,400,1000,400,2500,400,4000,0", strong)
         self.assertIn("t1cid:no-stem-darkening=0", strong)
+        strong_small = desktop.environment_text(cur, dict(DEFAULTS, freetype_darkening="strong_small"))
+        self.assertIn("darkening-parameters=500,500,1000,500,2500,400,4000,0", strong_small)
+        self.assertTrue(fontconfig.darkening_on(dict(DEFAULTS, freetype_darkening="strong_small")))
         back = desktop.environment_text(strong, dict(DEFAULTS, freetype_darkening="all"))
         self.assertEqual(back, 'FREETYPE_PROPERTIES="truetype:interpreter-version=35 '
                                'cff:no-stem-darkening=0 autofitter:no-stem-darkening=0"\n')

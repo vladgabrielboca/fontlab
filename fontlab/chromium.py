@@ -36,7 +36,7 @@ from pathlib import Path
 
 from . import desktop, fontconfig, paths
 from .fsutil import remove, replace_block, write_if_changed
-from .settings import BY_KEY, DARKEN_AMOUNT, DARKEN_CURVES, UI_DARKEN, WEB_FONTS
+from .settings import BY_KEY, DARKEN_CURVES, UI_WEIGHT, WEB_FONTS
 from .state import State
 
 # Browsers for the preview windows (they can show a test page with --app).
@@ -82,19 +82,19 @@ def darkening_curve(state: State) -> tuple[int, ...] | None:
 
 def text_conf(state: State) -> str | None:
     """None when contrast and gamma are at Chromium's own defaults and darkening is off:
-    nothing to add. DARKEN also keeps the shim in LD_PRELOAD for Chromium's child processes,
-    which each hook their own Skia (chromium/text-shim.c). UI_DARKEN is read by a browser's
-    own process only."""
+    nothing to add. FREETYPE=1 also keeps the shim in LD_PRELOAD for Chromium's child
+    processes, which each hook their own Skia (chromium/text-shim.c). UI_WEIGHT is read by
+    a browser's own process only."""
     curve = darkening_curve(state)
-    ui = UI_DARKEN[state["browser_ui_darkening"]]
+    ui = UI_WEIGHT[state["browser_ui_darkening"]]
     if (state["contrast"] == BY_KEY["contrast"].default and state["gamma"] == BY_KEY["gamma"].default
             and curve is None and ui is None):
         return None
     lines = [f"CONTRAST={state['contrast']}", f"GAMMA={state['gamma']}"]
     if curve is not None:
-        lines += [f"DARKEN={DARKEN_AMOUNT}", "DARKEN_PARAMS=" + ",".join(map(str, curve))]
+        lines += ["FREETYPE=1", "DARKEN_PARAMS=" + ",".join(map(str, curve))]
     if ui is not None:
-        lines.append(f"UI_DARKEN={ui}")
+        lines.append(f"UI_WEIGHT={ui}")
     return "\n".join(lines) + "\n"
 
 

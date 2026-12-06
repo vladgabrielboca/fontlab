@@ -30,6 +30,9 @@ FREETYPE = {      # "keep" is not here: fontlab then never touches /etc/environm
     # where FreeType's default (…,1667,275,2333,0) fades out much sooner.
     "strong": "autofitter:no-stem-darkening=0 autofitter:darkening-parameters=500,400,1000,400,2500,400,4000,0 "
               "cff:no-stem-darkening=0 type1:no-stem-darkening=0 t1cid:no-stem-darkening=0",
+    # FreeType's built-in 500 cap at small sizes (<=1000) with lucidglyph's taper.
+    "strong_small": "autofitter:no-stem-darkening=0 autofitter:darkening-parameters=500,500,1000,500,2500,400,4000,0 "
+                    "cff:no-stem-darkening=0 type1:no-stem-darkening=0 t1cid:no-stem-darkening=0",
 }
 
 
