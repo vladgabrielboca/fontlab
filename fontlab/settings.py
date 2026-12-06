@@ -21,6 +21,9 @@ DARKEN_CURVES = {
     "lucidglyph": (500, 400, 1000, 400, 2500, 400, 4000, 0),   # freetype_darkening "strong"
 }
 DARKEN_AMOUNT = "0.28"  # matches Firefox's ink on Inter at 13-17.5px within 2% (Experiment 15)
+# browser_ui_darkening: extra amount (lucidglyph curve) in a browser's own process. 0.34 on
+# top of DARKEN_AMOUNT gives Adwaita Sans Regular Medium's ink at 13-15px (Experiment 16).
+UI_DARKEN = {"off": None, "medium": "0.34"}
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,11 @@ SETTINGS: tuple[Setting, ...] = (
             "(off unless the autofitter darkens). freetype, lucidglyph: that size curve. Pair with gamma "
             "1.0 and contrast 0.0 to match Firefox.",
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
+    Setting("browser_ui_darkening", "Chromium", "Browser UI darkening", tuple(UI_DARKEN), "off",
+            "Extra stem darkening in a browser's own process only: tabs, address bar, menus. Web "
+            "pages keep Stem darkening above. medium: Regular gets about as thick as Medium "
+            "(Firefox and Zen use Medium there). It is widened Regular, not Medium's design.",
+            "Chromium browsers (not Electron apps); restart the browser", needs=("shim",)),
     # System: needs sudo and a new login.
     Setting("freetype_darkening", "System", "FreeType stem darkening", ("keep", "off", "cff", "all", "strong"),
             "keep", "FREETYPE_PROPERTIES in /etc/environment for native apps. Chromium ignores it, "

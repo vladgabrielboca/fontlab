@@ -11,6 +11,9 @@
 //    glyph outline horizontally before Skia rasterizes it, the way FreeType's stem
 //    darkening does (FT_Outline_EmboldenXY, size curve from af_loader_compute_darkening).
 //    The shim then stays in LD_PRELOAD so every Chromium process patches its own Skia.
+//  - with UI_DARKEN=<amount>, a browser's own process (tabs, address bar, menus; BROWSER_EXES
+//    without --type=) widens outlines by that much more, on the lucidglyph curve. Web pages
+//    and Electron apps are not affected.
 // Safe to load session-wide via LD_PRELOAD: non-Chromium processes exit shim_init() after
 // a single access() check and hit a one-branch fast path in every hooked call. All real_*
 // symbols are resolved in shim_init() so forked children never call dlsym(). REAL() still
@@ -59,12 +62,17 @@ static char fc_env[600];     // "FONTCONFIG_FILE=<path>" when the shim set it, e
 // at that ppem, y = darkening in 1/1000 em). Default: FreeType's own default.
 static double darken_amount = 0.0;
 static double darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
+// Extra darkening for the browser UI: ui_extra from the conf, ui_amount = ui_extra in a
+// browser process (set in shim_init), else 0.
+static double ui_extra = 0.0, ui_amount = 0.0;
+static const double UI_PARAMS[8] = {500, 400, 1000, 400, 2500, 400, 4000, 0};   // lucidglyph
 #define STEM_PER_1000 90.0   // Inter's vertical stems (180 of 2048 units); FreeType measures per font
 
 static void load_conf(void) {
   have_extra = 0;
   darken_amount = 0.0;
-  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "";
+  ui_extra = 0.0;
+  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "", u[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
   const char *home = getenv("HOME");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
@@ -77,6 +85,7 @@ static void load_conf(void) {
     sscanf(line, "CONTRAST=%31[0-9.]", c);
     sscanf(line, "GAMMA=%31[0-9.]", g);
     sscanf(line, "DARKEN=%31[0-9.]", d);
+    sscanf(line, "UI_DARKEN=%31[0-9.]", u);
     if (sscanf(line, "DARKEN_PARAMS=%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
                q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7) == 8 &&
         q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6])
@@ -91,6 +100,10 @@ static void load_conf(void) {
   if (*d) {
     double v = strtod(d, NULL);
     if (v > 0.0 && v <= 2.0) darken_amount = v;
+  }
+  if (*u) {
+    double v = strtod(u, NULL);
+    if (v > 0.0 && v <= 2.0) ui_extra = v;
   }
 }
 
@@ -143,8 +156,7 @@ static double sqrt_pos(double x) {   // no libm in the session-wide preload
   return r;
 }
 
-static double darken_curve(double stem) {
-  const double *p = darken_params;
+static double darken_curve(const double *p, double stem) {
   if (stem < p[0]) return p[1];
   for (int i = 0; i < 3; i++)
     if (stem < p[2 * i + 2]) {
@@ -269,7 +281,9 @@ static int darkened_path(void *ctx, uint8_t *glyph, uint8_t *pd_copy,
   memcpy(&yy, rec + 28, 4);
   double ppem = (double)size * (yy < 0 ? -yy : yy);
   if (!(ppem > 1.0 && ppem < 512.0)) return 0;
-  double amount = darken_amount * darken_curve(STEM_PER_1000 * ppem) / 400.0 * ppem / 16.0;
+  double stem = STEM_PER_1000 * ppem;
+  double amount = (darken_amount * darken_curve(darken_params, stem) +
+                   ui_amount * darken_curve(UI_PARAMS, stem)) / 400.0 * ppem / 16.0;
   if (amount < 0.005) return 0;
   uint8_t *pd = *(uint8_t **)(glyph + 16);
   if (!readable_ptr(pd)) return 0;
@@ -321,7 +335,7 @@ static void hook_generate_image_from_path(void *a0, void *a1, void *a2, long a3,
                                           long a5, long a6) {
   uint8_t pd_copy[32] __attribute__((aligned(16)));
   uint8_t *buf = NULL;
-  if (darken_amount > 0.0 && darkened_path(a0, a1, pd_copy, &buf)) {
+  if ((darken_amount > 0.0 || ui_amount > 0.0) && darkened_path(a0, a1, pd_copy, &buf)) {
     // The glyph is being filled in by this thread under its strike's lock; point it at
     // the copy for this call only.
     void **slot = (void **)((uint8_t *)a1 + 16);
@@ -540,7 +554,8 @@ static void patch_skia(void) {
 // FONTCONFIG_FILE if needed, and drops the .so from LD_PRELOAD, so zygote, GPU, renderers
 // and anything the app opens (a terminal inside an editor, say) do not load it.
 // With DARKEN set it stays in LD_PRELOAD, so each exec'd Chromium process (the zygote
-// too) hooks its own Skia; renderers forked from the zygote inherit the hook.
+// too) hooks its own Skia; renderers forked from the zygote inherit the hook. UI_DARKEN
+// alone hooks only the browser process and still drops the .so for its children.
 static int file_in_dir(const char *dir, const char *name) {
   char p[1024];
   snprintf(p, sizeof p, "%s/%s", dir, name);
@@ -552,7 +567,9 @@ static int file_in_dir(const char *dir, const char *name) {
 // and some read unknown arguments as files to open, so their command line is left alone.
 static const char *const BROWSER_EXES[] = {"chrome", "chromium", "brave", "vivaldi-bin", "msedge", 0};
 
-__attribute__((constructor)) static void shim_init(void) {
+// glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
+__attribute__((constructor)) static void shim_init(int argc, char **argv, char **envp) {
+  (void)envp;
   // Resolve all wrapped libc functions up front (single-threaded) so forked children never
   // call dlsym() between fork() and exec*().
   real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
@@ -579,10 +596,14 @@ __attribute__((constructor)) static void shim_init(void) {
   is_chromium = 1;
   load_conf();   // now, not after fork: fopen allocates, a forked child must not
   load_fontconfig();
-  if (darken_amount > 0.0) {
-    patch_skia();
-    return;
+  if (is_browser && ui_extra > 0.0 && argv) {   // the browser process: no --type=
+    int child = 0;
+    for (int i = 1; i < argc && argv[i]; i++)
+      if (!strncmp(argv[i], "--type=", 7)) child = 1;
+    if (!child) ui_amount = ui_extra;
   }
+  if (darken_amount > 0.0 || ui_amount > 0.0) patch_skia();
+  if (darken_amount > 0.0) return;
   const char *lp = getenv("LD_PRELOAD");
   if (!lp) return;
   char keep[4096] = "", item[1024];

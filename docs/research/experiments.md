@@ -444,3 +444,23 @@ Goal: make Brave look like Zen (Firefox, FreeType) with the `/etc/environment` s
 ### Shipped
 
 `chromium_darkening = off | match | freetype | lucidglyph` (`match` follows `freetype_darkening`, reading `/etc/environment` for `keep`). Pair it with `gamma 1.0` and `contrast 0.0`. Subpixel text, the LCD filters, the grayscale-only gamma/contrast, the mask lift and the Windows fonts package are gone.
+
+## Experiment 16 (2026-12-05): thicker browser UI text through the browser process
+
+Goal: the user finds Brave's address bar and tabs thin and choppy next to Zen even with `chromium_darkening=match`. Zen's toolbar CSS sets Inter Medium; Brave draws its UI in the GTK font, Adwaita Sans 11 (variable, Regular at `wght 400`), and gets the same darkening as web pages.
+
+- **Where UI glyphs are made**: Brave's tabs, omnibox and menus are drawn by the browser process (no `--type=`), which rasterizes their glyph masks through its own Skia. Renderers (web pages, WebUI) are separate processes. So a darkening amount read only in the browser process thickens the UI and nothing else.
+- **Calibration (headless Brave 158 over CDP, `#e6e6e6` on `#141414`, `gamma 1.0`, `contrast 0.0`, lucidglyph curve)**: linear ink of Adwaita Sans 400 at 13, 14, 15px against Adwaita Sans 500 and Inter Medium, both at the live page amount `0.28`. Medium has `1.18–1.19x` the ink of Regular at the same amount.
+
+| Adwaita 400 at amount | vs Adwaita 500 @0.28 | vs Inter Medium @0.28 |
+|---|---|---|
+| `0` | `0.77` | `0.77` |
+| `0.28` (live) | `0.84` | `0.84` |
+| `0.5` | `0.95` | `0.94` |
+| `0.6` | `0.99` | `0.99` |
+| `0.7` | `1.04` | `1.04` |
+
+  With page darkening off, Regular needs about `0.47` to match Medium at `0` (`0.35` gives `0.94`).
+- **Shipped**: `browser_ui_darkening = off | medium`. `medium` writes `UI_DARKEN=0.34` to `chromium-text.conf`; the shim adds it, on the lucidglyph curve, to the page amount only in a `BROWSER_EXES` process started without `--type=` (from the constructor's `argv`). Total `0.62` with `match`/`strong`; with page darkening off it lands at about 94% of Medium.
+- **Real window check**: Brave 158 with a temp profile in a nested headless sway (`WLR_BACKENDS=headless`), captured with `grim`. With `UI_DARKEN=0.34` over the live conf: address bar text `+14%` ink, tab titles `+10%`, web page pixels identical (max diff `0`). By eye at 3x it reads as Medium-weight without blobs.
+- **Note**: Brave Origin's headless `--screenshot` now hangs on its `chrome://brave-origin-startup/` page; capture over CDP instead, and seed a temp profile's `Local State` with `{"brave":{"origin":{"free_tier_accepted":true}}}` for a headful window.

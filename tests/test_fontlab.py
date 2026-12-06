@@ -568,6 +568,13 @@ class ChromiumDefaultsTest(TempHome):
         self.assertIn("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\n",
                       chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph", gamma="1.0")))
 
+    def test_browser_ui_darkening_alone_writes_the_conf(self) -> None:
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, browser_ui_darkening="medium")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nUI_DARKEN=0.34\n")
+        self.assertTrue(chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph",
+                                                browser_ui_darkening="medium")).endswith(
+            "DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\nUI_DARKEN=0.34\n"))
+
     def test_match_follows_freetype_darkening(self) -> None:
         match = dict(DEFAULTS, chromium_darkening="match")
         strong = desktop.FREETYPE["strong"]
