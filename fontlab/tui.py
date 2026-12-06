@@ -28,7 +28,6 @@ from .state import State, StateError
 LOGO = ("█▀▀ █▀█ █▄ █ ▀█▀ █   ▄▀█ █▄▄",
         "█▀  █▄█ █ ▀█  █  █▄▄ █▀█ █▄█")
 TABS = ("Settings", "Fonts")
-GLOBAL_KEYS = "tab switch tab  p preview  c compare preset  s save preset  o open preset  b restart shell  ! sudo  q quit"
 DEBOUNCE = 0.35
 LABEL_W = 26
 HELP_LINES = 3          # wrapped help text shown for the selected row
@@ -130,8 +129,13 @@ class Screen:
         self.tab = 0
         self.cursors = [1, 1]                  # row 0 of each tab is a heading
         self.tops = [0, 0]
-        self.locks: dict[str, str | None] = {}
         self.message = ""
+        self.has_shell_restart = desktop.shell_restart_available()
+        self.global_keys = (
+            "tab switch tab  p preview  c compare preset  s save preset  o open preset  "
+            + ("b restart shell  " if self.has_shell_restart else "")
+            + "! sudo  q quit"
+        )
         self.preview = Preview()
         self.compare = Preview("compare")     # a saved preset, not applied
         self.compare_name = ""
@@ -172,8 +176,8 @@ class Screen:
 
     def lock(self, s: Setting) -> str | None:
         """Why s cannot be changed now, pointing at the Fonts tab when a package would help."""
-        reason = self.locks.get(s.key)
-        if reason and self.ctx.setting_blocker(s) and not set(needs(s)) & {"shim", "vencord"}:
+        reason = self.ctx.setting_blocker(s)
+        if reason and not set(needs(s)) & {"shim", "vencord"}:
             reason += " (Tab: Fonts)"
         return reason
 
@@ -245,7 +249,6 @@ class Screen:
     def draw(self) -> None:
         self.scr.erase()
         h, w = self.scr.getmaxyx()
-        self.locks = self.ctx.locks(self.state)
         y = 1
         for line in LOGO:
             self.put(y, 2, line, self.LOGO | curses.A_BOLD)
@@ -292,7 +295,7 @@ class Screen:
         for j, notice in enumerate(wk.notices[:2]):
             self.put(y + 1 + j, 2, "! " + notice, self.WARN)
         self.put(h - 2, 2, self.message or self.keys(), self.ACCENT if self.message else curses.A_DIM)
-        self.put(h - 1, 2, GLOBAL_KEYS, curses.A_DIM)
+        self.put(h - 1, 2, self.global_keys, curses.A_DIM)
         self.scr.refresh()
 
     # --- popups -----------------------------------------------------------------

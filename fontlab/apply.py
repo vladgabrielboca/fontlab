@@ -80,9 +80,12 @@ def uninstall(purge: bool = False) -> list[str]:
     /etc/environment is left as it is; uninstall.sh also removes the command and the shim."""
     p = paths.P
     removed = []
-    had_session_env = chromium.session_env_enabled()
+    had_env_d = p.environment_d_conf.exists()
+    had_uwsm = chromium.uwsm_env_enabled()
     chromium.remove_all()
-    if had_session_env:
+    if had_env_d:
+        removed.append(str(p.environment_d_conf))
+    if had_uwsm:
         removed.append(f"fontlab block in {p.session_env_conf}")
     vencord.remove()
     for f in (p.render_conf, p.web_conf):

@@ -24,12 +24,12 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
   - Write `<tmp>/render.conf`, `<tmp>/web.conf`, and `<tmp>/fonts.conf` via `chromium.private_fonts_conf(rules, user_confs=[...], preview_fonts=font_dir)` (the way `preview.compare_setup()` does it).
   - Run `fc-cache <font_dir>` with `FONTCONFIG_FILE=<tmp>/fonts.conf`.
   - Pop `LD_PRELOAD` and `FONTLAB_TEXT_CONF` from `env`. When testing non-default `contrast`/`gamma`, write `<tmp>/chromium-text.conf`, and set `FONTLAB_TEXT_CONF` and `LD_PRELOAD=~/.local/share/fontlab/runtime/fontlab-text-shim.so`. The shim adds `--text-contrast`/`--text-gamma` itself.
-- Pass `--headless=new --no-first-run --no-default-browser-check --hide-scrollbars --force-device-scale-factor=1 --window-size=640,460 --user-data-dir=<tmp>/profile --screenshot=<out.png> file://<html_path>`.
+- Pass `--headless=new --no-first-run --no-default-browser-check --disable-extensions --hide-scrollbars --force-device-scale-factor=1 --window-size=640,460 --user-data-dir=<tmp>/profile --remote-debugging-port=<port> about:blank` and capture via CDP `Page.captureScreenshot` (keep viewport height `>= 120px`; Brave's `--screenshot` hangs on `chrome://brave-origin-startup/`). Set `FONTLAB_SHIM_DEBUG=1` when verifying that the shim attached and rasterized glyphs.
 - Run a quick 3-config probe first (baseline, high gamma, heavier weight) to confirm the knobs actually change pixels before launching a large sweep.
 
-### Headless Firefox (FreeType reference)
+### Headless Firefox / Zen (FreeType reference)
 
-- Run `/usr/bin/firefox --headless --no-remote --profile <tmp>/profile --window-size=640,460 --screenshot=<out.png> file://<html_path>`.
+- Run Firefox or Zen (`/opt/zen-browser-bin/zen-bin`) with `--headless --no-remote --profile <tmp>/profile --window-size=640,460 --screenshot=<out.png> file://<html_path>`.
 - Write `user_pref("layout.css.devPixelsPerPx", "1.0");` to `<tmp>/profile/user.js`.
 - Set `MOZ_DISABLE_CONTENT_SANDBOX=1` so the isolated `FONTCONFIG_FILE` and `FREETYPE_PROPERTIES` reach content processes, and unset `LD_PRELOAD` and `FONTLAB_TEXT_CONF`.
 - Use `fontlab.desktop.FREETYPE` strings (`"all"`, `"strong"`, or `"truetype:interpreter-version=35"`) for `FREETYPE_PROPERTIES`.

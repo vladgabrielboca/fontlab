@@ -17,9 +17,8 @@ Update every layer below so CLI, TUI, `apply()`, `preview.compare_setup()`, `ava
    - Bump `fonts.BUILDER_VERSION` when a builder's output changes; cached builds are then made again on the next apply.
 
 2. **Package (`fontlab/packages.py`)**:
-   - Subclass `Package` with `id`, `name`, `summary`, `optional`, and `license_note` if needed.
+   - Subclass `Package` with `id`, `name`, `summary`, and `optional`.
    - Set `weight_key` (the setting that picks its weight) when it has heavier weights.
-   - Override `install_sources()` when it is not a plain download (imported from a folder with `ask=True`, detected folders). The TUI and CLI only render that list.
    - These attributes are the only place package-to-setting links live: `availability.needs()`, `unlocking()`, `unlocks()` (Fonts tab) and `fonts.families()` derive from them.
    - Pin downloads with SHA-256 hashes via `download.fetch(..., sha256)`.
    - `build()` only fetches stock files: the family into `400/` (leave it out when the system font is the 400 base), variable fonts into `variable/` (list them in `VARIABLE`). Return the version string for `manifest.json`.
@@ -34,7 +33,6 @@ Update every layer below so CLI, TUI, `apply()`, `preview.compare_setup()`, `ava
 4. **Settings (`fontlab/settings.py`)**:
    - A new setting needs a fixed tuple of string choices, a default inside `choices`, `help` (what the choices do) and `affects` (which apps, and what it takes to see a change). Numeric normalization goes in `state.normalize()`.
    - `needs=("shim",)` or `("vencord",)` for non-package needs.
-   - `active_when=((key, values),)` when it does nothing unless another setting has one of `values`. Locked settings keep their value in `state.toml`; `Context.effective()` applies the default, so generators never need to check the other setting themselves.
 
 5. **Tests and docs (`tests/test_fontlab.py`, `README.md`)**:
    - Add unit tests for install/remove atomicity, `fonts.plan()`/`install()` caching, generated fontconfig XML (`render_conf` / `web_conf`), `Context.effective()` fallback when uninstalled, and `preview.compare_setup()`.

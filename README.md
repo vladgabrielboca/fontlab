@@ -1,170 +1,158 @@
 # fontlab
 
-fontlab lets you change how fonts look on Linux from one screen. Pick a value with the
-arrow keys and it applies right away. You can test hinting, font weight,
-stem darkening and Chromium's text gamma until text looks clear on your monitor.
-Text is always grayscale antialiased.
+Real FreeType font rendering inside Chromium, Electron and CEF apps on Linux, plus one place to manage the rest of your desktop's font config.
+
+Chromium removed FreeType on Linux in version 139 and switched to Fontations (Skrifa). Since then, `FREETYPE_PROPERTIES` does nothing in Chrome, Brave, Vivaldi, Edge, VS Code, Discord, Obsidian, Slack, Spotify, or any other Electron/CEF app. Text in those apps renders without stem darkening and ignores classic FreeType settings, leaving it thinner and rougher than Firefox, Zen, GTK, Qt, and your terminal.
+
+`fontlab` fixes this without patching or rebuilding your apps. It builds a small `LD_PRELOAD` library that routes Chromium's grayscale outline glyphs straight through your system's `libfreetype.so.6`. Local fonts, `@font-face` web fonts and variable fonts all get real FreeType hinting, stem darkening and your `FREETYPE_PROPERTIES` (including `truetype:interpreter-version=35`), matching Firefox and Zen pixel-for-pixel. Everything else (`fontconfig`, GNOME `gsettings`, font packages, presets and `/etc/environment`) is controlled from the same screen. Text is grayscale only.
 
 ![fontlab Settings tab](docs/screenshot-settings.png)
 
 ![fontlab Fonts tab](docs/screenshot-fonts.png)
 
-I built it on Omarchy (Arch Linux with Hyprland). It only needs Python and fontconfig,
-so it should work on other distros too.
+## What you get
+
+- **Real FreeType inside Chromium-based apps:** hooks `SkFontationsScalerContext` in memory (x86-64 Linux) and rasterizes glyphs with your system `libfreetype.so.6`. Verified on Brave (Chromium 158), Vesktop, Antigravity, T3 Code (Electron AppImage) and Spotify (`libcef.so`). Color emoji, bitmap fonts, rotated text and unrecognized binaries pass through untouched.
+- **Per-font stem darkening without blur:** choose `match` (follows `/etc/environment`), `freetype`, `lucidglyph` or `strong_small` (raises small sizes to FreeType's 500 cap while keeping lucidglyph's taper). Pair with `gamma=1.0` and `contrast=0.0` to match Firefox/Zen 1:1.
+- **Cleaner browser UI text:** `browser_ui_darkening=medium` lifts Regular variable UI fonts (like Adwaita Sans) to true `wght=500` in tabs and the address bar without touching web pages or Electron apps.
+- **Works across Linux desktops:** preloads through standard `~/.config/environment.d/90-fontlab.conf` (systemd user sessions on GNOME, KDE, Sway, Hyprland, Niri and others), plus `~/.config/uwsm/env` when UWSM is present.
+- **Built-in verification:** `fontlab doctor` scans installed Chromium, Electron and CEF binaries read-only and reports whether each one is hookable.
 
 ## Install
 
-```
+```bash
 git clone https://github.com/vladgabrielboca/fontlab
 cd fontlab
 ./install.sh
 ```
 
-Then run `fontlab`.
+Then run `fontlab` for the TUI, or use the CLI directly.
 
-You need Python 3.11 or newer and fontconfig. These are optional:
+Requirements: Python 3.11+ and `fontconfig`. Optional tools:
 
-- `gcc` builds the small library fontlab loads into Chromium and Electron apps. It sets their text contrast, gamma, stem darkening and hinting, and their private font config (fontlab's font aliases and `system-ui` font). Without it, the Chromium settings are greyed out.
-- `uv` or `python-fonttools` builds the heavier font weights. If you have neither, fontlab sets up its own copy the first time.
+- `gcc` (or `cc`): builds the Chromium/Electron/CEF FreeType shim (`chromium/fontlab-text-shim.so`). Without it, Chromium settings stay disabled.
+- `uv` or `python-fonttools`: only needed if you build heavier static font weights (`ui_weight` / `mono_weight` above 400). If neither is installed, `fontlab` creates a private venv on first use.
 
-Log out and back in after the first install, so every app you start gets the Chromium
-settings (see [Chromium and Electron apps](#chromium-and-electron-apps)).
+Log out and back in once after the first install so your graphical session picks up `LD_PRELOAD` for every app you launch. Run `./install.sh` again after `git pull` to rebuild the shim in place (it replaces the `.so` atomically by rename, so running apps keep working).
 
-Run `./install.sh` again after you `git pull`. If you installed fontlab before
-2026-11-28, the next run asks for your password once to remove its old launch scripts
-from `/usr/local/bin`.
+### Recommended starting point (match Firefox / Zen)
+
+```bash
+fontlab set gamma=1.0 contrast=0.0 chromium_darkening=lucidglyph browser_ui_darkening=medium
+fontlab doctor
+```
+
+Use `chromium_darkening=strong_small` if 11 to 14px text still feels thin on a 1x monitor, or `chromium_darkening=match` to mirror whatever `FREETYPE_PROPERTIES` you set in `/etc/environment`.
 
 ## Use
 
-The screen has two tabs: Settings and Fonts. The bottom panel explains the selected
-row and which apps it affects. A setting that can't do anything right now is locked
-(for example a Chromium setting before the shim is built): it keeps your value, fontlab
-uses the default meanwhile, and your value comes back when the setting unlocks.
+The TUI has two tabs: **Settings** and **Fonts**. Changes save to `~/.config/fontlab/state.toml` and apply right away.
 
-| key | does |
+| Key | Action |
 |---|---|
-| Tab | switch between Settings and Fonts |
-| ↑ ↓ | move |
-| ← → | change the value |
-| Enter | show all choices, or install, update or remove a font |
-| r | reset to the default |
-| x | remove a font |
-| b | restart the Omarchy shell after font files changed |
-| p | open a Chromium preview window that reloads on every change |
-| c | open a second window with a saved preset next to it, to compare (c again closes it) |
-| s / o | save or open a preset |
-| ! | apply the setting that needs sudo |
-| q | quit |
+| `Tab` | Switch between Settings and Fonts |
+| `↑` `↓` | Move |
+| `←` `→` | Change value |
+| `Enter` | Pick from a list, or install/update/remove a font |
+| `r` | Reset setting to default |
+| `x` | Remove a font package |
+| `p` | Open a Chromium preview window that reloads on every change |
+| `c` | Open a second window with a saved preset side by side (`c` again closes it) |
+| `s` / `o` | Save or load a preset |
+| `b` | Restart the Omarchy shell after font files change (shown only when installed) |
+| `!` | Apply `/etc/environment` changes via `sudo` |
+| `q` | Quit |
 
-From a terminal or a script:
+CLI examples:
 
-```
-fontlab status                 show every setting
-fontlab list                   show every choice
-fontlab set gamma=1.4 hinting=slight
-fontlab fonts                  show fonts you can install
+```bash
+fontlab status                     # show current settings
+fontlab list                       # show all choices and descriptions
+fontlab set gamma=1.0 contrast=0.0 chromium_darkening=strong_small
+fontlab fonts                      # list available font packages
 fontlab fonts install inter
-fontlab preset save clear-450
-fontlab preset load clear-450
-fontlab doctor                 check that everything works
+fontlab preset save freetype-match
+fontlab preset load freetype-match
+fontlab preview --compare freetype-match
+fontlab doctor                     # check session preload and probe Chromium/Electron/CEF apps
 ```
 
-Most apps read font settings when they start. Restart an app to see a change, and open
-a new terminal window for terminal fonts.
+Most apps read font settings on startup. Restart an app after changing settings (or open a new terminal window for terminal fonts).
 
 ## Settings
 
-| setting | label | what it does |
+| Setting | Label | What it does |
 |---|---|---|
-| `hinting` | Desktop hinting | how hard letters snap to the pixel grid in GTK, Qt, terminals and Firefox (`none`, `slight`, `medium`, `full`). Chromium uses `chromium_hinting` instead |
-| `mono_hinting` | Monospace hinting | the same, for monospace fonts in terminals and editors |
-| `small_bold` | GTK fake bold (<14px) | fontconfig synthetic bold for text smaller than 14px. GTK/Pango apps use it; Chromium and Qt ignore it |
-| `ui_weight` | Inter weight | static weight built for Inter Regular and Italic, from `400` (stock) to `500` |
-| `mono_weight` | JetBrains Mono weight | static weight built for JetBrains Mono Regular and Italic |
-| `web_fonts` | Default sans/web font | what `sans-serif`, `system-ui`, Arial and Segoe UI resolve to: `system` or `inter` |
-| `vencord_fonts` | Discord font (Vencord) | `on` (default) replaces Discord's `gg sans` with your `sans-serif` and `monospace` in Vesktop/Vencord/Equibop. Restart the client after changing it |
-| `chromium_hinting` | Chromium hinting | grid fitting inside Chromium and Electron (`none`, `slight`, `medium`, `full`; default `slight`). `slight` snaps horizontal strokes to whole pixel rows; `none` leaves outlines unsnapped |
-| `contrast`, `gamma` | Contrast / Gamma | Skia `--text-contrast` and `--text-gamma` in Chromium and Electron. Higher gamma makes light text on dark backgrounds heavier. Defaults `0.2` and `1.2` match stock Linux Chromium; `0.0` and `1.0` blend like Firefox |
-| `chromium_darkening` | Stem darkening | renders every font in Chromium and Electron (web fonts and variable fonts included) with system FreeType (`libfreetype.so.6`) and the chosen darkening curve, matching Firefox/Zen pixel-for-pixel. `match` follows `freetype_darkening`, `freetype`, `lucidglyph` and `strong_small` (FreeType's max 500 at small sizes) pick a curve, `off` is stock Fontations. Pair with `gamma 1.0` and `contrast 0.0` |
-| `browser_ui_darkening` | Browser UI darkening | heavier text in a browser's own UI only (tabs, address bar, menus). Web pages and Electron apps keep `chromium_darkening`. `medium` promotes Regular variable UI fonts (like Adwaita Sans) to true `wght=500`, or uses `strong_small` darkening on static UI fonts. Restart the browser after changing it |
-| `freetype_darkening` | FreeType stem darkening | FreeType's own darkening for GTK, Qt, terminals and Firefox (`keep`, `off`, `cff`, `all`, `strong`, `strong_small`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s values; `strong_small` raises small sizes to FreeType's 500 cap. Needs sudo (`!`) and a new login; `keep` leaves `/etc/environment` alone |
-| `qt_no_synth_bold` | Qt disable fake bold | sets `QT_NO_SYNTHESIZED_BOLD=1` for Qt versions that draw bold variable fonts too heavy. Same sudo and login rules as above |
+| `hinting` | Desktop hinting | Grid fitting for GTK, Qt, terminals, and Firefox (`none`, `slight`, `medium`, `full`). Chromium uses `chromium_hinting` |
+| `mono_hinting` | Monospace hinting | Separate hinting for monospace fonts so terminal cell widths stay stable |
+| `small_bold` | GTK fake bold (<14px) | Fontconfig synthetic bold below 14px (GTK/Pango only; Chromium and Qt ignore it) |
+| `ui_weight` | Inter weight | Static weight built for Inter Regular and Italic (`400` stock up to `500`) |
+| `mono_weight` | JetBrains Mono weight | Static weight built for JetBrains Mono Regular and Italic |
+| `web_fonts` | Default sans/web font | Maps `sans-serif`, `system-ui`, Arial, Helvetica, and Segoe UI to `system` (distro default) or `inter` |
+| `vencord_fonts` | Discord font (Vencord) | Replaces Discord's `gg sans` with your `sans-serif` and `monospace` via a marked block in Vencord/Vesktop/Equibop `quickCss.css` |
+| `chromium_hinting` | Chromium hinting | Grid fitting inside Chromium, Electron, and CEF (`none`, `slight`, `medium`, `full`; default `slight`) |
+| `contrast`, `gamma` | Contrast / Gamma | Skia `--text-contrast` and `--text-gamma` injected into browser UI and renderers. Defaults `0.2` / `1.2` match stock Linux Chromium; `0.0` / `1.0` blend linearly like Firefox |
+| `chromium_darkening` | Stem darkening | Routes Chromium, Electron, and CEF glyphs through system `libfreetype.so.6` with the chosen curve (`off`, `match`, `freetype`, `lucidglyph`, `strong_small`). Pair with `gamma=1.0` and `contrast=0.0` |
+| `browser_ui_darkening` | Browser UI darkening | Makes a browser's own tabs, address bar, and menus heavier (`off`, `medium`) using real `wght=500` on variable UI fonts (or `strong_small` on static fonts). Leaves web pages and Electron apps alone |
+| `freetype_darkening` | FreeType stem darkening | `FREETYPE_PROPERTIES` in `/etc/environment` for native apps (`keep`, `off`, `cff`, `all`, `strong`, `strong_small`). `strong` uses [lucidglyph](https://github.com/maximilionus/lucidglyph)'s curve; `strong_small` raises small sizes to FreeType's 500 cap. Needs `sudo` (`!`) and a new login |
+| `qt_no_synth_bold` | Qt disable fake bold | Sets `QT_NO_SYNTHESIZED_BOLD=1` in `/etc/environment` for Qt versions that over-bold variable fonts. Same `sudo` and login rules |
 
-When `freetype_darkening` is `all`, `strong` or `strong_small`, or `small_bold` is on, fontlab also turns
-hinting and fake bold off for icon fonts, so they don't get too bold, and hides Droid Sans
-Fallback, whose Chinese and Japanese letters get too heavy. It finds icon fonts by name
-(Font Awesome, Nerd Font symbols, Material Symbols, codicon) and by having no letters
-from common scripts. FreeType still darkens CFF icon fonts like Font Awesome, because
-it does that even without hinting.
+When `freetype_darkening` is `all`, `strong`, or `strong_small` (or `small_bold` is `on`), `fontlab` turns hinting and emboldening off for icon fonts (Font Awesome, Nerd Font symbols, Material Symbols, codicon, and fonts lacking common script codepoints) and hides Droid Sans Fallback so CJK text falls back cleanly to Noto CJK.
 
-If a setting needs a font you haven't installed, it is greyed out and tells you which one.
+## How the Chromium / Electron / CEF shim works
+
+1. **Session preload:** `fontlab apply` writes `~/.config/environment.d/90-fontlab.conf` (and a marked block in `~/.config/uwsm/env` if UWSM is present) and updates `systemctl --user`. Any Chromium, Electron, or CEF app you open gets the shim, whether started from a launcher, keybind, terminal, or AppImage. Non-Chromium processes check for `icudtl.dat` next to their binary and exit the constructor immediately without loading FreeType.
+2. **Skia hook:** Inside Chromium-family processes (x86-64), the shim loads `/usr/lib/libfreetype.so.6` with `dlopen(RTLD_LAZY | RTLD_LOCAL)`, locates `SkFontationsScalerContext`'s vtable at startup via a 1 to 3 hop call-graph walk from Skia's LCD table, auto-detects the `fBridgeFontRef` and `fBridgeNormalizedCoords` struct offsets, and places inline trampolines on `generateMetrics` and `generateImage`.
+3. **Sandbox-safe rasterization:** Font bytes and variable-font axes are read straight from memory (zero disk I/O inside renderer sandboxes), rasterized with `FT_Load_Glyph` + `FT_Render_Glyph` using your `DARKEN_PARAMS` and `FREETYPE_PROPERTIES`, and returned with FreeType's exact bitmap bounds.
+4. **Private fontconfig isolation:** When `web_fonts != "system"` or `chromium_hinting` differs from desktop hinting, the shim points `FONTCONFIG_FILE` at `~/.config/fontlab/chromium-fonts.conf` inside Chromium only and strips it from every child process (`exec*` / `posix_spawn`), so terminals opened inside VS Code or Electron apps keep your normal desktop fontconfig.
+
+**Known limits:**
+
+- **x86-64 Linux only** for the FreeType hook (contrast/gamma and private fontconfig work on any Linux arch).
+- **Flatpak and Snap apps** run in sandboxes that ignore host `LD_PRELOAD`, so `fontlab` cannot reach them.
+- **32-bit programs** (such as Wine or Steam's 32-bit helpers) cannot load a 64-bit `LD_PRELOAD` library and may log a harmless `wrong ELF class` line on stderr.
+- At Chromium's defaults (`contrast=0.2`, `gamma=1.2`, `chromium_darkening=off`, `browser_ui_darkening=off`), no `chromium-text.conf` is written and the shim changes nothing.
 
 ## Fonts
 
-The repo has no font files in it. fontlab downloads or builds each one on your computer.
+The repo ships no font binaries. `fontlab` downloads stock releases (pinned by SHA-256) on demand:
 
-| font | where it comes from |
+| Font | Source |
 |---|---|
-| Inter | downloaded from github.com/rsms/inter |
-| JetBrains Mono | downloaded, then built on top of your installed JetBrains Mono or its Nerd Font version, so the icons still work |
-| Google Sans Flex | downloaded from github.com/google/fonts, optional. Kept at its stock weight with no darkening, so it matches the web font Google sometimes sends. Google's pages ask for "Google Sans" by name but don't always load it, so without a local copy the same search titles switch between Inter and Google's font. fontlab points "Google Sans", "Google Sans Text" and "Google Sans Display" at it |
+| Inter | Downloaded from `github.com/rsms/inter` |
+| JetBrains Mono | Downloaded from `github.com/JetBrains/JetBrainsMono`, grafted onto your installed JetBrains Mono or Nerd Font copy when building heavier weights so icons stay intact |
+| Google Sans Flex | Optional, downloaded from `github.com/google/fonts`. Kept at stock weight and aliased for `Google Sans`, `Google Sans Text`, and `Google Sans Display` so Google search titles stop flipping weight when Google omits its `@font-face` |
 
 ## What it changes
 
-fontlab keeps your choices in `~/.config/fontlab/state.toml`. From that file it writes:
+From `~/.config/fontlab/state.toml`, `fontlab` manages:
 
-- font files in `~/.local/share/fonts/fontlab`
-- fontconfig rules in `~/.config/fontconfig/conf.d/70-fontlab-render.conf` and `71-fontlab-web.conf`
-- GNOME's font settings, if your desktop has them
-- `/etc/environment`, only if you change `freetype_darkening` or `qt_no_synth_bold`
-- a marked block in Vencord's `quickCss.css` (Vesktop, Vencord, Equibop), only for clients you have installed. The rest of the file stays yours
-- a marked block in `~/.config/uwsm/env` that loads the Chromium shim into your login session (see below)
+- `~/.local/share/fonts/fontlab/` (installed font families)
+- `~/.config/fontconfig/conf.d/70-fontlab-render.conf` and `71-fontlab-web.conf`
+- `~/.config/fontlab/chromium-text.conf` and `chromium-fonts.conf`
+- `~/.config/environment.d/90-fontlab.conf` (and a marked block in `~/.config/uwsm/env` when UWSM is present)
+- GNOME `org.gnome.desktop.interface` font keys, when `gsettings` is available
+- A marked block in Vencord/Vesktop/Equibop `quickCss.css`, only for installed clients
+- `/etc/environment`, only when you explicitly apply `freetype_darkening` or `qt_no_synth_bold` with `sudo` (`--system` or `!`)
 
-It never edits files in `/usr/share`. To hide a system font it replaces, it uses a
-fontconfig rule.
-
-Some distros force `sans-serif` to one font. Omarchy does this with Liberation Sans.
-fontlab finds that rule and overrides it.
-
-## Chromium and Electron apps
-
-Chromium takes contrast and gamma only as launch flags, and it doesn't pass them on to
-the processes that draw web pages. fontlab gets around this with a small library, the
-shim, which `install.sh` builds. fontlab adds it to `LD_PRELOAD` for your whole login:
-a marked block in `~/.config/uwsm/env`, which uwsm reads at every login, and the running
-`systemd --user`. So every Chromium-based app gets your settings however you start it:
-from the app launcher, a keybind, a terminal, or as an AppImage. Browsers, Electron apps
-(VS Code, Discord, Obsidian, Slack) and Spotify all count.
-
-Every program loads the shim, and every one that isn't Chromium stops using it after
-one check. 32-bit programs can't load it and may print a harmless `wrong ELF class`
-warning. While contrast, gamma, hinting and fonts are at Chromium's own values, the
-shim changes nothing. Flatpak and Snap apps run in a sandbox that fontlab can't reach,
-so they keep Chromium's values.
-
-Chromium dropped FreeType in version 139, so `FREETYPE_PROPERTIES` no longer reaches it.
-For `chromium_darkening`, the shim loads the system `libfreetype.so.6` inside Chromium
-processes and routes `SkFontationsScalerContext` grayscale outline glyphs through real
-FreeType (honoring `DARKEN_PARAMS` and `FREETYPE_PROPERTIES` such as
-`truetype:interpreter-version=35`), matching Firefox and Zen pixel-for-pixel. Tested on
-Brave (Chromium 158) and Electron (`t3code`); unrecognized layouts fall through untouched.
+It never modifies files in `/usr/share`. Replaced system fonts are hidden through `<rejectfont>` in fontconfig, and distro `sans-serif` overrides (such as Omarchy's `50-omarchy.conf`) are detected automatically.
 
 ## Uninstall
 
-```
+```bash
 ./uninstall.sh
 ```
 
-This removes everything fontlab wrote but keeps your fonts and presets. Add `--purge`
-to delete those as well. `/etc/environment` stays as it is. To reset it first, run
-`fontlab set freetype_darkening=off qt_no_synth_bold=off` and then `fontlab apply --system`.
+Removes everything `fontlab` generated while keeping downloaded fonts, presets, and `state.toml`. Pass `--purge` to delete those as well. `/etc/environment` is left untouched; to clear it first, run:
+
+```bash
+fontlab set freetype_darkening=off qt_no_synth_bold=off
+fontlab apply --system
+```
 
 ## Credits
 
-The `strong` FreeType values, the icon font rules and the Droid Sans rule follow
-[lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by Rasmus Andersson,
-JetBrains Mono is by JetBrains and Google Sans Flex is by Google, all under the SIL Open
-Font License.
+The `strong` FreeType darkening parameters, icon font exclusions, and Droid Sans Fallback rule follow [lucidglyph](https://github.com/maximilionus/lucidglyph). Inter is by Rasmus Andersson, JetBrains Mono is by JetBrains, and Google Sans Flex is by Google, all under the SIL Open Font License.
 
 ## License
 

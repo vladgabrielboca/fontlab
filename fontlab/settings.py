@@ -52,9 +52,6 @@ class Setting:
     affects: str            # which apps see it, and what it takes to see a change
     needs: tuple[str, ...] = ()     # "shim" or "vencord". Font package needs come from
                                     # packages.py (weight_key).
-    # The setting only does something when each (key, values) holds. Otherwise it is
-    # locked and apply uses its default (availability.py).
-    active_when: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 SETTINGS: tuple[Setting, ...] = (

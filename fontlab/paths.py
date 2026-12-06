@@ -68,9 +68,15 @@ class Paths:
         return self.config_dir / "chromium-fonts.conf"
 
     @property
+    def environment_d_conf(self) -> Path:
+        """Standard systemd user session drop-in (systemd.environment-generator(7)),
+        loaded at login on GNOME, KDE, Sway, Hyprland, Niri, Omarchy, etc."""
+        return self.home / ".config/environment.d/90-fontlab.conf"
+
+    @property
     def session_env_conf(self) -> Path:
-        """uwsm's env file, sourced at every login before the compositor starts. fontlab owns
-        one marked block in it that adds the shim to LD_PRELOAD (see chromium.py)."""
+        """Optional UWSM env file (~/.config/uwsm/env), managed when UWSM is present.
+        fontlab owns one marked block in it that adds the shim to LD_PRELOAD."""
         return self.home / ".config/uwsm/env"
 
     @property

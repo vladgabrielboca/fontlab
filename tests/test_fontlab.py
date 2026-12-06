@@ -71,11 +71,6 @@ class SettingsTest(unittest.TestCase):
         for s in SETTINGS:
             self.assertIn(s.default, s.choices, s.key)
 
-    def test_active_when_names_real_settings(self) -> None:
-        for s in SETTINGS:
-            for key, values in s.active_when:
-                self.assertTrue(set(values) <= set(BY_KEY[key].choices), s.key)
-
 
 class SharedTablesTest(unittest.TestCase):
     def test_package_links(self) -> None:
@@ -158,23 +153,6 @@ class AvailabilityTest(TempHome):
         st, notices = Context.detect().effective(dict(DEFAULTS, web_fonts="inter", ui_weight="450", hinting="full"))
         self.assertEqual((st["web_fonts"], st["ui_weight"], st["hinting"]), ("system", "400", "full"))
         self.assertEqual(len(notices), 2)
-
-    def test_locked_setting_keeps_its_value_but_applies_the_default(self) -> None:
-        import dataclasses
-        from fontlab import availability
-        # No setting uses active_when right now: pretend fake bold needs full hinting.
-        bold = dataclasses.replace(BY_KEY["small_bold"], active_when=(("hinting", ("full",)),))
-        patched = tuple(bold if s.key == "small_bold" else s for s in SETTINGS)
-        with mock.patch.object(availability, "SETTINGS", patched):
-            ctx = Context.detect()
-            st = dict(DEFAULTS, small_bold="on")
-            self.assertIn("Desktop hinting", ctx.locks(st)["small_bold"])
-            effective, notices = ctx.effective(st)
-            self.assertEqual((effective["small_bold"], notices), ("off", []))
-            self.assertEqual(st["small_bold"], "on")                       # the state keeps it
-            full = dict(st, hinting="full")
-            self.assertIsNone(ctx.locks(full)["small_bold"])
-            self.assertEqual(ctx.effective(full)[0]["small_bold"], "on")
 
     def test_vencord_needs_a_client(self) -> None:
         self.assertIn("Vencord", Context.detect().setting_blocker(BY_KEY["vencord_fonts"]))
@@ -445,21 +423,38 @@ class ChromiumTest(TempHome):
         self.assertNotIn("Font Awesome", chromium.hint_rule(full))
 
     def test_session_shim_env_drop_in(self) -> None:
+        env_d = paths.P.environment_d_conf
         conf = paths.P.session_env_conf
         self.assertIsNone(chromium.session_env_text(False))
+        self.assertIsNone(chromium.environment_d_text(False))
         self.assertFalse(chromium.apply_session_env(False))
+        self.assertFalse(env_d.exists())
         self.assertFalse(conf.exists())
+        # Non-UWSM Linux desktop: only ~/.config/environment.d/90-fontlab.conf is written.
+        with mock.patch.object(chromium.shutil, "which", return_value=None):
+            self.assertTrue(chromium.apply_session_env(True))
+            self.assertTrue(env_d.exists())
+            self.assertIn("fontlab-text-shim.so", env_d.read_text())
+            self.assertFalse(conf.exists())
+            self.assertTrue(chromium.session_env_enabled())
+            self.assertFalse(chromium.apply_session_env(True))
+            self.assertTrue(chromium.apply_session_env(False))
+            self.assertFalse(env_d.exists())
+            self.assertFalse(chromium.session_env_enabled())
+        # UWSM desktop (~/.config/uwsm exists): both environment.d and uwsm/env are managed.
         conf.parent.mkdir(parents=True)
         conf.write_text("export FOO=1\n")
         self.assertTrue(chromium.apply_session_env(True))
+        self.assertTrue(env_d.exists())
         text = conf.read_text()
         self.assertTrue(text.startswith("export FOO=1\n"))
         self.assertIn("fontlab-text-shim.so", text)
         self.assertTrue(chromium.session_env_enabled())
+        self.assertTrue(chromium.uwsm_env_enabled())
         self.assertFalse(chromium.apply_session_env(True))
         old_block = text.replace(chromium.SESSION_START, "# fontlab start: an older first line")
         conf.write_text(old_block)                              # written by an older fontlab
-        self.assertTrue(chromium.session_env_enabled())
+        self.assertTrue(chromium.uwsm_env_enabled())
         self.assertTrue(chromium.apply_session_env(True))       # replaced, not added twice
         self.assertEqual(conf.read_text(), text)
         # The block adds the shim once, also when LD_PRELOAD already has it.
@@ -470,12 +465,14 @@ class ChromiumTest(TempHome):
                                  env=env, capture_output=True, text=True, check=True).stdout
             self.assertEqual(out, after)
         self.assertTrue(chromium.apply_session_env(False))
+        self.assertFalse(env_d.exists())
         self.assertEqual(conf.read_text(), "export FOO=1\n")
         self.assertFalse(chromium.session_env_enabled())
         conf.write_text("")
         chromium.apply_session_env(True)
         self.assertTrue(chromium.apply_session_env(False))
         self.assertFalse(conf.exists())
+        self.assertFalse(env_d.exists())
         self.assertEqual(chromium.merged_ld_preload(None, "/a/fontlab-text-shim.so"), "/a/fontlab-text-shim.so")
         self.assertEqual(chromium.merged_ld_preload("/other.so", "/a/fontlab-text-shim.so"),
                          "/a/fontlab-text-shim.so:/other.so")
@@ -485,16 +482,32 @@ class ChromiumTest(TempHome):
 
 class ChromiumApplyTest(TempHome):
     def test_session_block_follows_the_shim(self) -> None:
+        env_d = paths.P.environment_d_conf
         conf = paths.P.session_env_conf
         self.assertFalse(chromium.apply(dict(DEFAULTS), shim=False))
+        self.assertFalse(env_d.exists())
         self.assertFalse(conf.exists())
         self.fake_font(paths.P.shim)
         self.assertTrue(chromium.apply(dict(DEFAULTS), shim=True))     # at the defaults too
-        self.assertIn(str(paths.P.shim), conf.read_text())
+        self.assertIn(str(paths.P.shim), env_d.read_text())
         self.assertFalse(paths.P.chromium_text_conf.exists())          # but nothing for it to add
         self.assertFalse(chromium.apply(dict(DEFAULTS), shim=True))
         self.assertTrue(chromium.apply(dict(DEFAULTS), shim=False))
+        self.assertFalse(env_d.exists())
         self.assertFalse(conf.exists())
+
+    def test_discover_apps_finds_cef_and_electron_layouts(self) -> None:
+        opt = self.home / "opt"
+        cef = opt / "spotify"
+        cef.mkdir(parents=True)
+        (cef / "icudtl.dat").write_text("")
+        (cef / "libcef.so").write_bytes(b"\x7fELF" + b"\0" * 64)
+        (cef / "spotify").write_bytes(b"\x7fELF" + b"\0" * 64)
+        non_app = opt / "other"
+        non_app.mkdir()
+        (non_app / "tool").write_bytes(b"\x7fELF" + b"\0" * 64)
+        found = chromium.discover_apps(roots=(opt,))
+        self.assertEqual(found, [("spotify", cef / "libcef.so")])
 
 
 class CompareTest(TempHome):
@@ -741,6 +754,10 @@ class ShimEnvironmentTest(TempHome):
         self.assertEqual(run("chromium", "--text-contrast=1"), "--text-contrast=1")
         self.assertEqual(run("electronapp", "a"), "a")                          # not a browser
         self.assertEqual(run("chromium", "a", conf=False), "a")                 # nothing to add
+        # fontlab_probe_elf rejects non-Chromium binaries cleanly without crashing.
+        ok, detail = chromium.probe_app(d / "chromium", shim_path=so)
+        self.assertFalse(ok)
+        self.assertIn("LCD table", detail)
 
 
 class AuditFixesTest(TempHome):

@@ -1,13 +1,9 @@
-"""What can be used on this machine right now, and which settings do something.
+"""What can be used on this machine right now.
 
 A setting or a choice can depend on a font package (installed with `fontlab fonts`), on
 the Chromium shim (installed by install.sh) or on a Vencord client. Unavailable things
 are shown greyed out, refused by `fontlab set`, and replaced by their default when a
 state or preset from another machine is applied.
-
-A setting can also depend on another setting (Setting.active_when; no setting uses it
-since subpixel rendering went, 2026-12-05). Such a setting is locked: state.toml keeps its
-value, apply uses the default, and the value is back once the other setting allows it.
 """
 
 from __future__ import annotations
@@ -26,14 +22,6 @@ NAMES = {"shim": "the Chromium shim (run install.sh)",
 def needs(s: Setting) -> tuple[str, ...]:
     """What a setting needs, any one of: font package ids, "shim" or "vencord"."""
     return s.needs or tuple(p.id for p in unlocking(s.key))
-
-
-def lock_reason(s: Setting, state: State) -> str | None:
-    """Why a setting does nothing with these other values (Setting.active_when), or None."""
-    for key, values in s.active_when:
-        if state[key] not in values:
-            return f"only when {BY_KEY[key].label} is {' or '.join(values)}"
-    return None
 
 
 @dataclass(frozen=True)
@@ -78,23 +66,13 @@ class Context:
         return [c for c in s.choices if not self.choice_blocker(s, c)]
 
     def effective(self, state: State) -> tuple[State, list[str]]:
-        """The state apply uses: unavailable values replaced by their default (with a
-        notice), then locked settings by theirs (silently: that is what locked means)."""
+        """The state apply uses: unavailable values replaced by their default (with a notice)."""
         out, notices = dict(state), []
         for key, value in state.items():
             if value != BY_KEY[key].default and (reason := self.blocker(key, value)):
                 out[key] = BY_KEY[key].default
                 notices.append(f"{key}={value} skipped ({reason}), using {BY_KEY[key].default}")
-        available = dict(out)
-        for s in SETTINGS:
-            if lock_reason(s, available):
-                out[s.key] = s.default
         return out, notices
-
-    def locks(self, state: State) -> dict[str, str | None]:
-        """For every setting: why the TUI and CLI should not offer it right now, or None."""
-        effective = self.effective(state)[0]
-        return {s.key: self.setting_blocker(s) or lock_reason(s, effective) for s in SETTINGS}
 
 
 def unlocks(package: Package) -> list[str]:

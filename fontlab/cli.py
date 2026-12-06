@@ -37,7 +37,6 @@ def print_report(report: Report) -> None:
 
 def cmd_status(_args) -> None:
     st, ctx = statefile.load(), Context.detect()
-    locks = ctx.locks(st)
     group = None
     for s in SETTINGS:
         if s.group != group:
@@ -45,10 +44,6 @@ def cmd_status(_args) -> None:
             print(f"\n{group}")
         if reason := ctx.blocker(s.key, st[s.key]):
             note = f"   (unavailable: {reason})"
-        elif (reason := locks[s.key]) and st[s.key] != s.default:
-            note = f"   (locked, using {s.default}: {reason})"
-        elif reason:
-            note = f"   (locked: {reason})"
         else:
             note = "" if st[s.key] == s.default else f"   (default {s.default})"
         print(f"  {s.key:<20} {st[s.key]}{note}")
@@ -60,9 +55,6 @@ def cmd_list(_args) -> None:
         usable = ctx.choices(s)
         shown = " ".join(c if c in usable else f"({c})" for c in s.choices)
         print(f"{s.key:<20} {shown}\n{'':<20} {s.help}\n{'':<20} Affects: {s.affects}.")
-        if s.active_when:
-            when = "; ".join(f"{k} = {' or '.join(v)}" for k, v in s.active_when)
-            print(f"{'':<20} Only does something when {when}.")
     print("\n(choice) = needs a font package or the Chromium shim, see: fontlab fonts")
 
 
@@ -86,10 +78,6 @@ def cmd_set(args) -> None:
             raise StateError(f"{key}={value}: {reason}. See: fontlab fonts")
         st[key] = value
     statefile.save(st)
-    locks = ctx.locks(st)
-    for key in dict.fromkeys(pair.partition("=")[0] for pair in args.pairs):
-        if (reason := locks[key]) and st[key] != BY_KEY[key].default:
-            print(f"{key} saved but locked ({reason}): using {BY_KEY[key].default} until then")
     print_report(apply(st, system=args.system))
 
 
@@ -152,11 +140,18 @@ def cmd_doctor(_args) -> None:
     line(ctx.shim, f"Chromium shim {paths.P.shim} (install.sh)")
     if ctx.shim:
         if not chromium.session_env_enabled():
-            line(False, f"shim not in {paths.P.session_env_conf}: run fontlab apply")
+            line(False, f"shim not in session env ({paths.P.environment_d_conf}): run fontlab apply")
         else:
             active = chromium.session_shim_active()
             line(active, "shim preloaded in this login" if active
-                 else f"shim added to {paths.P.session_env_conf}: log out and back in")
+                 else f"shim configured in {paths.P.environment_d_conf}: log out and back in")
+        apps = chromium.discover_apps()
+        if apps:
+            results = [(name, binary, *chromium.probe_app(binary)) for name, binary in apps]
+            good = sum(1 for _, _, hooked, _ in results if hooked)
+            line(good == len(results), f"Chromium/Electron/CEF apps ({good}/{len(results)} hookable)")
+            for name, binary, hooked, detail in results:
+                print(f"   {ok if hooked else warn} {name:<14} {binary} ({detail})")
     st = statefile.load()
     for p in PACKAGES:
         line(p.installed or p.optional, f"font package {p.id}: " + ("installed" if p.installed else "not installed"))

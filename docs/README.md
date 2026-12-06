@@ -11,7 +11,7 @@
 
 ## Research
 
-- [Experiments Log](research/experiments.md): Chromium Fontations vs. Firefox FreeType benchmarks, ruled-out configs and the Google Sans title-flip fix.
+- [Baseline and Experiments](research/experiments.md): current real-FreeType pixel baseline across Chromium, Electron, and CEF, plus ruled-out approaches.
 
 ## Agent skills
 

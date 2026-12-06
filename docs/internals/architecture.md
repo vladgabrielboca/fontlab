@@ -8,7 +8,7 @@
 ~/.config/fontlab/state.toml
         │
         ▼
-  state.load() ──▶ Context.detect().effective(state)   (defaults for unavailable choices and locked settings)
+  state.load() ──▶ Context.detect().effective(state)   (defaults for unavailable choices)
         │
         ├──▶ 1. fonts.install(state)          ──▶ ~/.local/share/fonts/fontlab/<family>/
         │                                         (builds heavier weights from variable fonts, cached in ~/.cache/fontlab/builds/)
@@ -18,7 +18,8 @@
         │
         ├──▶ 3. chromium.apply(state, shim)   ──▶ ~/.config/fontlab/chromium-text.conf
         │                                     ──▶ ~/.config/fontlab/chromium-fonts.conf
-        │                                     ──▶ ~/.config/uwsm/env (+ systemd --user LD_PRELOAD)
+        │                                     ──▶ ~/.config/environment.d/90-fontlab.conf
+        │                                         (+ ~/.config/uwsm/env when UWSM present, systemd --user LD_PRELOAD)
         │       (without the shim: chromium.remove_all() undoes all of step 3)
         │
         ├──▶ 4. vencord.apply(state)          ──▶ ~/.config/{vesktop,Vencord,equibop}/settings/quickCss.css
@@ -28,11 +29,11 @@
         └──▶ 6. desktop.apply_environment()   ──▶ /etc/environment (only with --system / ! and != "keep")
 ```
 
-## Settings, availability and locks
+## Settings and availability
 
-- `settings.py` holds every setting (`Setting`: choices, default, `help`, `affects`, `needs`, `active_when`) and the `WEB_FONTS` table.
+- `settings.py` holds every setting (`Setting`: choices, default, `help`, `affects`, `needs`) and the `WEB_FONTS` table.
 - `packages.py` says which setting each package feeds (`weight_key`). `availability.needs()` and `packages.unlocking()` derive setting needs from that, so there is no second list.
-- `Context.effective(state)` swaps unavailable values for defaults (with a notice) and then locked ones (`active_when` not met, silently). `Context.locks(state)` gives the reason per setting for the TUI and CLI. `state.toml` keeps the user's value either way.
+- `Context.effective(state)` swaps unavailable values for defaults (with a notice). `state.toml` keeps the user's value either way.
 
 ## Paths (`fontlab/paths.py`)
 
@@ -49,7 +50,7 @@ Every path `fontlab` reads or writes lives on `paths.P` (`Paths(home)`). Unit te
 | Chromium | `~/.config/fontlab/chromium-text.conf` | `CONTRAST=..`, `GAMMA=..`, plus `FREETYPE=1` and `DARKEN_PARAMS=<8 numbers>` when `chromium_darkening` resolves to a curve (`chromium.darkening_curve()`; `match` reads `FREETYPE_PROPERTIES` through `desktop.freetype_properties()`), and `UI_WEIGHT=500` for `browser_ui_darkening` (read only by a browser's own process, `BROWSER_EXES` without `--type=`); removed when contrast and gamma are at their defaults and both darkenings are off. |
 | Chromium | `~/.config/fontlab/chromium-fonts.conf` | Private `FONTCONFIG_FILE` for Chromium apps when `web_fonts != "system"` or `chromium_hinting` differs from `hinting`/`mono_hinting`. Maps the GTK UI font to the chosen web font so CSS `system-ui` follows `web_fonts`. It is `<include>/etc/fonts/fonts.conf</include>` plus those rules, read live, so it never goes stale. |
 | Runtime | `~/.local/share/fontlab/runtime/fontlab-text-shim.so` | Built and installed by `install.sh` (replaced by rename: every process in the session maps it). |
-| Session env | `~/.config/uwsm/env` | Single marked block adding the shim to `LD_PRELOAD` whenever it is installed, also synced to `systemctl --user`. |
+| Session env | `~/.config/environment.d/90-fontlab.conf` | Standard systemd user session drop-in adding the shim to `LD_PRELOAD` whenever installed (also synced to `systemctl --user`, plus a marked block in `~/.config/uwsm/env` when UWSM is present). |
 | Cache | `~/.cache/fontlab/builds/` | `<family>-i-<key>/`: a face instanced or grafted at a weight. Pruned to the `KEEP_BUILDS = 32` most recent. |
 | Cache | `~/.cache/fontlab/preview/` | Profiles and isolated comparison configs for `fontlab preview`. |
 | System (sudo) | `/etc/environment` | Only `FREETYPE_PROPERTIES` and `QT_NO_SYNTHESIZED_BOLD` lines touched. |
@@ -72,17 +73,17 @@ Every path `fontlab` reads or writes lives on `paths.P` (`Paths(home)`). Unit te
 
 Chromium only reads `--text-contrast` and `--text-gamma` from command-line flags and drops them when spawning renderer processes.
 
-One route loads `fontlab-text-shim.so`: `LD_PRELOAD` for the whole login, from a marked block in `~/.config/uwsm/env` plus `systemctl --user set-environment` (`chromium.apply_session_env()`), written whenever the shim is installed. Every process maps it, and all but Chromium's leave it after one `readlink` and `access()`. A new install or removal needs a new login.
+One route loads `fontlab-text-shim.so`: `LD_PRELOAD` for the whole login, from `~/.config/environment.d/90-fontlab.conf` (plus a marked block in `~/.config/uwsm/env` when UWSM is present, and `systemctl --user set-environment`, all managed by `chromium.apply_session_env()`), written whenever the shim is installed. Every process maps it, and all but Chromium's leave it after one `readlink` and `access()`. A new install or removal needs a new login.
 
 Inside `chromium/text-shim.c`:
 
-- `shim_init()` runs as a constructor, resolves libc symbols eagerly (the wrappers call them through `REAL()`, which also resolves on first use, for library constructors that run before it), checks whether `/proc/self/exe`'s directory has `icudtl.dat` plus `resources.pak` or `v8_context_snapshot.bin`, reads `FONTLAB_TEXT_CONF` (or `~/.config/fontlab/chromium-text.conf`), sets `FONTCONFIG_FILE` if unset and `~/.config/fontlab/chromium-fonts.conf` exists (remembering it in `fc_env`), and strips `fontlab-text-shim.so` from `LD_PRELOAD`. With `FREETYPE=1` set it keeps itself in `LD_PRELOAD` and runs `patch_skia()`, so every Chromium process (zygote, GPU, utility, renderers) hooks its own Skia. With `UI_WEIGHT` alone, only the browser process (`BROWSER_EXES` without `--type=`) runs `patch_skia()` and children still drop the `.so`.
-- `patch_skia()` (x86-64): loads `libfreetype.so.6` via `dlopen(RTLD_LAZY | RTLD_LOCAL)` (zero compile-time FreeType dependency, never loaded by non-Chromium processes), initializes an `FT_Library` (inheriting `FREETYPE_PROPERTIES` and applying `DARKEN_PARAMS` via `FT_Property_Set`), walks `dl_iterate_phdr()` for Skia's `LCD_STOCK` anchor, locates `SkFontationsScalerContext`'s vtable via the tail-caller of `generateImageFromPath` (falling back to lazy discovery via `SkScalerContext::getImage`), and installs W^X inline trampolines on `generateMetrics` and `generateImage`.
+- `shim_init()` runs as a constructor, resolves libc symbols eagerly (the wrappers call them through `REAL()`, which also resolves on first use, for library constructors that run before it), checks whether `/proc/self/exe`'s directory has `icudtl.dat` plus a Chromium/Electron/CEF marker (`resources.pak`, `v8_context_snapshot.bin`, `chrome_100_percent.pak`, or `libcef.so`), reads `FONTLAB_TEXT_CONF` (or `~/.config/fontlab/chromium-text.conf`), sets `FONTCONFIG_FILE` if unset and `~/.config/fontlab/chromium-fonts.conf` exists (remembering it in `fc_env`), and strips `fontlab-text-shim.so` from `LD_PRELOAD`. With `FREETYPE=1` set it keeps itself in `LD_PRELOAD` and runs `patch_skia()`, so every Chromium process (zygote, GPU, utility, renderers) hooks its own Skia. With `UI_WEIGHT` alone, only the browser process (`BROWSER_EXES` without `--type=`) runs `patch_skia()` and children still drop the `.so`.
+- `patch_skia()` (x86-64): loads `libfreetype.so.6` via `dlopen(RTLD_LAZY | RTLD_LOCAL)` (zero compile-time FreeType dependency, never loaded by non-Chromium processes), initializes an `FT_Library` (inheriting `FREETYPE_PROPERTIES` and applying `DARKEN_PARAMS` via `FT_Property_Set`), walks `dl_iterate_phdr()` (main exe, `libcef.so`, `libelectron*`, `libskia.so`) for Skia's `LCD_STOCK` anchor, runs a 1–3 hop caller BFS (covering Brave at hop 1, Vesktop and Spotify CEF at hop 2, T3 Code and Antigravity Electron at hop 3) to locate `SkFontationsScalerContext::generateImage` and its vtable before glyph #0 (falling back to lazy discovery via `SkScalerContext::getImage`), auto-detects `fBridgeFontRef`/`fBridgeNormalizedCoords` offsets from `generateMetrics` machine code, and installs W^X inline trampolines on `generateMetrics` and `generateImage`. `fontlab_probe_elf()` exposes the same read-only discovery logic for `fontlab doctor`.
 - `hook_gen_metrics()` and `hook_gen_image()` intercept grayscale A8 outline glyphs (`extraBits == 1`, `maskFormat == 1`, axis-aligned, `4..128px`, no path effect/mask filter/stroke): read font bytes zero-copy from `fBridgeFontRef` and normalized variation coords from `fBridgeNormalizedCoords`, cache `FT_Face` in a bounded LRU keyed by `(data, len, ttc, header/tail hash)`, render via `FT_Load_Glyph` + `FT_Render_Glyph`, return exact FreeType bounds (and hinted advance at `medium`/`full`), bridge the rendered bitmap to `hook_gen_image` via a 1-slot buffer, and apply Skia's `fPreBlend.fG` LUT when non-NULL. In the browser process with `UI_WEIGHT=500`, Regular variable UI fonts (`Adwaita Sans`) get true `wght=500` via `FT_Get_MM_Var` + `FT_Set_Var_Blend_Coordinates` (static fonts fall back to `strong_small` darkening). COLR emoji, bitmaps, and unrecognized layouts pass through untouched to Fontations (Experiment 17).
-- Browser process: hooks `__libc_start_main()` and hands `main()` an argv with `--text-contrast`/`--text-gamma` added (before any `--`), for the browser UI. Only for `BROWSER_EXES` (`chrome`, `chromium`, `brave`, `vivaldi-bin`, `msedge`) and only without `--type=`: Electron and CEF apps draw everything in renderers, and some treat unknown arguments as files to open. `/proc/<pid>/cmdline` still shows the original argv; `chrome://version` shows the one Chromium parsed.
+- Browser process: hooks `__libc_start_main()` and hands `main()` an argv with `--text-contrast`/`--text-gamma` added (before any `--`), for the browser UI. Only for `BROWSER_EXES` (`chrome`, `chromium`, `chromium-browser`, `brave`, `brave-browser`, `vivaldi-bin`, `msedge`, `opera`, `thorium`, `helium`) and only without `--type=`: Electron and CEF apps draw everything in renderers, and some treat unknown arguments as files to open. `/proc/<pid>/cmdline` still shows the original argv; `chrome://version` shows the one Chromium parsed.
 - Zygote path: hooks `sendmsg()`, detects `base::Pickle` `"renderer"` fork messages, and splices `--text-contrast=...` and `--text-gamma=...` into the serialized argv.
 - No-zygote path: hooks `execve`, `execv`, `execvp`, `execvpe`, `posix_spawn` and `posix_spawnp`, checks for `--type=renderer`, and appends the flags using a stack buffer (no heap allocation after `fork()`).
-- `child_env()`: the same hooks drop the shim's own `FONTCONFIG_FILE=` entry from every child's environment (stack copy, up to `MAX_ENV` entries). Renderers get fonts from the browser process over IPC and do not need it, and anything else the app starts (an editor's terminal, `xdg-open`) keeps the desktop fontconfig. A `FONTCONFIG_FILE` the user set is passed on unchanged. With `DARKEN` set, Chromium children load the shim again and set it for themselves. `system()` and `popen()` spawn inside glibc and are not covered.
+- `child_env()`: the same hooks drop the shim's own `FONTCONFIG_FILE=` entry from every child's environment (stack copy, up to `MAX_ENV` entries). Renderers get fonts from the browser process over IPC and do not need it, and anything else the app starts (an editor's terminal, `xdg-open`) keeps the desktop fontconfig. A `FONTCONFIG_FILE` the user set is passed on unchanged. With `FREETYPE=1` set, Chromium children load the shim again and set it for themselves. `system()` and `popen()` spawn inside glibc and are not covered.
 
 ## Isolated preview (`fontlab/preview.py`)
 
