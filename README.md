@@ -6,9 +6,9 @@ Chromium removed FreeType on Linux in version 139 and switched to Fontations (Sk
 
 `fontlab` fixes this without patching or rebuilding your apps. It builds a small `LD_PRELOAD` library that routes Chromium's grayscale outline glyphs straight through your system's `libfreetype.so.6`. Local fonts, `@font-face` web fonts and variable fonts all get real FreeType hinting, stem darkening and your `FREETYPE_PROPERTIES` (including `truetype:interpreter-version=35`), matching Firefox and Zen pixel-for-pixel. Everything else (`fontconfig`, GNOME `gsettings`, font packages, presets and `/etc/environment`) is controlled from the same screen. Text is grayscale only.
 
-![fontlab Settings tab](docs/screenshot-settings.png)
+<img width="1269" height="1400" alt="image" src="https://github.com/user-attachments/assets/f4fbd8b6-986c-4352-a964-69b06179353b" />
 
-![fontlab Fonts tab](docs/screenshot-fonts.png)
+<img width="1269" height="1400" alt="image" src="https://github.com/user-attachments/assets/2d6270e2-03dc-4daf-9d09-4e3e7e0a4acb" />
 
 ## What you get
 
