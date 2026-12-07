@@ -213,6 +213,7 @@ typedef struct {
   FT_Face face;
   uint64_t lru;
   int has_mm;
+  int naxis;              // number of variation axes on this face (0 if unknown / > MAX_VAR_AXES)
   int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
   int16_t wght_ui_coord;  // normalized F2Dot14 coord for ui_weight on this face
   int cur_ncoords;        // last coords applied via FT_Set_Var_Blend_Coordinates
@@ -292,20 +293,22 @@ static void init_freetype(void) {
 
 static void inspect_face_mm_locked(FaceEntry *e) {
   e->has_mm = 0;
+  e->naxis = 0;
   e->wght_idx = -1;
   e->wght_ui_coord = 0;
   FT_Long flags;
   memcpy(&flags, e->face + FT_FACE_FLAGS_OFF, sizeof flags);
   if (!(flags & FT_FACE_FLAG_MM)) return;
   e->has_mm = 1;
-  if (!ui_weight || !pFT_Get_MM_Var || !pFT_Done_MM_Var) return;
+  if (!pFT_Get_MM_Var || !pFT_Done_MM_Var) return;
   void *mm = NULL;
   if (pFT_Get_MM_Var(e->face, &mm) != 0 || !mm) return;
   FT_UInt naxis;
   uint8_t *axes;
   memcpy(&naxis, (uint8_t *)mm + FT_MM_NUM_AXIS_OFF, sizeof naxis);
   memcpy(&axes,  (uint8_t *)mm + FT_MM_AXIS_PTR_OFF, sizeof axes);
-  if (naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
+  if (naxis > 0 && naxis <= MAX_VAR_AXES) e->naxis = (int)naxis;
+  if (ui_weight && naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
     for (FT_UInt i = 0; i < naxis; i++) {
       const uint8_t *ax = axes + (size_t)i * FT_AXIS_SIZE;
       FT_ULong tag;
@@ -420,21 +423,31 @@ static void apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
       coords[e->wght_idx] = e->wght_ui_coord;
     }
   }
+  // Always pass explicit coordinates for every axis of the face (padding with 0s)
+  // rather than calling FT_Set_Var_Blend_Coordinates(face, 0, NULL) or passing fewer
+  // coords than naxis. In FreeType's tt_set_mm_blend, (0, NULL) clears face->doblend
+  // without zeroing blend->normalizedcoords, so the next call with the previous
+  // non-zero coords hits FreeType's "unchanged" early exit and silently renders the
+  // default weight (which also breaks generateImage's w/h match against bold metrics).
+  int count = e->naxis > 0 ? e->naxis : MAX_VAR_AXES;
+  if (n > count) count = n;
+  if (count > MAX_VAR_AXES) count = MAX_VAR_AXES;
   int all_zero = 1;
-  for (int i = 0; i < n; i++)
+  for (int i = 0; i < count; i++)
     if (coords[i] != 0) { all_zero = 0; break; }
-  if (all_zero) n = 0;
-  if (n == e->cur_ncoords && (n == 0 || !memcmp(coords, e->cur_coords, (size_t)n * sizeof(int16_t))))
+  if (e->cur_ncoords < 0 && all_zero) {
+    e->cur_ncoords = count;
+    memset(e->cur_coords, 0, (size_t)count * sizeof(int16_t));
     return;
-  if (n == 0) {
-    pFT_Set_Var_Blend_Coords(e->face, 0, NULL);
-  } else {
-    FT_Fixed fixed[MAX_VAR_AXES];
-    for (int i = 0; i < n; i++) fixed[i] = ((FT_Fixed)coords[i]) << 2;   // F2Dot14 -> 16.16
-    pFT_Set_Var_Blend_Coords(e->face, (FT_UInt)n, fixed);
   }
-  e->cur_ncoords = n;
-  if (n > 0) memcpy(e->cur_coords, coords, (size_t)n * sizeof(int16_t));
+  if (count == e->cur_ncoords && !memcmp(coords, e->cur_coords, (size_t)count * sizeof(int16_t)))
+    return;
+  FT_Fixed fixed[MAX_VAR_AXES];
+  for (int i = 0; i < count; i++) fixed[i] = ((FT_Fixed)coords[i]) << 2;   // F2Dot14 -> 16.16
+  if (pFT_Set_Var_Blend_Coords(e->face, (FT_UInt)count, fixed) == 0) {
+    e->cur_ncoords = count;
+    memcpy(e->cur_coords, coords, (size_t)count * sizeof(int16_t));
+  }
 }
 
 // ---- Locating SkFontationsScalerContext via SkScalerContext's LCD table ----
@@ -584,14 +597,14 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   return 1;
 }
 
-static void copy_mask_with_preblend(uint8_t *dst, const uint8_t *src, int w, int h, int pitch,
-                                    const uint8_t *ctx) {
+static void copy_mask_with_preblend(uint8_t *dst, int dst_stride, const uint8_t *src,
+                                    int w, int h, int pitch, const uint8_t *ctx) {
   const uint8_t *lut = *(const uint8_t *const *)(ctx + 0x68);   // fPreBlend.fG
   if (lut && ((uintptr_t)lut < 0x10000 || (uintptr_t)lut >= ((uintptr_t)1 << 47))) lut = NULL;
   for (int y = 0; y < h; y++) {
     const uint8_t *row = pitch >= 0 ? (src + (size_t)y * (size_t)pitch)
                                     : (src + (size_t)(h - 1 - y) * (size_t)(-pitch));
-    uint8_t *out = dst + (size_t)y * (size_t)w;
+    uint8_t *out = dst + (size_t)y * (size_t)dst_stride;
     if (lut) {
       for (int x = 0; x < w; x++) out[x] = lut[row[x]];
     } else {
@@ -668,7 +681,7 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     pthread_mutex_lock(&ft_lock);
     if (last_glyph.valid && last_glyph.ctx == ctx && last_glyph.packed == packed &&
         last_glyph.w == gw && last_glyph.h == gh) {
-      copy_mask_with_preblend((uint8_t *)img_buf, last_glyph.buf, gw, gh, gw, (const uint8_t *)ctx);
+      copy_mask_with_preblend((uint8_t *)img_buf, gw, last_glyph.buf, gw, gh, gw, (const uint8_t *)ctx);
       last_glyph.valid = 0;
       if (shim_debug) {
         static int logged = 0;
@@ -685,7 +698,15 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
                                     &l, &t, &w, &h, NULL, NULL, &bm_buf, &pitch);
     if (ok && w == (int)gw && h == (int)gh && bm_buf) {
-      copy_mask_with_preblend((uint8_t *)img_buf, bm_buf, gw, gh, pitch, (const uint8_t *)ctx);
+      copy_mask_with_preblend((uint8_t *)img_buf, gw, bm_buf, gw, gh, pitch, (const uint8_t *)ctx);
+      pthread_mutex_unlock(&ft_lock);
+      return;
+    }
+    if (ok && w > 0 && h > 0 && bm_buf) {
+      memset(img_buf, 0, (size_t)gw * (size_t)gh);
+      int cw = w < (int)gw ? w : (int)gw;
+      int ch = h < (int)gh ? h : (int)gh;
+      copy_mask_with_preblend((uint8_t *)img_buf, gw, bm_buf, cw, ch, pitch, (const uint8_t *)ctx);
       pthread_mutex_unlock(&ft_lock);
       return;
     }
