@@ -6,7 +6,7 @@
 #   4. fontlab apply: adds the shim to the login session (LD_PRELOAD), so log out and back in
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
-RUNTIME="$HOME/.local/share/fontlab/runtime"
+RUNTIME="${XDG_DATA_HOME:-$HOME/.local/share}/fontlab/runtime"
 
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
   { echo "fontlab needs Python 3.11 or newer." >&2; exit 1; }
@@ -18,16 +18,16 @@ ln -sfn "$PWD/bin/fontlab" "$HOME/.local/bin/fontlab"
 echo "command: ~/.local/bin/fontlab -> $PWD/bin/fontlab"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "note: add ~/.local/bin to your PATH";; esac
 
-if ! command -v cc >/dev/null; then
+if command -v cc >/dev/null; then
+  make -s -C chromium
+  mkdir -p "$RUNTIME"
+  # Replace, never overwrite in place: running processes have the old file mapped.
+  install -m755 chromium/fontlab-text-shim.so "$RUNTIME/.fontlab-text-shim.so.new"
+  mv -f "$RUNTIME/.fontlab-text-shim.so.new" "$RUNTIME/fontlab-text-shim.so"
+  echo "shim: $RUNTIME/fontlab-text-shim.so"
+else
   echo "note: no C compiler (cc), skipping the Chromium shim. Install gcc and run this again."
-  exit 0
 fi
-make -s -C chromium
-mkdir -p "$RUNTIME"
-# Replace, never overwrite in place: running processes have the old file mapped.
-install -m755 chromium/fontlab-text-shim.so "$RUNTIME/.fontlab-text-shim.so.new"
-mv -f "$RUNTIME/.fontlab-text-shim.so.new" "$RUNTIME/fontlab-text-shim.so"
-echo "shim: $RUNTIME/fontlab-text-shim.so"
 
 ./bin/fontlab apply
 echo "done. Run: fontlab"

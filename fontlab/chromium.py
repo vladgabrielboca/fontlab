@@ -346,7 +346,7 @@ def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path
     if roots is None:
         home = paths.P.home
         roots = (Path("/opt"), Path("/usr/lib"), Path("/usr/lib64"), Path("/usr/share"),
-                 home / ".local/share", home / ".local/opt")
+                 paths.P.data_root, home / ".local/share", home / ".local/opt")
         tmp = Path("/tmp")
         if tmp.is_dir():
             roots = (*roots, *(p for p in sorted(tmp.glob(".mount_*")) if p.is_dir()))
@@ -401,6 +401,7 @@ _PROBE_ERRORS = {
     -2: "Skia LCD table not found",
     -3: "Skia LCD table reference ambiguous",
     -4: "SkFontationsScalerContext::generateImage not found in 3 hops",
+    -5: "SkFontationsScalerContext::generateImage prologue not patchable",
 }
 
 

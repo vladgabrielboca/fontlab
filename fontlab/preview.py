@@ -18,6 +18,7 @@ main browser session and the two windows are separate Chromium processes.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -79,7 +80,17 @@ def compare_setup(state: State) -> dict[str, str]:
     own = {f.name: f for f in sorted(p.fontconfig_dir.glob("*.conf"))
            if f.name not in (p.render_conf.name, p.web_conf.name)}
     user = [path for _, path in sorted({**own, **ours}.items())]
-    user.append(p.fontconfig_dir.parent / "fonts.conf")
+    user_fonts_conf = p.fontconfig_dir.parent / "fonts.conf"
+    if user_fonts_conf.is_file():
+        # Strip any <include> of conf.d so live 70/71-fontlab-*.conf cannot override the preset.
+        raw = user_fonts_conf.read_text(errors="replace")
+        cleaned = re.sub(r"<include\b[^>]*>[^<]*conf\.d[^<]*</include>", "", raw)
+        if cleaned != raw:
+            sanitized = d / "user-fonts.conf"
+            write_if_changed(sanitized, cleaned)
+            user.append(sanitized)
+        else:
+            user.append(user_fonts_conf)
     conf = d / "fonts.conf"
     write_if_changed(conf, chromium.private_fonts_conf(
         chromium.hint_rule(state) + chromium.system_ui_rule(state),

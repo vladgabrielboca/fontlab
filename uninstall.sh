@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 ./bin/fontlab uninstall "$@"
-RUNTIME="$HOME/.local/share/fontlab/runtime"
+RUNTIME="${XDG_DATA_HOME:-$HOME/.local/share}/fontlab/runtime"
 case "${LD_PRELOAD-}" in
   *fontlab-text-shim.so*)
     # This login still preloads it: without the file every new program prints an ld.so error.

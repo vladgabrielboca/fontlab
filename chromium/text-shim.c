@@ -72,6 +72,16 @@ static int ui_weight = 0;       // active in a browser process (no --type=), els
 static char ui_var_font_path[512];  // optional variable companion font for static UI families
 static const int UI_STRONG_PARAMS[8] = {500, 500, 1000, 500, 2500, 400, 4000, 0};
 
+static int config_path(char *out, size_t cap, const char *rel) {
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  if (xdg && xdg[0] == '/')
+    return snprintf(out, cap, "%s/fontlab/%s", xdg, rel);
+  const char *home = getenv("HOME");
+  if (home && *home)
+    return snprintf(out, cap, "%s/.config/fontlab/%s", home, rel);
+  return -1;
+}
+
 static void load_conf(void) {
   have_extra = 0;
   use_ft = 0;
@@ -80,10 +90,11 @@ static void load_conf(void) {
   ui_var_font_path[0] = 0;
   char path[512], line[640], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
-  const char *home = getenv("HOME");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
-  else if (home) snprintf(path, sizeof path, "%s/.config/fontlab/chromium-text.conf", home);
-  else return;
+  else {
+    int n = config_path(path, sizeof path, "chromium-text.conf");
+    if (n <= 0 || (size_t)n >= sizeof path) return;
+  }
   FILE *f = fopen(path, "r");
   if (!f) return;
   while (fgets(line, sizeof line, f)) {
@@ -130,10 +141,8 @@ static void load_conf(void) {
 
 static void load_fontconfig(void) {
   if (getenv("FONTCONFIG_FILE")) return;
-  const char *home = getenv("HOME");
-  if (!home || !*home) return;
   char path[512];
-  int n = snprintf(path, sizeof path, "%s/.config/fontlab/chromium-fonts.conf", home);
+  int n = config_path(path, sizeof path, "chromium-fonts.conf");
   if (n > 0 && (size_t)n < sizeof path && access(path, R_OK) == 0 &&
       setenv("FONTCONFIG_FILE", path, 0) == 0) {
     snprintf(fc_env, sizeof fc_env, "FONTCONFIG_FILE=%s", path);
@@ -228,8 +237,8 @@ static size_t ui_var_len = 0;
 static FT_Long ui_var_num_glyphs = 0;
 static char ui_var_family[64] = "";
 
-#define MAX_VAR_AXES 16
-#define FACE_CACHE_N 48
+#define MAX_VAR_AXES 64
+#define FACE_CACHE_N 256
 
 typedef struct {
   FT_Face face;
@@ -260,6 +269,9 @@ static uint64_t face_lru_tick = 0;
 // same glyph by SkScalerContext), avoiding a second FT_Load_Glyph + FT_Render_Glyph.
 static struct {
   const void *ctx;
+  const uint8_t *fdata;
+  size_t flen;
+  uint32_t ttc;
   uint32_t packed;
   uint16_t w, h;
   uint8_t *buf;
@@ -403,7 +415,7 @@ static void inspect_face_mm_locked(FaceEntry *e) {
   uint8_t *axes;
   memcpy(&naxis, (uint8_t *)mm + FT_MM_NUM_AXIS_OFF, sizeof naxis);
   memcpy(&axes,  (uint8_t *)mm + FT_MM_AXIS_PTR_OFF, sizeof axes);
-  if (naxis > 0 && naxis <= MAX_VAR_AXES) e->naxis = (int)naxis;
+  if (naxis > 0) e->naxis = (int)naxis;
   if (ui_weight && naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
     for (FT_UInt i = 0; i < naxis; i++) {
       const uint8_t *ax = axes + (size_t)i * FT_AXIS_SIZE;
@@ -552,14 +564,14 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
     src = (const int16_t *)(nc + 16);
   } else if (tag == 1 && len <= MAX_VAR_AXES) {
     const void *p = *(const void *const *)(nc + 16);
-    if (!readable_ptr(p)) return 0;
+    if (!readable_ptr(p)) return -1;
     src = (const int16_t *)p;
   } else {
-    return 0;
+    return -1;
   }
   for (size_t i = 0; i < len; i++) {
     int16_t v = src[i];
-    if (v < -16384 || v > 16384) return 0;   // sanity check: F2Dot14 must lie in [-1, 1]
+    if (v < -16384 || v > 16384) return -1;   // sanity check: F2Dot14 must lie in [-1, 1]
     out[i] = v;
   }
   return (int)len;
@@ -567,9 +579,11 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
 
 static FT_Face apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
   if (!e->has_mm || !pFT_Set_Var_Blend_Coords) return e->primary.face;
+  if (e->naxis > MAX_VAR_AXES) return NULL;
   int16_t coords[MAX_VAR_AXES];
   memset(coords, 0, sizeof coords);
   int n = read_norm_coords(ctx, coords);
+  if (n < 0) return NULL;
   int lifted = 0;
   // In a browser's own UI process with ui_weight set (e.g. 500), lift Regular variable
   // UI fonts (wght near 0) to ui_weight while leaving Bold/Light instances untouched.
@@ -652,7 +666,8 @@ static int extract_font_ref(const uint8_t *ctx, const uint8_t **data_out, size_t
 static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
                                   int *out_left, int *out_top, int *out_w, int *out_h,
                                   float *out_adv_x, int *out_have_adv,
-                                  const uint8_t **out_buf, int *out_pitch) {
+                                  const uint8_t **out_buf, int *out_pitch,
+                                  const uint8_t **out_fdata, size_t *out_flen, uint32_t *out_ttc) {
   const uint8_t *rec = ctx + 8;
   float tsz, pre_sx, pre_skx, m00, m01, m10, m11, frame_w;
   memcpy(&tsz,     rec + 4,  4);
@@ -685,6 +700,7 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   FaceEntry *fe = get_face_locked(fdata, flen, ttc);
   if (!fe) return 0;
   FT_Face face = apply_var_coords_locked(fe, ctx);
+  if (!face) return 0;
 
   uint32_t packed;
   memcpy(&packed, glyph + 0x2c, 4);
@@ -761,6 +777,9 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   }
   if (out_buf)   *out_buf   = buffer;
   if (out_pitch) *out_pitch = pitch;
+  if (out_fdata) *out_fdata = fdata;
+  if (out_flen)  *out_flen  = flen;
+  if (out_ttc)   *out_ttc   = ttc;
   return 1;
 }
 
@@ -781,8 +800,9 @@ static void copy_mask_with_preblend(uint8_t *dst, int dst_stride, const uint8_t 
 }
 
 static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *alloc) {
-  orig_gen_metrics(sret, ctx, glyph, alloc);
-  if (!ft_ready) return;
+  gen_metrics_fn orig = __atomic_load_n(&orig_gen_metrics, __ATOMIC_ACQUIRE);
+  orig(sret, ctx, glyph, alloc);
+  if (!ft_ready || !__atomic_load_n(&orig_gen_image, __ATOMIC_ACQUIRE)) return;
   uint8_t *mx = (uint8_t *)sret;
   uint8_t mask_fmt = mx[0x18];
   uint16_t extra;
@@ -795,9 +815,12 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
   pthread_mutex_lock(&ft_lock);
   int l = 0, t = 0, w = 0, h = 0, pitch = 0, have_adv = 0;
   float adv_x = 0.0f;
-  const uint8_t *bm_buf = NULL;
+  const uint8_t *bm_buf = NULL, *fdata = NULL;
+  size_t flen = 0;
+  uint32_t ttc = 0;
   int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
-                                  &l, &t, &w, &h, &adv_x, &have_adv, &bm_buf, &pitch);
+                                  &l, &t, &w, &h, &adv_x, &have_adv, &bm_buf, &pitch,
+                                  &fdata, &flen, &ttc);
   if (ok) {
     size_t bytes = (size_t)w * (size_t)h;
     if (bytes > 0 && bm_buf) {
@@ -812,6 +835,9 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
           memcpy(last_glyph.buf + (size_t)y * (size_t)w, row, (size_t)w);
         }
         last_glyph.ctx = ctx;
+        last_glyph.fdata = fdata;
+        last_glyph.flen = flen;
+        last_glyph.ttc = ttc;
         last_glyph.packed = packed;
         last_glyph.w = (uint16_t)w;
         last_glyph.h = (uint16_t)h;
@@ -845,9 +871,15 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     memcpy(&packed, (const uint8_t *)glyph + 0x2c, 4);
     if (gw == 0 || gh == 0) return;
 
+    const uint8_t *fdata = NULL;
+    size_t flen = 0;
+    uint32_t ttc = 0;
+    int have_ref = extract_font_ref((const uint8_t *)ctx, &fdata, &flen, &ttc);
+
     pthread_mutex_lock(&ft_lock);
-    if (last_glyph.valid && last_glyph.ctx == ctx && last_glyph.packed == packed &&
-        last_glyph.w == gw && last_glyph.h == gh) {
+    if (have_ref && last_glyph.valid && last_glyph.ctx == ctx &&
+        last_glyph.fdata == fdata && last_glyph.flen == flen && last_glyph.ttc == ttc &&
+        last_glyph.packed == packed && last_glyph.w == gw && last_glyph.h == gh) {
       copy_mask_with_preblend((uint8_t *)img_buf, gw, last_glyph.buf, gw, gh, gw, (const uint8_t *)ctx);
       last_glyph.valid = 0;
       if (shim_debug) {
@@ -863,7 +895,8 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     int l = 0, t = 0, w = 0, h = 0, pitch = 0;
     const uint8_t *bm_buf = NULL;
     int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
-                                    &l, &t, &w, &h, NULL, NULL, &bm_buf, &pitch);
+                                    &l, &t, &w, &h, NULL, NULL, &bm_buf, &pitch,
+                                    NULL, NULL, NULL);
     if (ok && w == (int)gw && h == (int)gh && bm_buf) {
       copy_mask_with_preblend((uint8_t *)img_buf, gw, bm_buf, gw, gh, pitch, (const uint8_t *)ctx);
       pthread_mutex_unlock(&ft_lock);
@@ -881,7 +914,8 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     memset(img_buf, 0, (size_t)gw * (size_t)gh);
     return;
   }
-  orig_gen_image(ctx, glyph, img_buf);
+  gen_image_fn orig = __atomic_load_n(&orig_gen_image, __ATOMIC_ACQUIRE);
+  orig(ctx, glyph, img_buf);
 }
 
 // Decode only safe, position-independent x86-64 prologue instructions. Returns total
@@ -923,7 +957,7 @@ static size_t safe_prologue_len(const uint8_t *p) {
   return (off >= 14 && off <= 48) ? off : 0;
 }
 
-static void *install_trampoline(uint8_t *fn, void *hook) {
+static void *install_trampoline(uint8_t *fn, void *hook, void **orig_out) {
   size_t plen = safe_prologue_len(fn);
   if (!plen) return NULL;
   long pg = sysconf(_SC_PAGESIZE);
@@ -946,6 +980,8 @@ static void *install_trampoline(uint8_t *fn, void *hook) {
     munmap(tramp, (size_t)pg);
     return NULL;
   }
+  // Publish the trampoline before patching fn so concurrent threads never observe NULL.
+  if (orig_out) __atomic_store_n(orig_out, (void *)tramp, __ATOMIC_RELEASE);
   fn[0] = 0xff;
   fn[1] = 0x25;
   memset(fn + 2, 0, 4);
@@ -983,17 +1019,25 @@ static void detect_ctx_offsets(const uint8_t *gm) {
   }
 }
 
+static int hook_attempted = 0;
+
 static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t exec_e) {
   if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE)) return 1;
+  if (__atomic_load_n(&hook_attempted, __ATOMIC_ACQUIRE)) return 0;
   pthread_mutex_lock(&hook_lock);
-  if (!fontations_vtbl) {
+  if (!fontations_vtbl && !hook_attempted) {
     const uintptr_t *vt = (const uintptr_t *)vtbl;
     uintptr_t gm = vt[2], gi = vt[3];
-    if (gm >= exec_s && gm < exec_e && gi >= exec_s && gi < exec_e) {
+    if (gm >= exec_s && gm < exec_e && gi >= exec_s && gi < exec_e &&
+        safe_prologue_len((const uint8_t *)gm) && safe_prologue_len((const uint8_t *)gi)) {
+      __atomic_store_n(&hook_attempted, 1, __ATOMIC_RELEASE);
       detect_ctx_offsets((const uint8_t *)gm);
-      orig_gen_metrics = (gen_metrics_fn)install_trampoline((uint8_t *)gm, (void *)&hook_gen_metrics);
-      orig_gen_image   = (gen_image_fn)install_trampoline((uint8_t *)gi, (void *)&hook_gen_image);
-      if (orig_gen_metrics && orig_gen_image) {
+      // Patch generateImage first: harmless if generateMetrics fails (no glyph gets tagged).
+      void *gi_tramp = install_trampoline((uint8_t *)gi, (void *)&hook_gen_image, (void **)&orig_gen_image);
+      void *gm_tramp = gi_tramp
+          ? install_trampoline((uint8_t *)gm, (void *)&hook_gen_metrics, (void **)&orig_gen_metrics)
+          : NULL;
+      if (gi_tramp && gm_tramp) {
         __atomic_store_n(&fontations_vtbl, vtbl, __ATOMIC_RELEASE);
         if (shim_debug) {
           fprintf(stderr, "[fontlab-shim] hooked pid=%d vt=%p gm=%p gi=%p bref=+0x%zx ncoords=+0x%zx\n",
@@ -1010,7 +1054,8 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
 static uintptr_t skia_exec_lo, skia_exec_hi;
 
 static void hook_get_img(void *a0, void *a1, void *a2, long a3, long a4, long a5, long a6) {
-  if (ft_ready && !__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) && readable_ptr(a0)) {
+  if (ft_ready && !__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&hook_attempted, __ATOMIC_ACQUIRE) && readable_ptr(a0)) {
     uintptr_t vtbl = *(uintptr_t *)a0;
     if (vtbl >= skia_lo && vtbl < skia_hi) {
       const uint8_t *c = (const uint8_t *)a0;
@@ -1026,7 +1071,8 @@ static void hook_get_img(void *a0, void *a1, void *a2, long a3, long a4, long a5
       }
     }
   }
-  orig_get_img(a0, a1, a2, a3, a4, a5, a6);
+  get_img_fn orig = __atomic_load_n(&orig_get_img, __ATOMIC_ACQUIRE);
+  orig(a0, a1, a2, a3, a4, a5, a6);
 }
 
 // Walk backwards from pc inside [exec_start, exec_end) to find the enclosing function's
@@ -1194,8 +1240,7 @@ static void install_skia_hooks(const struct skia_scan *s) {
   } else if (callers < 2) {
     return;
   }
-  orig_get_img = (get_img_fn)install_trampoline(fn, (void *)&hook_get_img);
-  if (shim_debug && orig_get_img) {
+  if (install_trampoline(fn, (void *)&hook_get_img, (void **)&orig_get_img) && shim_debug) {
     fprintf(stderr, "[fontlab-shim] fallback getImage hooked pid=%d fn=%p\n", (int)getpid(), (void *)fn);
   }
 }
@@ -1251,9 +1296,30 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
   return 0;
 }
 
+static void atfork_prepare(void) {
+  pthread_mutex_lock(&hook_lock);
+  pthread_mutex_lock(&ft_lock);
+}
+
+static void atfork_parent(void) {
+  pthread_mutex_unlock(&ft_lock);
+  pthread_mutex_unlock(&hook_lock);
+}
+
+static void atfork_child(void) {
+  last_glyph.valid = 0;
+  pthread_mutex_unlock(&ft_lock);
+  pthread_mutex_unlock(&hook_lock);
+}
+
 static void patch_skia(void) {
   init_freetype();
   if (!ft_ready) return;
+  static int atfork_registered = 0;
+  if (!atfork_registered) {
+    atfork_registered = 1;
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+  }
   struct skia_scan s = {0};
   dl_iterate_phdr(scan_object, &s);
   if (s.hits != 1) return;
@@ -1368,7 +1434,7 @@ int fontlab_probe_elf(const char *path) {
       if (dup) continue;
       if (nseen < 64) seen[nseen++] = cva;
       if ((size_t)(caller - eb) + 128 <= efsz && looks_like_fontations_gen_image(caller)) {
-        res = hop;
+        res = safe_prologue_len(caller) ? hop : -5;
         goto out;
       }
       if (op == 0xe8 && nnext < 24) next[nnext++] = cva;

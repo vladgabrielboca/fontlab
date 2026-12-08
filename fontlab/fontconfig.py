@@ -41,8 +41,12 @@ GOOGLE_SANS_NAMES = ("Google Sans", "Google Sans Text", "Google Sans Display")
 DARKENING_REJECTS = ("Droid Sans Fallback", "Droid Sans Japanese")
 
 
+def freetype_darkening_on(state: State) -> bool:
+    return state["freetype_darkening"] in ("all", "strong", "strong_small")
+
+
 def darkening_on(state: State) -> bool:
-    return state["freetype_darkening"] in ("all", "strong", "strong_small") or state["small_bold"] == "on"
+    return freetype_darkening_on(state) or state["small_bold"] == "on"
 
 
 def icon_rules() -> str:
@@ -88,15 +92,16 @@ def render_conf(state: State, rejects: Iterable[str], google_sans: bool = False)
         out += "  <!-- Google Sans Flex stands in for Google's fonts when a page does not load them. -->\n"
         out += _aliases(GOOGLE_SANS_NAMES, "Google Sans Flex")
     darken = darkening_on(state)
+    ft_darken = freetype_darkening_on(state)
     if darken:
         out += icon_rules()     # after the hinting and embolden rules, so it wins
     rejects = list(rejects)
-    if rejects or darken:
+    if rejects or ft_darken:
         out += "  <selectfont><rejectfont>\n"
         if rejects:
             out += "    <!-- System files replaced by fontlab's copies in ~/.local/share/fonts/fontlab. -->\n"
             out += "".join(f"    <glob>{escape(g)}</glob>\n" for g in rejects)
-        if darken:
+        if ft_darken:
             out += "".join(f'    <pattern><patelt name="family"><string>{f}</string></patelt></pattern>\n'
                            for f in DARKENING_REJECTS)
         out += "  </rejectfont></selectfont>\n"

@@ -75,7 +75,8 @@ def plan(state: State) -> list[FontSet]:
         rebuilt = {f.base for f in faces}
         sources = [f for f in family.base_files() if f not in rebuilt]
         inputs = sources + [p for f in faces for p in (f.base, f.variable)]
-        key = _key(BUILDER_VERSION, family.id, weight,
+        face_specs = sorted((str(f.base), f.method, sorted(f.axes)) for f in faces)
+        key = _key(BUILDER_VERSION, family.id, weight, face_specs,
                    sorted((str(f), fingerprint(f)) for f in inputs))
         sets.append(FontSet(family, key, tuple(sources), tuple(family.replaces()), weight, tuple(faces)))
     return sets
@@ -155,10 +156,20 @@ def installed_key(family: Package) -> str | None:
     return marker.read_text().strip() if marker.exists() else None
 
 
+def _matches_installed(fs: FontSet) -> bool:
+    if installed_key(fs.family) != (None if fs.empty else fs.key):
+        return False
+    if fs.empty:
+        return True
+    d = paths.P.installed_fonts / fs.family.id
+    expected = {f.name for f in fs.sources} | {f.base.name for f in fs.faces}
+    return all((d / name).exists() for name in expected)
+
+
 def install(state: State, progress: Progress = lambda _msg: None) -> tuple[bool, list[FontSet]]:
     """Make ~/.local/share/fonts/fontlab match the state. Returns (changed, sets)."""
     sets = plan(state)
-    todo = [fs for fs in sets if installed_key(fs.family) != (None if fs.empty else fs.key)]
+    todo = [fs for fs in sets if not _matches_installed(fs)]
     root = paths.P.installed_fonts
     known = {fs.family.id for fs in sets}
     # Folders of packages fontlab no longer has (roboto, sf... dropped 2026-11-28).

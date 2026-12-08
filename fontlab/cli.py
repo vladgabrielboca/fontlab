@@ -24,7 +24,7 @@ EPILOG = """examples:
   fontlab doctor                   check this system
 """
 
-ERRORS = (StateError, desktop.DesktopError, PackageError, DownloadError, toolchain.ToolError, FileNotFoundError)
+ERRORS = (StateError, desktop.DesktopError, PackageError, DownloadError, toolchain.ToolError, OSError, UnicodeError)
 
 
 def print_report(report: Report) -> None:

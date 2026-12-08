@@ -15,21 +15,51 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 DATA_DIR = PACKAGE_DIR / "data"
 
 
+def _xdg(var: str, default: Path) -> Path:
+    val = os.environ.get(var, "")
+    return Path(val) if val.startswith("/") else default
+
+
 @dataclass(frozen=True)
 class Paths:
     home: Path
+    config_home: Path | None = None
+    data_home: Path | None = None
+    cache_home: Path | None = None
+
+    @classmethod
+    def from_env(cls) -> Paths:
+        home = Path(os.environ.get("HOME", str(Path.home())))
+        return cls(
+            home=home,
+            config_home=_xdg("XDG_CONFIG_HOME", home / ".config"),
+            data_home=_xdg("XDG_DATA_HOME", home / ".local/share"),
+            cache_home=_xdg("XDG_CACHE_HOME", home / ".cache"),
+        )
+
+    @property
+    def config_root(self) -> Path:
+        return self.config_home if self.config_home is not None else self.home / ".config"
+
+    @property
+    def data_root(self) -> Path:
+        return self.data_home if self.data_home is not None else self.home / ".local/share"
+
+    @property
+    def cache_root(self) -> Path:
+        return self.cache_home if self.cache_home is not None else self.home / ".cache"
 
     # --- inputs -------------------------------------------------------------
     @property
     def sources(self) -> Path:
         """Unmodified font files, one folder per package: 400/ the stock family,
         variable/ the variable fonts heavier weights are made from (packages.py)."""
-        return self.home / ".local/share/fontlab/sources"
+        return self.data_root / "fontlab/sources"
 
     # --- state --------------------------------------------------------------
     @property
     def config_dir(self) -> Path:
-        return self.home / ".config/fontlab"
+        return self.config_root / "fontlab"
 
     @property
     def state_file(self) -> Path:
@@ -42,11 +72,11 @@ class Paths:
     # --- outputs ------------------------------------------------------------
     @property
     def installed_fonts(self) -> Path:
-        return self.home / ".local/share/fonts/fontlab"
+        return self.data_root / "fonts/fontlab"
 
     @property
     def fontconfig_dir(self) -> Path:
-        return self.home / ".config/fontconfig/conf.d"
+        return self.config_root / "fontconfig/conf.d"
 
     @property
     def render_conf(self) -> Path:
@@ -71,18 +101,18 @@ class Paths:
     def environment_d_conf(self) -> Path:
         """Standard systemd user session drop-in (systemd.environment-generator(7)),
         loaded at login on GNOME, KDE, Sway, Hyprland, Niri, Omarchy, etc."""
-        return self.home / ".config/environment.d/90-fontlab.conf"
+        return self.config_root / "environment.d/90-fontlab.conf"
 
     @property
     def session_env_conf(self) -> Path:
         """Optional UWSM env file (~/.config/uwsm/env), managed when UWSM is present.
         fontlab owns one marked block in it that adds the shim to LD_PRELOAD."""
-        return self.home / ".config/uwsm/env"
+        return self.config_root / "uwsm/env"
 
     @property
     def runtime_dir(self) -> Path:
         """The Chromium text shim, fontlab-text-shim.so, installed by install.sh."""
-        return self.home / ".local/share/fontlab/runtime"
+        return self.data_root / "fontlab/runtime"
 
     @property
     def shim(self) -> Path:
@@ -92,12 +122,12 @@ class Paths:
     def venv(self) -> Path:
         """Private Python with fontTools for the builders, made when the system Python has
         none and there is no uv (toolchain.py)."""
-        return self.home / ".local/share/fontlab/venv"
+        return self.data_root / "fontlab/venv"
 
     # --- cache --------------------------------------------------------------
     @property
     def cache_dir(self) -> Path:
-        return self.home / ".cache/fontlab"
+        return self.cache_root / "fontlab"
 
     @property
     def builds_dir(self) -> Path:
@@ -111,10 +141,11 @@ class Paths:
 ENVIRONMENT_FILE = Path("/etc/environment")
 SYSTEM_FONTCONFIG_DIR = Path("/etc/fonts/conf.d")
 
-P = Paths(Path(os.environ.get("HOME", str(Path.home()))))
+P = Paths.from_env()
 
 
-def configure(home: Path) -> None:
+def configure(home: Path, config_home: Path | None = None,
+              data_home: Path | None = None, cache_home: Path | None = None) -> None:
     """Point fontlab at another home directory (tests)."""
     global P
-    P = Paths(home)
+    P = Paths(home, config_home=config_home, data_home=data_home, cache_home=cache_home)

@@ -722,7 +722,8 @@ class ShimEnvironmentTest(TempHome):
         self.fake_font(self.conf, "<fontconfig/>")
 
     def env(self, **extra: str) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k not in ("FONTCONFIG_FILE", "LD_PRELOAD")}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("FONTCONFIG_FILE", "LD_PRELOAD", "XDG_CONFIG_HOME")}
         return env | {"HOME": str(self.home)} | extra
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
@@ -744,6 +745,10 @@ class ShimEnvironmentTest(TempHome):
 
         self.assertEqual(run(), f"{self.conf}|0")                    # app has it, child does not
         self.assertEqual(run(FONTCONFIG_FILE="/mine.conf"), "/mine.conf|1")   # user's own value stays
+        xdg = self.home / "custom-xdg"
+        xdg_conf = xdg / "fontlab/chromium-fonts.conf"
+        self.fake_font(xdg_conf, "<fontconfig/>")
+        self.assertEqual(run(XDG_CONFIG_HOME=str(xdg)), f"{xdg_conf}|0")
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_browser_gets_flags_on_its_own_command_line(self) -> None:
@@ -812,6 +817,57 @@ class AuditFixesTest(TempHome):
                 mock.patch.object(desktop.subprocess, "run", side_effect=run):
             with self.assertRaises(desktop.DesktopError):
                 desktop.apply_gsettings(DEFAULTS)
+
+    def test_small_bold_alone_does_not_reject_droid_sans(self) -> None:
+        xml = fontconfig.render_conf(dict(DEFAULTS, small_bold="on"), [])
+        self.assertIn("Icon fonts", xml)
+        self.assertNotIn("Droid Sans Fallback", xml)
+        self.assertNotIn("Droid Sans Japanese", xml)
+
+    def test_fontset_key_includes_method_and_axes(self) -> None:
+        self.fake_package("inter", ["Inter-Regular.ttf", "Inter-Italic.ttf", "Inter-Bold.ttf"])
+        st = dict(DEFAULTS, ui_weight="450")
+        k1 = next(fs for fs in fonts.plan(st) if fs.family.id == "inter").key
+        orig = BY_ID["inter"].weight_faces
+        alt = [packages.WeightFace(f.base, f.variable, f.method, (("opsz", 20.0),)) for f in orig()]
+        with mock.patch.object(BY_ID["inter"], "weight_faces", return_value=alt):
+            k2 = next(fs for fs in fonts.plan(st) if fs.family.id == "inter").key
+        self.assertNotEqual(k1, k2)
+
+    def test_install_restores_missing_font_files(self) -> None:
+        self.fake_package("inter", ["Inter-Regular.ttf", "Inter-Bold.ttf"])
+        st = dict(DEFAULTS)
+        self.assertTrue(fonts.install(st)[0])
+        self.assertFalse(fonts.install(st)[0])
+        (paths.P.installed_fonts / "inter/Inter-Regular.ttf").unlink()
+        self.assertTrue(fonts.install(st)[0])
+        self.assertTrue((paths.P.installed_fonts / "inter/Inter-Regular.ttf").exists())
+
+    def test_compare_strips_confd_include_from_user_fonts_conf(self) -> None:
+        from fontlab import preview
+        user_fc = paths.P.fontconfig_dir.parent / "fonts.conf"
+        self.fake_font(user_fc, '<fontconfig><include ignore_missing="yes">conf.d</include><alias/></fontconfig>')
+        with mock.patch.object(preview.subprocess, "run"):
+            preview.compare_setup(dict(DEFAULTS))
+        d = paths.P.preview_dir / "compare"
+        self.assertTrue((d / "user-fonts.conf").exists())
+        sanitized = (d / "user-fonts.conf").read_text()
+        self.assertNotIn("conf.d", sanitized)
+        self.assertIn("<alias/>", sanitized)
+
+    def test_xdg_env_vars_redirect_paths_and_vencord(self) -> None:
+        cfg, data, cache = self.home / "xdg-cfg", self.home / "xdg-data", self.home / "xdg-cache"
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_CONFIG_HOME": str(cfg),
+                                          "XDG_DATA_HOME": str(data), "XDG_CACHE_HOME": str(cache)}):
+            p = paths.Paths.from_env()
+        self.assertEqual(p.fontconfig_dir, cfg / "fontconfig/conf.d")
+        self.assertEqual(p.environment_d_conf, cfg / "environment.d/90-fontlab.conf")
+        self.assertEqual(p.installed_fonts, data / "fonts/fontlab")
+        self.assertEqual(p.shim, data / "fontlab/runtime/fontlab-text-shim.so")
+        self.assertEqual(p.builds_dir, cache / "fontlab/builds")
+        paths.configure(self.home, config_home=cfg, data_home=data, cache_home=cache)
+        (cfg / "vesktop/settings").mkdir(parents=True)
+        self.assertEqual(vencord.css_files(), [cfg / "vesktop/settings/quickCss.css"])
 
 
 class BrowserTest(unittest.TestCase):

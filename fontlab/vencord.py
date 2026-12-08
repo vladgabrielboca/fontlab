@@ -29,12 +29,12 @@ BLOCK = f"""{START}
 """
 _BLOCK_RE = re.compile(r"\n?/\* fontlab start[^\n]*\*/.*?/\* fontlab end \*/\n?", re.S)
 
-# Settings folders, relative to $HOME.
-CLIENTS = (".config/vesktop/settings", ".config/Vencord/settings", ".config/equibop/settings")
+# Settings folders, relative to XDG_CONFIG_HOME (~/.config).
+CLIENTS = ("vesktop/settings", "Vencord/settings", "equibop/settings")
 
 
 def css_files() -> list[Path]:
-    return [paths.P.home / d / "quickCss.css" for d in CLIENTS if (paths.P.home / d).is_dir()]
+    return [paths.P.config_root / d / "quickCss.css" for d in CLIENTS if (paths.P.config_root / d).is_dir()]
 
 
 def apply(state: State) -> bool:
