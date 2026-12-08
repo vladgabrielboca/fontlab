@@ -122,6 +122,7 @@ def _parse(text: str) -> dict[str, str]:
     values = {}
     for line in text.splitlines():
         key, eq, value = line.partition("=")
+        key = key.strip()
         if eq and key in MANAGED:
             values[key] = value.strip().strip('"\'')
     return values
@@ -143,7 +144,7 @@ def freetype_properties(state: State) -> str | None:
 def environment_text(current_text: str, state: State) -> str:
     """/etc/environment with only fontlab's lines updated. Other lines stay as they are."""
     old = _parse(current_text)
-    lines = [ln for ln in current_text.splitlines() if ln.partition("=")[0] not in MANAGED]
+    lines = [ln for ln in current_text.splitlines() if ln.partition("=")[0].strip() not in MANAGED]
     for var in MANAGED:
         value = _desired(var, old.get(var), state)
         if value:

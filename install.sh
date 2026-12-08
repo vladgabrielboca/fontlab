@@ -6,7 +6,11 @@
 #   4. fontlab apply: adds the shim to the login session (LD_PRELOAD), so log out and back in
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
-RUNTIME="${XDG_DATA_HOME:-$HOME/.local/share}/fontlab/runtime"
+case "${XDG_DATA_HOME-}" in
+  /*) DATA_HOME="$XDG_DATA_HOME" ;;
+  *)  DATA_HOME="$HOME/.local/share" ;;
+esac
+RUNTIME="$DATA_HOME/fontlab/runtime"
 
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
   { echo "fontlab needs Python 3.11 or newer." >&2; exit 1; }

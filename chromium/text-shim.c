@@ -982,12 +982,19 @@ static void *install_trampoline(uint8_t *fn, void *hook, void **orig_out) {
   }
   // Publish the trampoline before patching fn so concurrent threads never observe NULL.
   if (orig_out) __atomic_store_n(orig_out, (void *)tramp, __ATOMIC_RELEASE);
-  fn[0] = 0xff;
-  fn[1] = 0x25;
-  memset(fn + 2, 0, 4);
+  // Write the upper bytes and NOPs first, then publish the leading 8 bytes with a single
+  // aligned atomic store (fn is 16-byte aligned) to avoid tearing the jump opcode.
   uintptr_t hook_addr = (uintptr_t)hook;
-  memcpy(fn + 6, &hook_addr, 8);
+  uint8_t patch[14];
+  patch[0] = 0xff;
+  patch[1] = 0x25;
+  memset(patch + 2, 0, 4);
+  memcpy(patch + 6, &hook_addr, 8);
+  memcpy(fn + 8, patch + 8, 6);
   for (size_t i = 14; i < plen; i++) fn[i] = 0x90;
+  uint64_t head;
+  memcpy(&head, patch, 8);
+  __atomic_store_n((uint64_t *)fn, head, __ATOMIC_RELEASE);
   mprotect((void *)pa, pe - pa, PROT_READ | PROT_EXEC);
   return tramp;
 }

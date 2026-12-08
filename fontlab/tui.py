@@ -335,14 +335,18 @@ class Screen:
                 return None
 
     def confirm(self, title: str, text: str) -> bool:
-        lines = textwrap.wrap(text, 60) + ["", "y: yes    n: no"]
-        win = self.popup(len(lines) + 2, 66)
-        _, pw = win.getmaxyx()
+        h, w = self.scr.getmaxyx()
+        wrap_w = max(10, min(60, w - 10))
+        lines = textwrap.wrap(text, wrap_w) + ["", "y: yes    n: no"]
+        win = self.popup(len(lines) + 2, wrap_w + 6)
+        ph, pw = win.getmaxyx()
         win.erase()
         win.border()
-        win.addnstr(0, 2, f" {title} ", pw - 4, self.ACCENT | curses.A_BOLD)
+        win.addnstr(0, 2, f" {title} ", max(0, pw - 4), self.ACCENT | curses.A_BOLD)
         for i, line in enumerate(lines):
-            win.addnstr(1 + i, 2, line, pw - 4)
+            if 1 + i >= ph - 1:
+                break
+            win.addnstr(1 + i, 2, line, max(0, pw - 4))
         win.refresh()
         while True:
             k = win.getch()

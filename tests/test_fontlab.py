@@ -868,6 +868,14 @@ class AuditFixesTest(TempHome):
         paths.configure(self.home, config_home=cfg, data_home=data, cache_home=cache)
         (cfg / "vesktop/settings").mkdir(parents=True)
         self.assertEqual(vencord.css_files(), [cfg / "vesktop/settings/quickCss.css"])
+        xdg_font = data / "fonts/JetBrainsMono-Regular.ttf"
+        self.fake_font(xdg_font)
+        self.assertIn(xdg_font, packages.find_fonts("JetBrainsMono-Regular.ttf"))
+
+    def test_environment_parses_spaces_around_equals(self) -> None:
+        cur = 'EDITOR=nvim\nFREETYPE_PROPERTIES = "cff:no-stem-darkening=0"\n'
+        out = desktop.environment_text(cur, dict(DEFAULTS, freetype_darkening="off"))
+        self.assertEqual(out, "EDITOR=nvim\n")
 
 
 class BrowserTest(unittest.TestCase):

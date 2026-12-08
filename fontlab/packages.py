@@ -55,7 +55,8 @@ def fingerprint(path: Path) -> str:
 def font_dirs() -> list[Path]:
     """System and user font folders, never fontlab's own output."""
     home = paths.P.home
-    return [*SYSTEM_FONT_DIRS, home / ".local/share/fonts", home / ".fonts"]
+    dirs = [*SYSTEM_FONT_DIRS, paths.P.data_root / "fonts", home / ".local/share/fonts", home / ".fonts"]
+    return list(dict.fromkeys(dirs))
 
 
 def find_fonts(*patterns: str) -> list[Path]:
