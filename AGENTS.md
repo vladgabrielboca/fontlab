@@ -88,7 +88,7 @@ fontlab doctor
      ```
      To test the shim, pass `FONTLAB_TEXT_CONF=/tmp/.../chromium-text.conf` and `LD_PRELOAD=~/.local/share/fontlab/runtime/fontlab-text-shim.so` instead of unsetting them.
    - For Firefox/Zen, use `env -u LD_PRELOAD -u FONTLAB_TEXT_CONF MOZ_DISABLE_CONTENT_SANDBOX=1 /opt/zen-browser-bin/zen-bin --headless --no-remote --profile /tmp/fontlab-zen-profile --window-size=640,460 --screenshot=/tmp/out.png file:///tmp/test.html`.
-   - Terminate the headless browser process and delete the temp profile when done. See `.agents/skills/render-benchmark/SKILL.md` for full fontconfig isolation and pixel metrics.
+   - **Always clean up the entire browser process group** and delete the temp profile when done: `/usr/bin/brave-origin` is a wrapper script, so `proc.terminate()` alone only kills the wrapper and leaks `/opt/brave-origin-bin/brave` processes in the background. Launch with `start_new_session=True` (or `setsid`) and terminate via `os.killpg(proc.pid, signal.SIGTERM)` (falling back to `SIGKILL` after a short timeout), and verify no orphaned `--headless` processes remain. See `.agents/skills/render-benchmark/SKILL.md` for full fontconfig isolation and pixel metrics.
 
 3. **Keep `state.toml` as the single source of truth and `apply()` idempotent.**
    - Writers use `write_if_changed()` or atomic `replace_dir()`. Running `fontlab apply` twice must report `"already applied"` on the second run.

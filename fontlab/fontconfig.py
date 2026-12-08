@@ -27,10 +27,16 @@ SANS_NAMES = ("sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", 
               "Helvetica", "Helvetica Neue", "Segoe UI")
 
 
-# One letter from each of these scripts. A font with none of them is treated as an icon
-# font. Written first for fonts without "&", then for fonts without a space.
-SCRIPT_PROBES = (0x0410, 0x03B1, 0x0639, 0x4E2D, 0x05D0, 0x0905, 0x0E01, 0x10D0, 0x0531,
-                 0x12A0, 0x0B85, 0x0985)
+# Common Latin letters/digits plus one letter from each major Unicode script. A font with
+# none of these is treated as a pure icon/PUA font (avoids matching subsetted Latin or
+# non-Latin script fonts like Sinhala/Telugu/Kannada/Myanmar/Khmer/Lao).
+SCRIPT_PROBES = (
+    0x0041, 0x0061, 0x0030,  # Latin A, a, 0
+    0x0410, 0x03B1, 0x0639, 0x4E2D, 0x05D0, 0x0905, 0x0E01, 0x10D0, 0x0531,
+    0x12A0, 0x0B85, 0x0985,  # Cyrillic, Greek, Arabic, Han, Hebrew, Devanagari, Thai, Georgian, Armenian, Ethiopic, Tamil, Bengali
+    0x0A05, 0x0A85, 0x0B05, 0x0C05, 0x0C85, 0x0D05, 0x0D85,  # Gurmukhi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Sinhala
+    0x0E81, 0x0F40, 0x1000, 0x1780, 0x3042, 0x30A2, 0xAC00,  # Lao, Tibetan, Myanmar, Khmer, Hiragana, Katakana, Hangul
+)
 ICON_FAMILIES = (("contains", "Font Awesome"), ("eq", "codicon"), ("eq", "Symbols Nerd Font"),
                  ("eq", "Material Symbols"), ("eq", "Google Symbols"))
 NO_DARKEN = ('    <edit name="hinting" mode="assign"><bool>false</bool></edit>\n'
@@ -53,11 +59,10 @@ def icon_rules() -> str:
     """Hinting off for icon fonts, which also turns off autofitter darkening, and no fake bold.
     CFF icon fonts (Font Awesome) still get CFF darkening: FreeType applies it unhinted too."""
     out = "  <!-- Icon fonts: no autofitter darkening, no fake bold. -->\n"
-    for first in (0x0026, 0x0020):
-        out += '  <match target="font">\n'
-        out += "".join(f'    <test name="charset" compare="not_contains"><charset><int>0x{c:04X}</int></charset></test>\n'
-                       for c in (first, *SCRIPT_PROBES))
-        out += NO_DARKEN + "  </match>\n"
+    out += '  <match target="font">\n'
+    out += "".join(f'    <test name="charset" compare="not_contains"><charset><int>0x{c:04X}</int></charset></test>\n'
+                   for c in SCRIPT_PROBES)
+    out += NO_DARKEN + "  </match>\n"
     for compare, family in ICON_FAMILIES:
         out += ('  <match target="font">\n'
                 f'    <test name="family" qual="any" compare="{compare}"><string>{family}</string></test>\n'

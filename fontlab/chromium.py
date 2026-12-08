@@ -154,9 +154,21 @@ def hint_rule(state: State) -> str:
     return out
 
 
+def grayscale_rule(state: State) -> str:
+    """Enforce grayscale A8 masks when the FreeType shim is active, so a user's
+    ~/.config/fontconfig/fonts.conf or 99-*.conf setting rgba=rgb cannot bypass FreeType."""
+    if darkening_curve(state) is None and UI_WEIGHT[state["browser_ui_darkening"]] is None:
+        return ""
+    return ('  <!-- FreeType shim requires grayscale A8 masks. -->\n'
+            '  <match target="font">\n'
+            '    <edit name="antialias" mode="assign"><bool>true</bool></edit>\n'
+            '    <edit name="rgba" mode="assign"><const>none</const></edit>\n'
+            '  </match>\n')
+
+
 def fonts_conf(state: State) -> str | None:
     """The private fontconfig file, None when Chromium can use the normal one."""
-    rules = hint_rule(state) + system_ui_rule(state)
+    rules = grayscale_rule(state) + hint_rule(state) + system_ui_rule(state)
     if not rules:
         return None
     return _document(f'  <include ignore_missing="yes">{escape(str(paths.SYSTEM_FONTCONFIG_DIR.parent / "fonts.conf"))}</include>\n'
@@ -346,7 +358,7 @@ def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path
     if roots is None:
         home = paths.P.home
         roots = (Path("/opt"), Path("/usr/lib"), Path("/usr/lib64"), Path("/usr/share"),
-                 paths.P.data_root, home / ".local/share", home / ".local/opt")
+                 paths.P.data_root, paths.P.config_root, home / ".local/share", home / ".local/opt")
         tmp = Path("/tmp")
         if tmp.is_dir():
             roots = (*roots, *(p for p in sorted(tmp.glob(".mount_*")) if p.is_dir()))

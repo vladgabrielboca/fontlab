@@ -877,6 +877,21 @@ class AuditFixesTest(TempHome):
         out = desktop.environment_text(cur, dict(DEFAULTS, freetype_darkening="off"))
         self.assertEqual(out, "EDITOR=nvim\n")
 
+    def test_icon_rules_do_not_match_subset_latin_or_sinhala(self) -> None:
+        rules = fontconfig.icon_rules()
+        self.assertNotIn("0x0026", rules)
+        self.assertIn("0x0041", rules)   # Latin A
+        self.assertIn("0x0061", rules)   # Latin a
+        self.assertIn("0x0030", rules)   # Digit 0
+        self.assertIn("0x0D85", rules)   # Sinhala
+
+    def test_chromium_fonts_conf_enforces_grayscale_when_shim_darkens(self) -> None:
+        self.assertIsNone(chromium.fonts_conf(dict(DEFAULTS)))
+        xml = chromium.fonts_conf(dict(DEFAULTS, chromium_darkening="freetype"))
+        self.assertIsNotNone(xml)
+        self.assertIn('<edit name="antialias" mode="assign"><bool>true</bool></edit>', xml)
+        self.assertIn('<edit name="rgba" mode="assign"><const>none</const></edit>', xml)
+
 
 class BrowserTest(unittest.TestCase):
     def pick(self, in_usr_bin: set[str], which: dict[str, str]):

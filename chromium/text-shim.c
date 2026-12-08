@@ -256,6 +256,7 @@ typedef struct {
   VarFace nodark;         // optional un-darkened copy for lifted native variable UI faces
   uint64_t lru;
   int has_mm;
+  int is_icon;            // icon font family: skip autofitter darkening
   int ui_static_embolden; // static Regular browser UI face without a variable companion
   int naxis;              // number of variation axes on this face (0 if unknown / > MAX_VAR_AXES)
   int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
@@ -306,8 +307,21 @@ static void configure_ft_library(FT_Library lib, int want_dark, const int *param
   pFT_Property_Set(lib, "cff",        "no-stem-darkening", &no_dark);
   pFT_Property_Set(lib, "type1",      "no-stem-darkening", &no_dark);
   pFT_Property_Set(lib, "t1cid",      "no-stem-darkening", &no_dark);
-  if (want_dark && params)
+  if (want_dark && params) {
     pFT_Property_Set(lib, "autofitter", "darkening-parameters", params);
+    pFT_Property_Set(lib, "cff",        "darkening-parameters", params);
+    pFT_Property_Set(lib, "type1",      "darkening-parameters", params);
+    pFT_Property_Set(lib, "t1cid",      "darkening-parameters", params);
+  }
+}
+
+static int is_icon_family(const char *fam) {
+  if (!fam || !*fam) return 0;
+  return strstr(fam, "Font Awesome") != NULL ||
+         !strcmp(fam, "codicon") ||
+         !strcmp(fam, "Symbols Nerd Font") ||
+         !strcmp(fam, "Material Symbols") ||
+         !strcmp(fam, "Google Symbols");
 }
 
 static void load_ui_var_font(void) {
@@ -533,6 +547,9 @@ static FaceEntry *get_face_locked(const uint8_t *data, size_t len, uint32_t ttc)
   e->nodark.face = NULL;
   e->nodark.cur_ncoords = -1;
   e->lru = ++face_lru_tick;
+  const char *efam = NULL;
+  memcpy(&efam, f + FT_FACE_FAMILY_OFF, sizeof efam);
+  e->is_icon = is_icon_family(efam);
   e->ui_static_embolden = static_embolden;
   inspect_face_mm_locked(e);
   // For native variable UI fonts (e.g. Adwaita Sans), open a companion un-darkened face so
@@ -710,10 +727,19 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
 
   unsigned hint = (flags >> 7) & 3u;
   FT_Int32 lflags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL;
-  if (hint == 0)      lflags |= FT_LOAD_NO_HINTING;
-  else if (hint == 1) lflags |= FT_LOAD_TARGET_LIGHT;
-  else                lflags |= FT_LOAD_DEFAULT;
-  if (flags & 0x0020) lflags |= FT_LOAD_FORCE_AUTOHINT;
+  if (fe->is_icon) {
+    lflags |= FT_LOAD_NO_HINTING;
+  } else if (ft_darken) {
+    // FreeType's autofitter only applies stem darkening in LIGHT mode. Chromium forces
+    // hint=0 on HiDPI (device_scale_factor > 1) and text-rendering: geometricPrecision,
+    // and hint=2 (bytecode) never darkens TrueType; always use LIGHT when darkening is on.
+    lflags |= FT_LOAD_TARGET_LIGHT;
+  } else {
+    if (hint == 0)      lflags |= FT_LOAD_NO_HINTING;
+    else if (hint == 1) lflags |= FT_LOAD_TARGET_LIGHT;
+    else                lflags |= FT_LOAD_DEFAULT;
+    if (flags & 0x0020) lflags |= FT_LOAD_FORCE_AUTOHINT;
+  }
 
   FT_F26Dot6 cw = (FT_F26Dot6)(sx * 64.0 + 0.5);
   FT_F26Dot6 ch = (FT_F26Dot6)(sy * 64.0 + 0.5);
@@ -765,7 +791,7 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   *out_h    = (int)rows;
   if (out_adv_x && out_have_adv) {
     // At medium/full hinting without linear metrics, FreeType rounds horizontal advance.
-    int linear = (flags & 0x1000) || hint <= 1;
+    int linear = (flags & 0x1000) || hint <= 1 || ft_darken || fe->is_icon;
     if (!linear) {
       FT_Vector adv;
       memcpy(&adv, slot + FT_SLOT_ADVANCE_OFF, sizeof adv);
@@ -1172,21 +1198,26 @@ static void install_skia_hooks(const struct skia_scan *s) {
   if (orig_get_img || exec_end <= exec_start + 16) return;
   const uint8_t *b = (const uint8_t *)exec_start;
   size_t len = exec_end - exec_start;
-  uintptr_t lea_pc = 0;
-  int lea_hits = 0;
+  uint8_t *fn = NULL;
+  int fn_hits = 0;
   for (size_t i = 0; i + 7 <= len; i++) {
     uint8_t b0 = b[i];
     if ((b0 != 0x48 && b0 != 0x4c) || b[i + 1] != 0x8d || (b[i + 2] & 0xc7) != 0x05) continue;
     int32_t disp;
     memcpy(&disp, b + i + 3, 4);
     if ((uintptr_t)(exec_start + i + 7 + (intptr_t)disp) == lcd_table_addr) {
-      lea_pc = exec_start + i;
-      lea_hits++;
+      uint8_t *cand = find_enclosing_prologue(exec_start, exec_start + i);
+      if (cand && cand != fn) {
+        fn = cand;
+        fn_hits++;
+      }
     }
   }
-  if (lea_hits != 1) return;
-  uint8_t *fn = find_enclosing_prologue(exec_start, lea_pc);
-  if (!fn) return;
+  if (fn_hits != 1 || !fn) {
+    if (shim_debug)
+      fprintf(stderr, "[fontlab-shim] skip pid=%d: LCD LEA enclosing functions=%d\n", (int)getpid(), fn_hits);
+    return;
+  }
 
   // Startup discovery: BFS up to 3 hops of callers (both jmp tail-calls and direct calls)
   // from the function reading LCD_STOCK. Depending on Clang inlining depth across Chromium,
@@ -1329,7 +1360,11 @@ static void patch_skia(void) {
   }
   struct skia_scan s = {0};
   dl_iterate_phdr(scan_object, &s);
-  if (s.hits != 1) return;
+  if (s.hits != 1) {
+    if (shim_debug)
+      fprintf(stderr, "[fontlab-shim] skip pid=%d: LCD table hits=%d\n", (int)getpid(), s.hits);
+    return;
+  }
   skia_lo = s.lo;
   skia_hi = s.hi;
   skia_exec_lo = s.exec_start;
@@ -1394,24 +1429,25 @@ int fontlab_probe_elf(const char *path) {
   }
   if (lcd_hits != 1) { res = -2; goto out; }
 
-  // 2. Unique RIP-relative LEA to lcd_va in executable segment.
+  // 2. Unique enclosing function referencing lcd_va via RIP-relative LEA.
   const uint8_t *eb = base + efo;
   uintptr_t eb_start = (uintptr_t)eb;
-  uintptr_t lea_off = 0;
-  int lea_hits = 0;
+  uint8_t *fn0_ptr = NULL;
+  int fn0_hits = 0;
   for (size_t i = 0; i + 7 <= efsz; i++) {
     uint8_t b0 = eb[i];
     if ((b0 != 0x48 && b0 != 0x4c) || eb[i + 1] != 0x8d || (eb[i + 2] & 0xc7) != 0x05) continue;
     int32_t disp;
     memcpy(&disp, eb + i + 3, 4);
     if ((uintptr_t)(eva + i + 7 + (intptr_t)disp) == lcd_va) {
-      lea_off = i;
-      lea_hits++;
+      uint8_t *cand = find_enclosing_prologue(eb_start, eb_start + i);
+      if (cand && cand != fn0_ptr) {
+        fn0_ptr = cand;
+        fn0_hits++;
+      }
     }
   }
-  if (lea_hits != 1) { res = -3; goto out; }
-  uint8_t *fn0_ptr = find_enclosing_prologue(eb_start, eb_start + lea_off);
-  if (!fn0_ptr) { res = -4; goto out; }
+  if (fn0_hits != 1 || !fn0_ptr) { res = -3; goto out; }
 
   // 3. 1-3 hop BFS matching install_skia_hooks().
   uintptr_t seen[64], cur[24], next[24];
@@ -1503,9 +1539,10 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
   for (int i = 0; BROWSER_EXES[i]; i++)
     if (!strcmp(slash + 1, BROWSER_EXES[i])) is_browser = 1;
   *slash = 0;
-  int chromium = file_in_dir(exe, "icudtl.dat") &&
-                 (file_in_dir(exe, "resources.pak") || file_in_dir(exe, "v8_context_snapshot.bin") ||
-                  file_in_dir(exe, "chrome_100_percent.pak") || file_in_dir(exe, "libcef.so"));
+  int chromium = (file_in_dir(exe, "icudtl.dat") &&
+                  (file_in_dir(exe, "resources.pak") || file_in_dir(exe, "v8_context_snapshot.bin") ||
+                   file_in_dir(exe, "chrome_100_percent.pak") || file_in_dir(exe, "libcef.so"))) ||
+                 (file_in_dir(exe, "cef/icudtl.dat") && file_in_dir(exe, "cef/libcef.so"));
   if (!chromium) return;
   is_chromium = 1;
   const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
