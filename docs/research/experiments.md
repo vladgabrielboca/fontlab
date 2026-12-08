@@ -70,3 +70,16 @@ Append new runs below with:
 - **Headless Brave CDP regression check (`off` vs `subtle`/`medium`/`strong`/`static_fb`):**
   - Browser process loaded `UI_VAR_FONT` (`family=Inter glyphs=2937`) and swapped static `Inter` to `InterVariable.ttf` at `wght=450/500/550` (confirmed via `FONTLAB_SHIM_DEBUG=1`).
   - Renderer process (`pid=1`) never loaded `UI_VAR_FONT`, and web page screenshots across dark/light/bold/emoji had `max pixel diff = 0` against `off` for all 4 modes.
+
+## Browser UI double-darkening fix (2026-12-08)
+
+- **Setup:** Live Brave Origin `158.1.100.62` (109 PPI `scale=1`, `web_fonts=inter`, `chromium_darkening=freetype`, `browser_ui_darkening=medium`, `gamma=1.0`, `contrast=0.0`, `hintslight`), omnibox (`14px`, `subx=0`, white `#ffffff` + gray `#a1a1a1` on `#000000`) and tabs (`15px`, `subx=0..3`, `#ffffff` on `#1a1a1a` and `#5b5b5b` on `#000000`).
+- **Root cause found:** Weight-lifted variable UI faces (`InterVariable.ttf` and native `Adwaita Sans`) were opened on `ft_lib` with `autofitter:no-stem-darkening=0` still active (or `UI_STRONG_PARAMS` when `chromium_darkening=off`). Stacking X+Y stem darkening on top of `wght=500` pushed 14px stems to `1.66–1.73px` (`E` horizontal bar blur `128/255`) and 15px tab stems to `1.77px` (`84.7%` 3-column stems), making dimmed gray UI text look fuzzy.
+- **Fix applied (`ft_lib_nodark` + `UI_WEIGHT` `475/500/550`):**
+  - `ft_lib` strictly follows `ft_darken`/`darken_params`; `ft_lib_ui` (`strong_small`) applies only to static Regular UI fallback faces; weight-lifted variable UI faces use `ft_lib_nodark` (`no-stem-darkening=1`, with a companion `nodark` `FT_Face` on `FaceEntry` so native variable UI fonts keep `ft_lib` for Bold/Light).
+  - Metrics vs. `Inter-Regular + freetype` (`1.000x` baseline):
+    - `InterVariable wght=475` (`subtle`, no darken): `1.054x` ink at 14px (`l` stem `1.46px`).
+    - `InterVariable wght=500` (`medium`, no darken): `1.098x` ink at 14px (`E` bar blur `104/255` vs. `128/255` stacked), 15px tab 3-column stems `68.1%` (down from `84.7%`).
+    - `InterVariable wght=550` (`strong`, no darken): `1.186x` ink at 14px.
+  - *Alternative benchmarked (kept in reserve):* normal-target autohinting (`FT_LOAD_FORCE_AUTOHINT` on lifted UI glyphs) cuts 14px omnibox 3-column stems further (`11.1%` vs. `44.4%`, `SolidStem 94.4%`, `E` bar blur `88/255`), at the cost of occasional ±1px horizontal bearing shifts relative to HarfBuzz linear advances (e.g. `=T`).
+- **Headless Brave CDP regression check:** Browser process swapped static `Inter` to `InterVariable.ttf (wght=475/500, nodark)`; renderer web pages across Inter 400/700, Adwaita Sans 400/700, and emoji stayed byte-for-byte identical (`0` diff) to `off`.
