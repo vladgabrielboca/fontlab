@@ -67,8 +67,9 @@ static char fc_env[600];     // "FONTCONFIG_FILE=<path>" when the shim set it, e
 static int use_ft = 0;          // enable FreeType glyph rasterization in all Chromium processes
 static int ft_darken = 0;       // enable autofitter + CFF stem darkening in FreeType
 static int darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
-static int ui_weight_cfg = 0;   // requested browser UI weight (e.g. 500) from conf
+static int ui_weight_cfg = 0;   // requested browser UI weight (e.g. 475/500/550) from conf
 static int ui_weight = 0;       // active in a browser process (no --type=), else 0
+static char ui_var_font_path[512];  // optional variable companion font for static UI families
 static const int UI_STRONG_PARAMS[8] = {500, 500, 1000, 500, 2500, 400, 4000, 0};
 
 static void load_conf(void) {
@@ -76,7 +77,8 @@ static void load_conf(void) {
   use_ft = 0;
   ft_darken = 0;
   ui_weight_cfg = 0;
-  char path[512], line[160], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
+  ui_var_font_path[0] = 0;
+  char path[512], line[640], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
   const char *home = getenv("HOME");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
@@ -92,6 +94,14 @@ static void load_conf(void) {
     sscanf(line, "DARKEN=%31[0-9.]", d);
     sscanf(line, "UI_DARKEN=%31[0-9.]", u);
     sscanf(line, "UI_WEIGHT=%31[0-9]", uw);
+    if (!strncmp(line, "UI_VAR_FONT=", 12)) {
+      const char *v = line + 12;
+      size_t k = strcspn(v, "\r\n");
+      if (k > 0 && k < sizeof ui_var_font_path) {
+        memcpy(ui_var_font_path, v, k);
+        ui_var_font_path[k] = 0;
+      }
+    }
     if (sscanf(line, "DARKEN_PARAMS=%d,%d,%d,%d,%d,%d,%d,%d",
                q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7) == 8 &&
         q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6]) {
@@ -112,7 +122,7 @@ static void load_conf(void) {
   }
   if (*uw) {
     int w = atoi(uw);
-    if (w >= 400 && w <= 900) ui_weight_cfg = w;
+    if (w > 400 && w <= 900) ui_weight_cfg = w;
   } else if (*u && strtod(u, NULL) > 0.0) {
     ui_weight_cfg = 500;
   }
@@ -153,6 +163,9 @@ typedef struct { FT_Fixed xx, xy, yx, yy; } FT_Matrix;
 
 // Offsets inside FT_FaceRec, FT_GlyphSlotRec, FT_Bitmap, FT_MM_Var, FT_Var_Axis (x86-64):
 #define FT_FACE_FLAGS_OFF       16
+#define FT_FACE_STYLE_FLAGS_OFF 24
+#define FT_FACE_NUM_GLYPHS_OFF  32
+#define FT_FACE_FAMILY_OFF      40
 #define FT_FACE_GLYPH_OFF       152
 #define FT_SLOT_ADVANCE_OFF     128
 #define FT_SLOT_FORMAT_OFF      144
@@ -172,9 +185,13 @@ typedef struct { FT_Fixed xx, xy, yx, yy; } FT_Matrix;
 #define FT_AXIS_DEF_OFF         16
 #define FT_AXIS_MAX_OFF         24
 #define FT_AXIS_TAG_OFF         32
+#define FT_SFNT_OS2             2
+#define FT_OS2_WEIGHT_OFF       4
 
 #define FT_GLYPH_FORMAT_OUTLINE 0x6f75746cu
 #define FT_FACE_FLAG_MM         0x100L
+#define FT_STYLE_FLAG_ITALIC    0x1L
+#define FT_STYLE_FLAG_BOLD      0x2L
 #define FT_LOAD_DEFAULT         0x0
 #define FT_LOAD_NO_HINTING      0x2
 #define FT_LOAD_NO_BITMAP       0x8
@@ -194,30 +211,46 @@ static FT_Error (*pFT_Load_Glyph)(FT_Face, FT_UInt, FT_Int32);
 static FT_Error (*pFT_Render_Glyph)(FT_GlyphSlot, int);
 static FT_Error (*pFT_Property_Set)(FT_Library, const char *, const char *, const void *);
 static FT_Error (*pFT_Outline_Embolden)(void *, FT_Pos);
+static FT_Error (*pFT_Outline_EmboldenXY)(void *, FT_Pos, FT_Pos);
+static void *   (*pFT_Get_Sfnt_Table)(FT_Face, int);
 static FT_Error (*pFT_Set_Var_Blend_Coords)(FT_Face, FT_UInt, FT_Fixed *);
 static FT_Error (*pFT_Get_MM_Var)(FT_Face, void **);
 static FT_Error (*pFT_Done_MM_Var)(FT_Library, void *);
 
 static int ft_ready = 0;
+static int shim_debug = 0;
 static pthread_mutex_t ft_lock = PTHREAD_MUTEX_INITIALIZER;
 static FT_Library ft_lib = NULL;
+static FT_Library ft_lib_ui = NULL;     // strong_small library for static browser UI fallback faces
+static FT_Library ft_lib_nodark = NULL; // no-darkening library for weight-lifted variable UI faces
+static const uint8_t *ui_var_data = NULL;
+static size_t ui_var_len = 0;
+static FT_Long ui_var_num_glyphs = 0;
+static char ui_var_family[64] = "";
 
 #define MAX_VAR_AXES 16
 #define FACE_CACHE_N 48
+
+typedef struct {
+  FT_Face face;
+  int cur_ncoords;        // last coords applied via FT_Set_Var_Blend_Coordinates
+  int16_t cur_coords[MAX_VAR_AXES];
+} VarFace;
 
 typedef struct {
   const uint8_t *data;
   size_t len;
   uint32_t ttc;
   uint64_t hash;
-  FT_Face face;
+  FT_Library lib;         // FT_Library owning primary.face (for FT_Done_MM_Var)
+  VarFace primary;
+  VarFace nodark;         // optional un-darkened copy for lifted native variable UI faces
   uint64_t lru;
   int has_mm;
+  int ui_static_embolden; // static Regular browser UI face without a variable companion
   int naxis;              // number of variation axes on this face (0 if unknown / > MAX_VAR_AXES)
   int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
   int16_t wght_ui_coord;  // normalized F2Dot14 coord for ui_weight on this face
-  int cur_ncoords;        // last coords applied via FT_Set_Var_Blend_Coordinates
-  int16_t cur_coords[MAX_VAR_AXES];
 } FaceEntry;
 
 static FaceEntry face_cache[FACE_CACHE_N];
@@ -254,6 +287,66 @@ static uint64_t font_fingerprint(const uint8_t *data, size_t len) {
   return h;
 }
 
+static void configure_ft_library(FT_Library lib, int want_dark, const int *params) {
+  if (!pFT_Property_Set || !lib) return;
+  FT_Bool no_dark = want_dark ? 0 : 1;
+  pFT_Property_Set(lib, "autofitter", "no-stem-darkening", &no_dark);
+  pFT_Property_Set(lib, "cff",        "no-stem-darkening", &no_dark);
+  pFT_Property_Set(lib, "type1",      "no-stem-darkening", &no_dark);
+  pFT_Property_Set(lib, "t1cid",      "no-stem-darkening", &no_dark);
+  if (want_dark && params)
+    pFT_Property_Set(lib, "autofitter", "darkening-parameters", params);
+}
+
+static void load_ui_var_font(void) {
+  if (ui_weight <= 0 || !ui_var_font_path[0] || !ft_lib) return;
+  int fd = open(ui_var_font_path, O_RDONLY);
+  if (fd < 0) return;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 128 || st.st_size > 32 * 1024 * 1024) {
+    close(fd);
+    return;
+  }
+  size_t len = (size_t)st.st_size;
+  void *buf = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (buf == MAP_FAILED) return;
+  if (!is_font_magic((const uint8_t *)buf)) {
+    munmap(buf, len);
+    return;
+  }
+  FT_Face probe = NULL;
+  if (pFT_New_Memory_Face(ft_lib, (const FT_Byte *)buf, (FT_Long)len, 0, &probe) != 0 || !probe) {
+    munmap(buf, len);
+    return;
+  }
+  FT_Long fflags = 0, ng = 0;
+  const char *fam = NULL;
+  memcpy(&fflags, probe + FT_FACE_FLAGS_OFF, sizeof fflags);
+  memcpy(&ng,     probe + FT_FACE_NUM_GLYPHS_OFF, sizeof ng);
+  memcpy(&fam,    probe + FT_FACE_FAMILY_OFF, sizeof fam);
+  int ok = (fflags & FT_FACE_FLAG_MM) && ng > 0 && fam && *fam;
+  if (ok) {
+    size_t flen = strlen(fam);
+    if (flen > 9 && !strcmp(fam + flen - 9, " Variable")) flen -= 9;
+    if (flen > 0 && flen < sizeof ui_var_family) {
+      memcpy(ui_var_family, fam, flen);
+      ui_var_family[flen] = 0;
+      ui_var_data = (const uint8_t *)buf;
+      ui_var_len = len;
+      ui_var_num_glyphs = ng;
+      if (shim_debug) {
+        fprintf(stderr, "[fontlab-shim] loaded UI_VAR_FONT family=%s glyphs=%ld\n",
+                ui_var_family, (long)ui_var_num_glyphs);
+      }
+    } else {
+      ok = 0;
+    }
+  }
+  pFT_Done_Face(probe);
+  if (!ok) munmap(buf, len);
+}
+
 static void init_freetype(void) {
   if (ft_ready) return;
   void *h = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
@@ -267,6 +360,8 @@ static void init_freetype(void) {
   pFT_Render_Glyph         = dlsym(h, "FT_Render_Glyph");
   pFT_Property_Set         = dlsym(h, "FT_Property_Set");
   pFT_Outline_Embolden     = dlsym(h, "FT_Outline_Embolden");
+  pFT_Outline_EmboldenXY   = dlsym(h, "FT_Outline_EmboldenXY");
+  pFT_Get_Sfnt_Table       = dlsym(h, "FT_Get_Sfnt_Table");
   pFT_Set_Var_Blend_Coords = dlsym(h, "FT_Set_Var_Blend_Coordinates");
   pFT_Get_MM_Var           = dlsym(h, "FT_Get_MM_Var");
   pFT_Done_MM_Var          = dlsym(h, "FT_Done_MM_Var");
@@ -276,18 +371,19 @@ static void init_freetype(void) {
   // FT_Init_FreeType parses FREETYPE_PROPERTIES from the environment (so properties like
   // truetype:interpreter-version=35 are inherited automatically).
   if (pFT_Init_FreeType(&ft_lib) != 0 || !ft_lib) return;
-  if (pFT_Property_Set) {
-    int want_dark = ft_darken || (ui_weight > 0);
-    FT_Bool no_dark = want_dark ? 0 : 1;
-    pFT_Property_Set(ft_lib, "autofitter", "no-stem-darkening", &no_dark);
-    pFT_Property_Set(ft_lib, "cff",        "no-stem-darkening", &no_dark);
-    pFT_Property_Set(ft_lib, "type1",      "no-stem-darkening", &no_dark);
-    pFT_Property_Set(ft_lib, "t1cid",      "no-stem-darkening", &no_dark);
-    if (want_dark) {
-      const int *params = (!ft_darken && ui_weight > 0) ? UI_STRONG_PARAMS : darken_params;
-      pFT_Property_Set(ft_lib, "autofitter", "darkening-parameters", params);
-    }
+  // ft_lib strictly follows chromium_darkening (ft_darken / darken_params).
+  configure_ft_library(ft_lib, ft_darken, darken_params);
+  if (ui_weight > 0) {
+    // Dedicated strong_small library for static Regular browser UI fallback faces only.
+    if (pFT_Init_FreeType(&ft_lib_ui) == 0 && ft_lib_ui)
+      configure_ft_library(ft_lib_ui, 1, UI_STRONG_PARAMS);
+    // Dedicated un-darkened library for weight-lifted variable UI faces so autofitter
+    // stem darkening is never stacked on top of the optical wght lift. (When ft_darken
+    // is 0, ft_lib already has no-stem-darkening=1.)
+    if (ft_darken && pFT_Init_FreeType(&ft_lib_nodark) == 0 && ft_lib_nodark)
+      configure_ft_library(ft_lib_nodark, 0, NULL);
   }
+  load_ui_var_font();
   ft_ready = 1;
 }
 
@@ -297,12 +393,12 @@ static void inspect_face_mm_locked(FaceEntry *e) {
   e->wght_idx = -1;
   e->wght_ui_coord = 0;
   FT_Long flags;
-  memcpy(&flags, e->face + FT_FACE_FLAGS_OFF, sizeof flags);
+  memcpy(&flags, e->primary.face + FT_FACE_FLAGS_OFF, sizeof flags);
   if (!(flags & FT_FACE_FLAG_MM)) return;
   e->has_mm = 1;
   if (!pFT_Get_MM_Var || !pFT_Done_MM_Var) return;
   void *mm = NULL;
-  if (pFT_Get_MM_Var(e->face, &mm) != 0 || !mm) return;
+  if (pFT_Get_MM_Var(e->primary.face, &mm) != 0 || !mm) return;
   FT_UInt naxis;
   uint8_t *axes;
   memcpy(&naxis, (uint8_t *)mm + FT_MM_NUM_AXIS_OFF, sizeof naxis);
@@ -335,7 +431,7 @@ static void inspect_face_mm_locked(FaceEntry *e) {
       }
     }
   }
-  pFT_Done_MM_Var(ft_lib, mm);
+  pFT_Done_MM_Var(e->lib, mm);
 }
 
 static FaceEntry *get_face_locked(const uint8_t *data, size_t len, uint32_t ttc) {
@@ -344,41 +440,101 @@ static FaceEntry *get_face_locked(const uint8_t *data, size_t len, uint32_t ttc)
   uint64_t oldest_lru = UINT64_MAX;
   for (int i = 0; i < FACE_CACHE_N; i++) {
     FaceEntry *e = &face_cache[i];
-    if (e->face && e->data == data && e->len == len && e->ttc == ttc && e->hash == hash) {
+    if (e->primary.face && e->data == data && e->len == len && e->ttc == ttc && e->hash == hash) {
       e->lru = ++face_lru_tick;
       return e;
     }
-    if (!e->face && free_idx < 0) free_idx = i;
-    if (e->face && e->lru < oldest_lru) {
+    if (!e->primary.face && free_idx < 0) free_idx = i;
+    if (e->primary.face && e->lru < oldest_lru) {
       oldest_lru = e->lru;
       oldest_idx = i;
     }
   }
   int slot = free_idx >= 0 ? free_idx : oldest_idx;
   FaceEntry *e = &face_cache[slot];
-  if (e->face) {
+  if (e->primary.face) {
     // FT_New_Memory_Face uses a memory stream with close=NULL, so FT_Done_Face never
     // reads stream->base even if the original SkData was already unmapped.
-    pFT_Done_Face(e->face);
+    pFT_Done_Face(e->primary.face);
+    if (e->nodark.face) pFT_Done_Face(e->nodark.face);
     memset(e, 0, sizeof *e);
   }
+  FT_Library flib = ft_lib;
   FT_Face f = NULL;
-  if (pFT_New_Memory_Face(ft_lib, data, (FT_Long)len, (FT_Long)ttc, &f) != 0 || !f)
+  if (pFT_New_Memory_Face(flib, data, (FT_Long)len, (FT_Long)ttc, &f) != 0 || !f)
     return NULL;
+  int static_embolden = 0, swapped = 0;
+  if (ui_weight > 0) {
+    FT_Long fflags = 0, sflags = 0, ng = 0;
+    const char *fam = NULL;
+    memcpy(&fflags, f + FT_FACE_FLAGS_OFF, sizeof fflags);
+    memcpy(&sflags, f + FT_FACE_STYLE_FLAGS_OFF, sizeof sflags);
+    memcpy(&ng,     f + FT_FACE_NUM_GLYPHS_OFF, sizeof ng);
+    memcpy(&fam,    f + FT_FACE_FAMILY_OFF, sizeof fam);
+    if (!(fflags & FT_FACE_FLAG_MM)) {
+      int is_regular = !(sflags & FT_STYLE_FLAG_BOLD);
+      if (is_regular && pFT_Get_Sfnt_Table) {
+        const uint8_t *os2 = (const uint8_t *)pFT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+        if (os2) {
+          uint16_t wclass = 0;
+          memcpy(&wclass, os2 + FT_OS2_WEIGHT_OFF, 2);
+          if (wclass < 350 || wclass > 450) is_regular = 0;
+        }
+      }
+      if (is_regular) {
+        if (!(sflags & FT_STYLE_FLAG_ITALIC) && ui_var_data && ng == ui_var_num_glyphs &&
+            fam && !strcmp(fam, ui_var_family)) {
+          FT_Library vlib = ft_lib_nodark ? ft_lib_nodark : ft_lib;
+          FT_Face vf = NULL;
+          if (pFT_New_Memory_Face(vlib, ui_var_data, (FT_Long)ui_var_len, 0, &vf) == 0 && vf) {
+            pFT_Done_Face(f);
+            f = vf;
+            flib = vlib;
+            swapped = 1;
+            if (shim_debug) {
+              fprintf(stderr, "[fontlab-shim] browser UI static %s -> UI_VAR_FONT (wght=%d, nodark)\n",
+                      ui_var_family, ui_weight);
+            }
+          }
+        }
+        if (!swapped) {
+          static_embolden = 1;
+          if (ft_lib_ui) {
+            FT_Face uf = NULL;
+            if (pFT_New_Memory_Face(ft_lib_ui, data, (FT_Long)len, (FT_Long)ttc, &uf) == 0 && uf) {
+              pFT_Done_Face(f);
+              f = uf;
+              flib = ft_lib_ui;
+            }
+          }
+        }
+      }
+    }
+  }
   e->data = data;
   e->len = len;
   e->ttc = ttc;
   e->hash = hash;
-  e->face = f;
+  e->lib = flib;
+  e->primary.face = f;
+  e->primary.cur_ncoords = -1;
+  e->nodark.face = NULL;
+  e->nodark.cur_ncoords = -1;
   e->lru = ++face_lru_tick;
-  e->cur_ncoords = -1;
+  e->ui_static_embolden = static_embolden;
   inspect_face_mm_locked(e);
+  // For native variable UI fonts (e.g. Adwaita Sans), open a companion un-darkened face so
+  // lifted Regular glyphs skip autofitter stem darkening while Bold/Light keep ft_lib.
+  if (!swapped && ui_weight > 0 && ft_lib_nodark && e->has_mm && e->wght_idx >= 0) {
+    FT_Face nd = NULL;
+    if (pFT_New_Memory_Face(ft_lib_nodark, data, (FT_Long)len, (FT_Long)ttc, &nd) == 0 && nd)
+      e->nodark.face = nd;
+  }
   return e;
 }
 
 static size_t ctx_bref_off = 0xb8;
 static size_t ctx_ncoords_off = 0xc0;
-static int shim_debug = 0;
 
 // Read skrifa::instance::Location inside BridgeNormalizedCoords (ctx + ctx_ncoords_off).
 // Inline storage (<= 8 axes): tag=0 at +0, len at +8, i16[8] at +16.
@@ -409,20 +565,23 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
   return (int)len;
 }
 
-static void apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
-  if (!e->has_mm || !pFT_Set_Var_Blend_Coords) return;
+static FT_Face apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
+  if (!e->has_mm || !pFT_Set_Var_Blend_Coords) return e->primary.face;
   int16_t coords[MAX_VAR_AXES];
   memset(coords, 0, sizeof coords);
   int n = read_norm_coords(ctx, coords);
+  int lifted = 0;
   // In a browser's own UI process with ui_weight set (e.g. 500), lift Regular variable
-  // UI fonts (wght near 0) to Medium weight while leaving Bold/Light instances untouched.
+  // UI fonts (wght near 0) to ui_weight while leaving Bold/Light instances untouched.
   if (ui_weight > 0 && e->wght_idx >= 0 && e->wght_idx < MAX_VAR_AXES) {
     int cur = (e->wght_idx < n) ? coords[e->wght_idx] : 0;
     if (cur > -1024 && cur < 1024) {
       if (n <= e->wght_idx) n = e->wght_idx + 1;
       coords[e->wght_idx] = e->wght_ui_coord;
+      lifted = 1;
     }
   }
+  VarFace *vf = (lifted && e->nodark.face) ? &e->nodark : &e->primary;
   // Always pass explicit coordinates for every axis of the face (padding with 0s)
   // rather than calling FT_Set_Var_Blend_Coordinates(face, 0, NULL) or passing fewer
   // coords than naxis. In FreeType's tt_set_mm_blend, (0, NULL) clears face->doblend
@@ -435,19 +594,20 @@ static void apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
   int all_zero = 1;
   for (int i = 0; i < count; i++)
     if (coords[i] != 0) { all_zero = 0; break; }
-  if (e->cur_ncoords < 0 && all_zero) {
-    e->cur_ncoords = count;
-    memset(e->cur_coords, 0, (size_t)count * sizeof(int16_t));
-    return;
+  if (vf->cur_ncoords < 0 && all_zero) {
+    vf->cur_ncoords = count;
+    memset(vf->cur_coords, 0, (size_t)count * sizeof(int16_t));
+    return vf->face;
   }
-  if (count == e->cur_ncoords && !memcmp(coords, e->cur_coords, (size_t)count * sizeof(int16_t)))
-    return;
+  if (count == vf->cur_ncoords && !memcmp(coords, vf->cur_coords, (size_t)count * sizeof(int16_t)))
+    return vf->face;
   FT_Fixed fixed[MAX_VAR_AXES];
   for (int i = 0; i < count; i++) fixed[i] = ((FT_Fixed)coords[i]) << 2;   // F2Dot14 -> 16.16
-  if (pFT_Set_Var_Blend_Coords(e->face, (FT_UInt)count, fixed) == 0) {
-    e->cur_ncoords = count;
-    memcpy(e->cur_coords, coords, (size_t)count * sizeof(int16_t));
+  if (pFT_Set_Var_Blend_Coords(vf->face, (FT_UInt)count, fixed) == 0) {
+    vf->cur_ncoords = count;
+    memcpy(vf->cur_coords, coords, (size_t)count * sizeof(int16_t));
   }
+  return vf->face;
 }
 
 // ---- Locating SkFontationsScalerContext via SkScalerContext's LCD table ----
@@ -524,7 +684,7 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
 
   FaceEntry *fe = get_face_locked(fdata, flen, ttc);
   if (!fe) return 0;
-  apply_var_coords_locked(fe, ctx);
+  FT_Face face = apply_var_coords_locked(fe, ctx);
 
   uint32_t packed;
   memcpy(&packed, glyph + 0x2c, 4);
@@ -541,14 +701,14 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
 
   FT_F26Dot6 cw = (FT_F26Dot6)(sx * 64.0 + 0.5);
   FT_F26Dot6 ch = (FT_F26Dot6)(sy * 64.0 + 0.5);
-  if (pFT_Set_Char_Size(fe->face, cw, ch, 0, 0) != 0) return 0;
+  if (pFT_Set_Char_Size(face, cw, ch, 0, 0) != 0) return 0;
 
   FT_Matrix mat = { 0x10000L, (FT_Fixed)(-pre_skx * 65536.0), 0, 0x10000L };
   FT_Vector delta = { (FT_Pos)(subx * 16), (FT_Pos)(-suby * 16) };
-  pFT_Set_Transform(fe->face, pre_skx != 0.0f ? &mat : NULL, &delta);
+  pFT_Set_Transform(face, pre_skx != 0.0f ? &mat : NULL, &delta);
 
-  if (pFT_Load_Glyph(fe->face, gid, lflags) != 0) return 0;
-  FT_GlyphSlot slot = *(FT_GlyphSlot *)(fe->face + FT_FACE_GLYPH_OFF);
+  if (pFT_Load_Glyph(face, gid, lflags) != 0) return 0;
+  FT_GlyphSlot slot = *(FT_GlyphSlot *)(face + FT_FACE_GLYPH_OFF);
   if (!slot) return 0;
   uint32_t gfmt;
   memcpy(&gfmt, slot + FT_SLOT_FORMAT_OFF, 4);
@@ -557,6 +717,13 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   if ((flags & 0x0008) && pFT_Outline_Embolden) {   // kEmbolden_Flag (synthetic bold)
     FT_Pos strength = (FT_Pos)(sy * 64.0 / 24.0);
     pFT_Outline_Embolden(slot + FT_SLOT_OUTLINE_OFF, strength);
+  } else if (fe->ui_static_embolden && ui_weight > 400 && pFT_Outline_EmboldenXY) {
+    // Gentle X-only emboldening on static Regular browser UI fonts (ystr = 0 keeps
+    // vertical hinting grid-snapped so horizontal bars stay crisp).
+    FT_Pos xstr = (FT_Pos)(((double)(ui_weight - 400) / 100.0) * sx + 0.5);
+    if (xstr < 4) xstr = 4;
+    if (xstr > 28) xstr = 28;
+    pFT_Outline_EmboldenXY(slot + FT_SLOT_OUTLINE_OFF, xstr, 0);
   }
   if (pFT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) return 0;
 

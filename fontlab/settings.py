@@ -23,8 +23,9 @@ DARKEN_CURVES = {
     "strong_small": (500, 500, 1000, 500, 2500, 400, 4000, 0),   # FreeType max 500 at small sizes
 }
 # browser_ui_darkening: in a browser's own process only (tabs, address bar, menus), lift
-# Regular variable UI fonts to Medium weight (wght=500) or use strong_small on static fonts.
-UI_WEIGHT = {"off": None, "medium": "500"}
+# Regular variable UI fonts (and Inter via its variable source) to a heavier weight, or
+# apply strong_small + gentle X-only emboldening on other static UI fonts.
+UI_WEIGHT = {"off": None, "subtle": "475", "medium": "500", "strong": "550"}
 
 
 @dataclass(frozen=True)
@@ -104,8 +105,9 @@ SETTINGS: tuple[Setting, ...] = (
             "Chromium browsers and Electron apps; restart the app", needs=("shim",)),
     Setting("browser_ui_darkening", "Chromium", "Browser UI darkening", tuple(UI_WEIGHT), "off",
             "Make a browser's own UI text (tabs, address bar, menus) heavier without affecting web "
-            "pages or Electron apps. medium: uses true wght=500 on variable UI fonts (Adwaita Sans) "
-            "and strong_small FreeType darkening on static UI fonts.",
+            "pages or Electron apps. subtle (475), medium (500), strong (550): uses true optical "
+            "weight (without stacking stem darkening) on variable UI fonts and Inter, and "
+            "strong_small + X-only emboldening on other static UI fonts.",
             "Chromium browsers (not Electron apps); restart the browser", needs=("shim",)),
     # System: needs sudo and a new login.
     Setting("freetype_darkening", "System", "FreeType stem darkening",

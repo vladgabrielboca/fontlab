@@ -56,3 +56,30 @@ Append new runs below with:
 2. Settings compared against this baseline (and stock if relevant).
 3. Pixel metrics (`relL1`, linear ink ratio, partial/solid pixel share) plus visual notes at 1x and 3x.
 4. Any new dead ends added to the "Ruled out" table above.
+
+## Browser UI darkening on static Inter + `chromium_darkening` (2026-12-07)
+
+- **Setup:** Brave Origin `158.1.100.62`, `libfreetype.so.6` (`hintslight`), `web_fonts=inter` (`Inter-Regular.ttf`, static), `chromium_darkening=freetype`, `gamma=1.0`, `contrast=0.0`, 109 PPI (`scale=1`), tabs (12px) and omnibox (14px).
+- **Root cause found:** With `web_fonts=inter` + `chromium_darkening=freetype`, `browser_ui_darkening=medium` was previously a complete no-op: `Inter-Regular.ttf` is static (`FT_FACE_FLAG_MM == 0`), and `init_freetype()` only applied `UI_STRONG_PARAMS` when `!ft_darken`.
+- **FreeType glyph measurements (`Inter-Regular` + `freetype` = `1.000x` baseline):**
+  - `Inter-Regular` + `strong_small`: `1.062x` ink (`solid 0.193 / partial 0.807`) at 12px; `1.055x` (`0.198 / 0.802`) at 14px.
+  - `Inter-Regular` + `strong_small` + X-only `FT_Outline_EmboldenXY(12..16, 0)`: `1.172–1.208x` (`0.221–0.232 / 0.779–0.768`) at 12px; `1.149–1.180x` (`0.217–0.253 / 0.783–0.747`) at 14px.
+  - `InterVariable.ttf` (`opsz=14`, `0` GID mismatches across all 2,852 cmap codepoints, `num_glyphs=2937` identical to `Inter-Regular.ttf`) + `freetype`:
+    - `subtle` (`wght=450`): `1.082x` (`0.199 / 0.801`) at 12px; `1.085x` (`0.277 / 0.723`) at 14px.
+    - `medium` (`wght=500`): `1.160x` (`0.225 / 0.775`) at 12px; `1.165x` (`0.279 / 0.721`) at 14px.
+- **Headless Brave CDP regression check (`off` vs `subtle`/`medium`/`strong`/`static_fb`):**
+  - Browser process loaded `UI_VAR_FONT` (`family=Inter glyphs=2937`) and swapped static `Inter` to `InterVariable.ttf` at `wght=450/500/550` (confirmed via `FONTLAB_SHIM_DEBUG=1`).
+  - Renderer process (`pid=1`) never loaded `UI_VAR_FONT`, and web page screenshots across dark/light/bold/emoji had `max pixel diff = 0` against `off` for all 4 modes.
+
+## Browser UI double-darkening fix (2026-12-08)
+
+- **Setup:** Live Brave Origin `158.1.100.62` (109 PPI `scale=1`, `web_fonts=inter`, `chromium_darkening=freetype`, `browser_ui_darkening=medium`, `gamma=1.0`, `contrast=0.0`, `hintslight`), omnibox (`14px`, `subx=0`, white `#ffffff` + gray `#a1a1a1` on `#000000`) and tabs (`15px`, `subx=0..3`, `#ffffff` on `#1a1a1a` and `#5b5b5b` on `#000000`).
+- **Root cause found:** Weight-lifted variable UI faces (`InterVariable.ttf` and native `Adwaita Sans`) were opened on `ft_lib` with `autofitter:no-stem-darkening=0` still active (or `UI_STRONG_PARAMS` when `chromium_darkening=off`). Stacking X+Y stem darkening on top of `wght=500` pushed 14px stems to `1.66–1.73px` (`E` horizontal bar blur `128/255`) and 15px tab stems to `1.77px` (`84.7%` 3-column stems), making dimmed gray UI text look fuzzy.
+- **Fix applied (`ft_lib_nodark` + `UI_WEIGHT` `475/500/550`):**
+  - `ft_lib` strictly follows `ft_darken`/`darken_params`; `ft_lib_ui` (`strong_small`) applies only to static Regular UI fallback faces; weight-lifted variable UI faces use `ft_lib_nodark` (`no-stem-darkening=1`, with a companion `nodark` `FT_Face` on `FaceEntry` so native variable UI fonts keep `ft_lib` for Bold/Light).
+  - Metrics vs. `Inter-Regular + freetype` (`1.000x` baseline):
+    - `InterVariable wght=475` (`subtle`, no darken): `1.054x` ink at 14px (`l` stem `1.46px`).
+    - `InterVariable wght=500` (`medium`, no darken): `1.098x` ink at 14px (`E` bar blur `104/255` vs. `128/255` stacked), 15px tab 3-column stems `68.1%` (down from `84.7%`).
+    - `InterVariable wght=550` (`strong`, no darken): `1.186x` ink at 14px.
+  - *Alternative benchmarked (kept in reserve):* normal-target autohinting (`FT_LOAD_FORCE_AUTOHINT` on lifted UI glyphs) cuts 14px omnibox 3-column stems further (`11.1%` vs. `44.4%`, `SolidStem 94.4%`, `E` bar blur `88/255`), at the cost of occasional ±1px horizontal bearing shifts relative to HarfBuzz linear advances (e.g. `=T`).
+- **Headless Brave CDP regression check:** Browser process swapped static `Inter` to `InterVariable.ttf (wght=475/500, nodark)`; renderer web pages across Inter 400/700, Adwaita Sans 400/700, and emoji stayed byte-for-byte identical (`0` diff) to `off`.

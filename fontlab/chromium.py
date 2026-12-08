@@ -37,7 +37,7 @@ import subprocess
 from html import escape
 from pathlib import Path
 
-from . import desktop, fontconfig, paths
+from . import desktop, fontconfig, packages, paths
 from .fsutil import remove, replace_block, write_if_changed
 from .settings import BY_KEY, DARKEN_CURVES, UI_WEIGHT, WEB_FONTS
 from .state import State
@@ -83,11 +83,24 @@ def darkening_curve(state: State) -> tuple[int, ...] | None:
     return DARKEN_CURVES[choice]
 
 
+def ui_var_font(state: State) -> Path | None:
+    """Variable font companion for static web_fonts families (e.g. Inter) used in the
+    browser UI so UI_WEIGHT can render true optical weights instead of synthetic fallback."""
+    wf = WEB_FONTS[state["web_fonts"]]
+    if not wf.package:
+        return None
+    pkg = packages.BY_ID.get(wf.package)
+    if not pkg or not pkg.VARIABLE:
+        return None
+    var = pkg.root / "variable" / pkg.VARIABLE[0]
+    return var if var.exists() else None
+
+
 def text_conf(state: State) -> str | None:
     """None when contrast and gamma are at Chromium's own defaults and darkening is off:
     nothing to add. FREETYPE=1 also keeps the shim in LD_PRELOAD for Chromium's child
-    processes, which each hook their own Skia (chromium/text-shim.c). UI_WEIGHT is read by
-    a browser's own process only."""
+    processes, which each hook their own Skia (chromium/text-shim.c). UI_WEIGHT and
+    UI_VAR_FONT are read by a browser's own process only."""
     curve = darkening_curve(state)
     ui = UI_WEIGHT[state["browser_ui_darkening"]]
     if (state["contrast"] == BY_KEY["contrast"].default and state["gamma"] == BY_KEY["gamma"].default
@@ -98,6 +111,9 @@ def text_conf(state: State) -> str | None:
         lines += ["FREETYPE=1", "DARKEN_PARAMS=" + ",".join(map(str, curve))]
     if ui is not None:
         lines.append(f"UI_WEIGHT={ui}")
+        var = ui_var_font(state)
+        if var is not None:
+            lines.append(f"UI_VAR_FONT={var}")
     return "\n".join(lines) + "\n"
 
 
