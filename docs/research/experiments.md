@@ -56,3 +56,17 @@ Append new runs below with:
 2. Settings compared against this baseline (and stock if relevant).
 3. Pixel metrics (`relL1`, linear ink ratio, partial/solid pixel share) plus visual notes at 1x and 3x.
 4. Any new dead ends added to the "Ruled out" table above.
+
+## Browser UI darkening on static Inter + `chromium_darkening` (2026-12-07)
+
+- **Setup:** Brave Origin `158.1.100.62`, `libfreetype.so.6` (`hintslight`), `web_fonts=inter` (`Inter-Regular.ttf`, static), `chromium_darkening=freetype`, `gamma=1.0`, `contrast=0.0`, 109 PPI (`scale=1`), tabs (12px) and omnibox (14px).
+- **Root cause found:** With `web_fonts=inter` + `chromium_darkening=freetype`, `browser_ui_darkening=medium` was previously a complete no-op: `Inter-Regular.ttf` is static (`FT_FACE_FLAG_MM == 0`), and `init_freetype()` only applied `UI_STRONG_PARAMS` when `!ft_darken`.
+- **FreeType glyph measurements (`Inter-Regular` + `freetype` = `1.000x` baseline):**
+  - `Inter-Regular` + `strong_small`: `1.062x` ink (`solid 0.193 / partial 0.807`) at 12px; `1.055x` (`0.198 / 0.802`) at 14px.
+  - `Inter-Regular` + `strong_small` + X-only `FT_Outline_EmboldenXY(12..16, 0)`: `1.172–1.208x` (`0.221–0.232 / 0.779–0.768`) at 12px; `1.149–1.180x` (`0.217–0.253 / 0.783–0.747`) at 14px.
+  - `InterVariable.ttf` (`opsz=14`, `0` GID mismatches across all 2,852 cmap codepoints, `num_glyphs=2937` identical to `Inter-Regular.ttf`) + `freetype`:
+    - `subtle` (`wght=450`): `1.082x` (`0.199 / 0.801`) at 12px; `1.085x` (`0.277 / 0.723`) at 14px.
+    - `medium` (`wght=500`): `1.160x` (`0.225 / 0.775`) at 12px; `1.165x` (`0.279 / 0.721`) at 14px.
+- **Headless Brave CDP regression check (`off` vs `subtle`/`medium`/`strong`/`static_fb`):**
+  - Browser process loaded `UI_VAR_FONT` (`family=Inter glyphs=2937`) and swapped static `Inter` to `InterVariable.ttf` at `wght=450/500/550` (confirmed via `FONTLAB_SHIM_DEBUG=1`).
+  - Renderer process (`pid=1`) never loaded `UI_VAR_FONT`, and web page screenshots across dark/light/bold/emoji had `max pixel diff = 0` against `off` for all 4 modes.

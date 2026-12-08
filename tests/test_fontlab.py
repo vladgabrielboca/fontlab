@@ -584,11 +584,28 @@ class ChromiumDefaultsTest(TempHome):
                       chromium.text_conf(dict(DEFAULTS, chromium_darkening="strong_small", gamma="1.0")))
 
     def test_browser_ui_darkening_alone_writes_the_conf(self) -> None:
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, browser_ui_darkening="subtle")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=450\n")
         self.assertEqual(chromium.text_conf(dict(DEFAULTS, browser_ui_darkening="medium")),
                          "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=500\n")
+        self.assertEqual(chromium.text_conf(dict(DEFAULTS, browser_ui_darkening="strong")),
+                         "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=550\n")
         self.assertTrue(chromium.text_conf(dict(DEFAULTS, chromium_darkening="lucidglyph",
                                                 browser_ui_darkening="medium")).endswith(
             "DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\nUI_WEIGHT=500\n"))
+
+    def test_browser_ui_darkening_emits_ui_var_font_for_inter(self) -> None:
+        self.fake_package("inter")
+        var = paths.P.sources / "inter" / "variable" / "InterVariable.ttf"
+        conf = chromium.text_conf(dict(DEFAULTS, web_fonts="inter", browser_ui_darkening="subtle"))
+        self.assertIn("UI_WEIGHT=450\n", conf)
+        self.assertIn(f"UI_VAR_FONT={var}\n", conf)
+        # Off never emits UI_VAR_FONT, even when web_fonts="inter" and chromium_darkening is on.
+        off_conf = chromium.text_conf(dict(DEFAULTS, web_fonts="inter", chromium_darkening="freetype"))
+        self.assertNotIn("UI_VAR_FONT=", off_conf)
+        # system web_fonts never emits UI_VAR_FONT.
+        sys_conf = chromium.text_conf(dict(DEFAULTS, web_fonts="system", browser_ui_darkening="medium"))
+        self.assertNotIn("UI_VAR_FONT=", sys_conf)
 
     def test_match_follows_freetype_darkening(self) -> None:
         match = dict(DEFAULTS, chromium_darkening="match")
