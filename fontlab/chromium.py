@@ -33,7 +33,9 @@ import ctypes
 import os
 import re
 import shutil
+import struct
 import subprocess
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
@@ -465,6 +467,259 @@ def probe_app(binary: Path, shim_path: Path | None = None) -> tuple[bool, str]:
     if rc > 0:
         return True, f"hookable, hop {rc}"
     return False, _PROBE_ERRORS.get(rc, f"probe failed ({rc})")
+
+
+_STATUS_STRUCT = struct.Struct("<4sIiBBBBHHHH32s16sQQQQ")
+_STATUS_MAGIC = b"FLST"
+_STATUS_VERSION = 1
+
+
+@dataclass(frozen=True)
+class ShimStatus:
+    pid: int
+    hooked: bool
+    use_ft: bool
+    ft_darken: bool
+    nc_layout: int
+    ui_weight: int
+    bref_off: int
+    ncoords_off: int
+    nc_base: int
+    exe: str
+    role: str
+    ft_glyphs: int
+    skia_fallback: int
+    ui_var_glyphs: int
+    passthrough: int
+    stale_shim: bool = False
+
+
+@dataclass(frozen=True)
+class RunningApp:
+    name: str
+    ok: bool
+    detail: str
+
+
+def default_status_dir() -> Path | None:
+    if override := os.environ.get("FONTLAB_STATUS_DIR"):
+        return Path(override)
+    if xdg := os.environ.get("XDG_RUNTIME_DIR"):
+        return Path(xdg) / "fontlab"
+    return None
+
+
+def _pid_maps_shim(pid_dir: Path) -> tuple[bool, bool]:
+    """Return (has_shim, deleted_shim) by inspecting /proc/<pid>/maps."""
+    try:
+        maps = (pid_dir / "maps").read_text(errors="replace")
+    except OSError:
+        return False, False
+    has_shim = False
+    deleted = False
+    for line in maps.splitlines():
+        if "fontlab-text-shim.so" in line:
+            has_shim = True
+            if "(deleted)" in line:
+                deleted = True
+    return has_shim, deleted
+
+
+_HELPER_EXES = frozenset({"chrome_crashpad_handler", "nacl_helper", "nacl_helper_bootstrap"})
+
+
+def read_status_files(status_dir: Path | None = None, proc_root: Path = Path("/proc")) -> list[ShimStatus]:
+    """Read live ShimStatus telemetry files for currently running processes, pruning dead PIDs."""
+    sdir = status_dir if status_dir is not None else default_status_dir()
+    if not sdir or not sdir.is_dir():
+        return []
+    out: list[ShimStatus] = []
+    ns_zygotes: list[tuple[Path, ShimStatus]] = []
+    for path in sorted(sdir.glob("status-*.bin")):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if len(raw) < _STATUS_STRUCT.size:
+            continue
+        (magic, ver, pid, hooked, use_ft, ft_darken, nc_layout,
+         ui_weight, bref_off, ncoords_off, nc_base,
+         exe_b, role_b, ft_glyphs, skia_fallback, ui_var_glyphs, passthrough) = _STATUS_STRUCT.unpack_from(raw)
+        if magic != _STATUS_MAGIC or ver != _STATUS_VERSION or pid <= 0:
+            continue
+        exe = exe_b.split(b"\0", 1)[0].decode("utf-8", "replace")
+        role = role_b.split(b"\0", 1)[0].decode("utf-8", "replace")
+        if exe in _HELPER_EXES:
+            continue
+        if pid == 1:
+            # Sandboxed zygote running inside a PID namespace (getpid() == 1).
+            # Keep only if a live host process for the same exe is present.
+            ns_zygotes.append((path, ShimStatus(
+                pid=pid, hooked=bool(hooked), use_ft=bool(use_ft), ft_darken=bool(ft_darken),
+                nc_layout=nc_layout, ui_weight=ui_weight, bref_off=bref_off,
+                ncoords_off=ncoords_off, nc_base=nc_base, exe=exe, role=role,
+                ft_glyphs=ft_glyphs, skia_fallback=skia_fallback,
+                ui_var_glyphs=ui_var_glyphs, passthrough=passthrough, stale_shim=False,
+            )))
+            continue
+        pid_dir = proc_root / str(pid)
+        if not pid_dir.is_dir():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        try:
+            real_exe = os.readlink(pid_dir / "exe").removesuffix(" (deleted)")
+            if exe and Path(real_exe).name != exe:
+                continue
+        except OSError:
+            pass
+        _, stale = _pid_maps_shim(pid_dir)
+        out.append(ShimStatus(
+            pid=pid, hooked=bool(hooked), use_ft=bool(use_ft), ft_darken=bool(ft_darken),
+            nc_layout=nc_layout, ui_weight=ui_weight, bref_off=bref_off,
+            ncoords_off=ncoords_off, nc_base=nc_base, exe=exe, role=role,
+            ft_glyphs=ft_glyphs, skia_fallback=skia_fallback,
+            ui_var_glyphs=ui_var_glyphs, passthrough=passthrough, stale_shim=stale,
+        ))
+    live_exes = {s.exe for s in out}
+    for path, st in ns_zygotes:
+        if st.exe in live_exes:
+            out.append(st)
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    return out
+
+
+def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[tuple[str, bool, bool]]:
+    """Find running Chromium/Electron/CEF main processes owned by this user that have no status file."""
+    if not proc_root.is_dir():
+        return []
+    uid = os.getuid()
+    found: dict[str, tuple[bool, bool]] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            exe = Path(os.readlink(entry / "exe").removesuffix(" (deleted)"))
+        except OSError:
+            continue
+        name = exe.name
+        if name in _HELPER_EXES or name in tracked_exes or name in found:
+            continue
+        d = exe.parent
+        if not ((d / "icudtl.dat").exists() or (d / "cef/icudtl.dat").exists()):
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(arg.startswith(b"--type=") for arg in cmdline[1:]):
+            continue
+        found[name] = _pid_maps_shim(entry)
+    return [(name, has_shim, deleted) for name, (has_shim, deleted) in sorted(found.items(), key=lambda x: x[0].lower())]
+
+
+def _format_layout(items: list[ShimStatus]) -> str:
+    for s in items:
+        if s.hooked:
+            kind = "smallvec" if s.nc_layout == 1 else "enum"
+            return f" [{kind}+0x{s.nc_base:x}]"
+    return ""
+
+
+def running_apps(ft_expected: bool = True, ui_expected: bool = False,
+                 status_dir: Path | None = None, proc_root: Path = Path("/proc")) -> list[RunningApp]:
+    """Report whether currently running Chromium/Electron/CEF apps are rendering with FreeType or Skia."""
+    statuses = read_status_files(status_dir=status_dir, proc_root=proc_root)
+    by_exe: dict[str, list[ShimStatus]] = {}
+    for s in statuses:
+        by_exe.setdefault(s.exe or f"pid-{s.pid}", []).append(s)
+
+    results: list[RunningApp] = []
+    for exe in sorted(by_exe, key=str.lower):
+        items = by_exe[exe]
+        stale = any(s.stale_shim for s in items)
+        any_use_ft = any(s.use_ft for s in items)
+        any_ui = any(s.ui_weight > 0 for s in items)
+        hooked_any = any(s.hooked for s in items)
+        total_ft = sum(s.ft_glyphs for s in items)
+        total_fb = sum(s.skia_fallback for s in items)
+        layout = _format_layout(items)
+        stale_note = "; older shim mapped — restart app" if stale else ""
+
+        if not any_use_ft and not any_ui:
+            if ft_expected or ui_expected:
+                results.append(RunningApp(exe, False, f"Skia (Fontations) — started before FreeType was enabled; restart app{stale_note}"))
+            else:
+                results.append(RunningApp(exe, True, f"Skia (Fontations) — FreeType is off{stale_note}"))
+            continue
+
+        if not hooked_any:
+            results.append(RunningApp(exe, False, f"Skia (Fontations) — FreeType hook failed to attach{stale_note}"))
+            continue
+
+        if total_ft == 0 and total_fb > 0:
+            results.append(RunningApp(
+                exe, False,
+                f"Skia (Fontations) fallback — 0 FreeType, {total_fb:,} fallback glyphs (ABI mismatch?){layout}{stale_note}",
+            ))
+            continue
+
+        browser_items = [s for s in items if s.role == "browser"]
+        page_items = [s for s in items if s.role in ("zygote", "renderer")]
+        if browser_items:
+            ui_ft = sum(s.ft_glyphs for s in browser_items)
+            ui_var = sum(s.ui_var_glyphs for s in browser_items)
+            ui_w = max((s.ui_weight for s in browser_items), default=0)
+            page_ft = sum(s.ft_glyphs for s in page_items)
+            parts = []
+            if ui_w > 0:
+                parts.append(f"UI: {ui_ft:,} glyphs (weight {ui_w}: {ui_var:,})")
+            else:
+                parts.append(f"UI: {ui_ft:,} glyphs")
+            if any_use_ft:
+                parts.append(f"pages: {page_ft:,} glyphs")
+            else:
+                parts.append("pages: Skia (web darkening off)")
+            counts = ", ".join(parts)
+        else:
+            counts = f"{total_ft:,} glyphs"
+
+        partial = total_fb >= 10 and total_fb * 20 > max(total_ft, 1)
+        if partial:
+            results.append(RunningApp(
+                exe, False,
+                f"FreeType partial — {counts}, {total_fb:,} Skia fallback{layout}{stale_note}",
+            ))
+        elif total_ft == 0:
+            results.append(RunningApp(
+                exe, not stale,
+                f"FreeType hooked (0 glyphs yet){layout}{stale_note}",
+            ))
+        else:
+            fb_note = f", {total_fb:,} fallback" if total_fb else ""
+            results.append(RunningApp(
+                exe, not stale,
+                f"FreeType active — {counts}{fb_note}{layout}{stale_note}",
+            ))
+
+    for name, has_shim, deleted in _untracked_chromium_procs(set(by_exe), proc_root):
+        if has_shim:
+            reason = "older shim mapped — restart app for live status" if deleted else "older shim loaded — restart app for live status"
+            results.append(RunningApp(name, False, reason))
+        else:
+            ok = not (ft_expected or ui_expected)
+            msg = "Skia (Fontations) — shim not loaded (restart app, or Flatpak/Snap)"
+            results.append(RunningApp(name, ok, msg))
+
+    return sorted(results, key=lambda r: r.name.lower())
 
 
 def remove_all() -> bool:

@@ -1041,6 +1041,91 @@ class AuditFixesTest(TempHome):
         self.assertEqual(out2, "a")
 
 
+class RunningAppsStatusTest(TempHome):
+    def _write_status(self, sdir: Path, proc: Path, pid: int, *, exe: str, role: str,
+                      hooked: int = 1, use_ft: int = 1, ft_darken: int = 1, nc_layout: int = 1,
+                      ui_weight: int = 0, bref_off: int = 0xb8, ncoords_off: int = 0xc0,
+                      nc_base: int = 0x18, ft_glyphs: int = 0, skia_fallback: int = 0,
+                      ui_var_glyphs: int = 0, passthrough: int = 0,
+                      alive: bool = True, maps: str = "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so\n") -> Path:
+        sdir.mkdir(parents=True, exist_ok=True)
+        p = sdir / f"status-{pid}.bin"
+        p.write_bytes(chromium._STATUS_STRUCT.pack(
+            b"FLST", 1, pid, hooked, use_ft, ft_darken, nc_layout,
+            ui_weight, bref_off, ncoords_off, nc_base,
+            exe.encode().ljust(32, b"\0"), role.encode().ljust(16, b"\0"),
+            ft_glyphs, skia_fallback, ui_var_glyphs, passthrough,
+        ))
+        if alive:
+            pdir = proc / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            target = self.home / "opt" / exe / exe
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("")
+            (target.parent / "icudtl.dat").write_text("")
+            exe_link = pdir / "exe"
+            if exe_link.is_symlink() or exe_link.exists():
+                exe_link.unlink()
+            exe_link.symlink_to(target)
+            (pdir / "maps").write_text(maps)
+            (pdir / "cmdline").write_bytes(f"{target}\0".encode())
+        return p
+
+    def test_running_apps_reports_freetype_fallback_and_prunes_dead_pids(self) -> None:
+        sdir = self.home / "status"
+        proc = self.home / "proc"
+        # Brave: browser + zygote active on FreeType
+        self._write_status(sdir, proc, 100, exe="brave", role="browser", ui_weight=550,
+                           ft_glyphs=412, ui_var_glyphs=198)
+        self._write_status(sdir, proc, 101, exe="brave", role="zygote", ft_glyphs=2841)
+        # Vesktop: hooked, but falling back to Skia (ABI mismatch)
+        self._write_status(sdir, proc, 200, exe="vesktop", role="zygote", nc_layout=0, nc_base=0,
+                           ft_glyphs=0, skia_fallback=318)
+        # Dead PID: should be pruned
+        dead = self._write_status(sdir, proc, 999, exe="oldapp", role="browser", alive=False)
+        # Untracked app running without shim
+        pdir = proc / "300"
+        pdir.mkdir(parents=True)
+        spot = self.home / "opt/spotify/spotify"
+        spot.parent.mkdir(parents=True)
+        spot.write_text("")
+        (spot.parent / "icudtl.dat").write_text("")
+        (pdir / "exe").symlink_to(spot)
+        (pdir / "maps").write_text("/usr/lib/libc.so.6\n")
+        (pdir / "cmdline").write_bytes(b"/opt/spotify/spotify\0")
+
+        live = {r.name: r for r in chromium.running_apps(ft_expected=True, ui_expected=True,
+                                                         status_dir=sdir, proc_root=proc)}
+        self.assertFalse(dead.exists())
+        self.assertTrue(live["brave"].ok)
+        self.assertIn("FreeType active", live["brave"].detail)
+        self.assertIn("UI: 412 glyphs (weight 550: 198)", live["brave"].detail)
+        self.assertIn("pages: 2,841 glyphs", live["brave"].detail)
+        self.assertIn("[smallvec+0x18]", live["brave"].detail)
+
+        self.assertFalse(live["vesktop"].ok)
+        self.assertIn("Skia (Fontations) fallback", live["vesktop"].detail)
+        self.assertIn("318 fallback glyphs", live["vesktop"].detail)
+
+        self.assertFalse(live["spotify"].ok)
+        self.assertIn("shim not loaded", live["spotify"].detail)
+
+    def test_running_apps_reports_off_and_stale_shim(self) -> None:
+        sdir = self.home / "status"
+        proc = self.home / "proc"
+        self._write_status(sdir, proc, 110, exe="brave", role="browser", hooked=0, use_ft=0, ft_darken=0)
+        live = chromium.running_apps(ft_expected=False, ui_expected=False, status_dir=sdir, proc_root=proc)
+        self.assertEqual(len(live), 1)
+        self.assertTrue(live[0].ok)
+        self.assertIn("FreeType is off", live[0].detail)
+
+        self._write_status(sdir, proc, 110, exe="brave", role="browser", hooked=1, use_ft=1, ft_glyphs=50,
+                           maps="/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so (deleted)\n")
+        live2 = chromium.running_apps(ft_expected=True, ui_expected=False, status_dir=sdir, proc_root=proc)
+        self.assertFalse(live2[0].ok)
+        self.assertIn("older shim mapped", live2[0].detail)
+
+
 class BrowserTest(unittest.TestCase):
     def pick(self, in_usr_bin: set[str], which: dict[str, str]):
         with mock.patch.object(Path, "exists", lambda p: str(p).startswith("/usr/bin/") and p.name in in_usr_bin), \

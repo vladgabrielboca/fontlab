@@ -27,6 +27,7 @@
 // str = i32 len + bytes, padded to 4.
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
@@ -72,6 +73,95 @@ static int ui_weight = 0;       // active in a browser process (no --type=), els
 static char ui_var_font_path[512];  // optional variable companion font for static UI families
 static const int UI_STRONG_PARAMS[8] = {500, 500, 1000, 500, 2500, 400, 4000, 0};
 
+// Live runtime telemetry mapped MAP_SHARED in $XDG_RUNTIME_DIR/fontlab/status-<pid>.bin
+// during shim_init() (before Chromium's seccomp sandbox starts). After mmap + close(fd),
+// all updates are lock-free atomic memory ops (zero syscalls inside the sandbox).
+// Renderers forked from a zygote inherit the zygote's MAP_SHARED page and aggregate into it.
+#define SHIM_STATUS_MAGIC "FLST"
+#define SHIM_STATUS_VERSION 1
+
+typedef struct {
+  char     magic[4];         // "FLST"
+  uint32_t version;          // SHIM_STATUS_VERSION
+  int32_t  pid;              // host PID that created this file
+  uint8_t  hooked;           // 1 = SkFontationsScalerContext vtable hooked
+  uint8_t  use_ft;           // 1 = FREETYPE=1 active
+  uint8_t  ft_darken;        // 1 = stem darkening enabled
+  uint8_t  nc_layout;        // 0 = enum v1, 1 = smallvec
+  uint16_t ui_weight;        // 0 or active browser UI weight (475/500/550)
+  uint16_t bref_off;         // detected fBridgeFontRef offset on ctx
+  uint16_t ncoords_off;      // detected fBridgeNormalizedCoords offset on ctx
+  uint16_t nc_base;          // detected Location base offset inside BridgeNormalizedCoords
+  char     exe[32];          // basename of /proc/self/exe (e.g. "brave", "vesktop")
+  char     role[16];         // "browser", "main", "zygote", "renderer", "gpu", "utility", ...
+  uint64_t ft_glyphs;        // A8 outline glyphs rasterized by FreeType
+  uint64_t skia_fallback;    // A8 outline glyphs that fell back to Skia/Fontations
+  uint64_t ui_var_glyphs;    // browser UI glyphs lifted via UI_WEIGHT
+  uint64_t passthrough;      // non-A8/COLR/bitmap/stroked glyphs intentionally passed through
+} ShimStatus;
+
+static void copy_field(char *dst, size_t cap, const char *src) {
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, src, n);
+  dst[n] = 0;
+}
+
+static ShimStatus *shim_status = NULL;
+
+static void init_status(const char *exe_base, int argc, char **argv) {
+  if (!exe_base || !strcmp(exe_base, "chrome_crashpad_handler")) return;
+  char dir[512];
+  const char *override = getenv("FONTLAB_STATUS_DIR");
+  if (override && override[0] == '/') {
+    int n = snprintf(dir, sizeof dir, "%s", override);
+    if (n <= 0 || (size_t)n >= sizeof dir) return;
+  } else {
+    if (getenv("FONTLAB_TEXT_CONF")) return;   // isolated test/preview run
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (!xdg || xdg[0] != '/') return;
+    int n = snprintf(dir, sizeof dir, "%s/fontlab", xdg);
+    if (n <= 0 || (size_t)n >= sizeof dir) return;
+  }
+  if (mkdir(dir, 0700) != 0 && errno != EEXIST) return;
+  char path[560];
+  pid_t pid = getpid();
+  int n = (pid == 1)
+      ? snprintf(path, sizeof path, "%s/status-%s-zygote.bin", dir, exe_base)
+      : snprintf(path, sizeof path, "%s/status-%d.bin", dir, (int)pid);
+  if (n <= 0 || (size_t)n >= sizeof path) return;
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  if (ftruncate(fd, (off_t)sizeof(ShimStatus)) != 0) {
+    close(fd);
+    return;
+  }
+  void *p = mmap(NULL, sizeof(ShimStatus), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (p == MAP_FAILED) return;
+  ShimStatus *st = (ShimStatus *)p;
+  memset(st, 0, sizeof *st);
+  memcpy(st->magic, SHIM_STATUS_MAGIC, 4);
+  st->version = SHIM_STATUS_VERSION;
+  st->pid = (int32_t)pid;
+  st->use_ft = (uint8_t)(use_ft ? 1 : 0);
+  st->ft_darken = (uint8_t)(ft_darken ? 1 : 0);
+  st->ui_weight = (uint16_t)ui_weight;
+  copy_field(st->exe, sizeof st->exe, exe_base ? exe_base : "");
+  const char *role = is_browser ? "browser" : "main";
+  if (argv) {
+    for (int i = 1; i < argc && argv[i]; i++) {
+      if (!strncmp(argv[i], "--type=", 7)) {
+        const char *v = argv[i] + 7;
+        role = !strcmp(v, "gpu-process") ? "gpu" : v;
+        break;
+      }
+    }
+  }
+  copy_field(st->role, sizeof st->role, role);
+  shim_status = st;
+}
+
 static int config_path(char *out, size_t cap, const char *rel) {
   const char *xdg = getenv("XDG_CONFIG_HOME");
   if (xdg && xdg[0] == '/')
@@ -90,13 +180,6 @@ static int parse_nonneg_double(const char *s, double *out) {
   if (!(v >= 0.0 && v <= 10.0)) return 0;
   *out = v;
   return 1;
-}
-
-static void copy_field(char *dst, size_t cap, const char *src) {
-  size_t n = strlen(src);
-  if (n >= cap) n = cap - 1;
-  memcpy(dst, src, n);
-  dst[n] = 0;
 }
 
 static void load_conf(void) {
@@ -320,6 +403,7 @@ static struct {
   uint16_t w, h;
   uint8_t *buf;
   size_t cap;
+  int ui_lifted;
   int valid;
 } last_glyph;
 
@@ -715,7 +799,8 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
   return (int)len;
 }
 
-static FT_Face apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
+static FT_Face apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx, int *out_lifted) {
+  if (out_lifted) *out_lifted = 0;
   if (!e->has_mm) return e->primary.face;
   if (!pFT_Set_Var_Blend_Coords || e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return NULL;
   int16_t coords[MAX_VAR_AXES];
@@ -733,6 +818,7 @@ static FT_Face apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx) {
       lifted = 1;
     }
   }
+  if (out_lifted) *out_lifted = lifted;
   VarFace *vf = (lifted && e->nodark.face) ? &e->nodark : &e->primary;
   // Always pass explicit coordinates for every axis of the face (padding with 0s)
   // rather than calling FT_Set_Var_Blend_Coordinates(face, 0, NULL) or passing fewer
@@ -800,11 +886,15 @@ static int extract_font_ref(const uint8_t *ctx, const uint8_t **data_out, size_t
   return 1;
 }
 
+// Returns 1 on FreeType render, -1 on intentional passthrough (non-A8/stroked/rotated/
+// bitmap/huge), or 0 on FreeType/ABI failure (counted as skia_fallback in ShimStatus).
 static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
                                   int *out_left, int *out_top, int *out_w, int *out_h,
                                   float *out_adv_x, int *out_have_adv,
                                   const uint8_t **out_buf, int *out_pitch,
-                                  const uint8_t **out_fdata, size_t *out_flen, uint32_t *out_ttc) {
+                                  const uint8_t **out_fdata, size_t *out_flen, uint32_t *out_ttc,
+                                  int *out_ui_lifted) {
+  if (out_ui_lifted) *out_ui_lifted = 0;
   const uint8_t *rec = ctx + 8;
   float tsz, pre_sx, pre_skx, m00, m01, m10, m11, frame_w;
   memcpy(&tsz,     rec + 4,  4);
@@ -820,14 +910,14 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   memcpy(&flags, rec + 54, 2);
 
   // Only grayscale A8 fill glyphs without path effects, mask filters, or rotations.
-  if (fmt != 1) return 0;
-  if (frame_w >= 0.0f) return 0;
-  if (*(void *const *)(ctx + 0x48) != NULL) return 0;   // fPathEffect
-  if (*(void *const *)(ctx + 0x50) != NULL) return 0;   // fMaskFilter
-  if (m01 != 0.0f || m10 != 0.0f || m00 <= 0.0f || m11 <= 0.0f || pre_sx <= 0.0f) return 0;
+  if (fmt != 1) return -1;
+  if (frame_w >= 0.0f) return -1;
+  if (*(void *const *)(ctx + 0x48) != NULL) return -1;   // fPathEffect
+  if (*(void *const *)(ctx + 0x50) != NULL) return -1;   // fMaskFilter
+  if (m01 != 0.0f || m10 != 0.0f || m00 <= 0.0f || m11 <= 0.0f || pre_sx <= 0.0f) return -1;
   double sx = (double)tsz * (double)pre_sx * (double)m00;
   double sy = (double)tsz * (double)m11;
-  if (!(sx >= 4.0 && sx <= 128.0 && sy >= 4.0 && sy <= 128.0)) return 0;
+  if (!(sx >= 4.0 && sx <= 128.0 && sy >= 4.0 && sy <= 128.0)) return -1;
 
   const uint8_t *fdata;
   size_t flen;
@@ -836,8 +926,11 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
 
   FaceEntry *fe = get_face_locked(fdata, flen, ttc);
   if (!fe) return 0;
-  FT_Face face = apply_var_coords_locked(fe, ctx);
+  int lifted = 0;
+  FT_Face face = apply_var_coords_locked(fe, ctx, &lifted);
   if (!face) return 0;
+  if (out_ui_lifted && (lifted || (!fe->is_icon && fe->ui_static_embolden && ui_weight > 400)))
+    *out_ui_lifted = 1;
 
   uint32_t packed;
   memcpy(&packed, glyph + 0x2c, 4);
@@ -874,7 +967,7 @@ static int ft_render_glyph_locked(const uint8_t *ctx, const uint8_t *glyph,
   if (!slot) return 0;
   uint32_t gfmt;
   memcpy(&gfmt, slot + FT_SLOT_FORMAT_OFF, 4);
-  if (gfmt != FT_GLYPH_FORMAT_OUTLINE) return 0;
+  if (gfmt != FT_GLYPH_FORMAT_OUTLINE) return -1;
 
   if ((flags & 0x0008) && pFT_Outline_Embolden) {   // kEmbolden_Flag (synthetic bold)
     FT_Pos strength = (FT_Pos)(sy * 64.0 / 24.0);
@@ -953,21 +1046,24 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
   uint8_t mask_fmt = mx[0x18];
   uint16_t extra;
   memcpy(&extra, mx + 0x1a, 2);
-  if (extra != 1 || mask_fmt != 1) return;   // PATH + kA8_Format only (leave COLR/bitmap alone)
+  if (extra != 1 || mask_fmt != 1) {   // PATH + kA8_Format only (leave COLR/bitmap alone)
+    if (shim_status) __atomic_fetch_add(&shim_status->passthrough, 1, __ATOMIC_RELAXED);
+    return;
+  }
 
   uint32_t packed;
   memcpy(&packed, (const uint8_t *)glyph + 0x2c, 4);
 
   pthread_mutex_lock(&ft_lock);
-  int l = 0, t = 0, w = 0, h = 0, pitch = 0, have_adv = 0;
+  int l = 0, t = 0, w = 0, h = 0, pitch = 0, have_adv = 0, ui_lifted = 0;
   float adv_x = 0.0f;
   const uint8_t *bm_buf = NULL, *fdata = NULL;
   size_t flen = 0;
   uint32_t ttc = 0;
   int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
                                   &l, &t, &w, &h, &adv_x, &have_adv, &bm_buf, &pitch,
-                                  &fdata, &flen, &ttc);
-  if (ok) {
+                                  &fdata, &flen, &ttc, &ui_lifted);
+  if (ok == 1) {
     size_t bytes = (size_t)w * (size_t)h;
     if (bytes > 0 && bm_buf) {
       if (bytes > last_glyph.cap) {
@@ -987,6 +1083,7 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
         last_glyph.packed = packed;
         last_glyph.w = (uint16_t)w;
         last_glyph.h = (uint16_t)h;
+        last_glyph.ui_lifted = ui_lifted;
         last_glyph.valid = 1;
       } else {
         last_glyph.valid = 0;
@@ -996,7 +1093,13 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
     }
   }
   pthread_mutex_unlock(&ft_lock);
-  if (!ok) return;
+  if (ok != 1) {
+    if (shim_status) {
+      if (ok < 0) __atomic_fetch_add(&shim_status->passthrough, 1, __ATOMIC_RELAXED);
+      else        __atomic_fetch_add(&shim_status->skia_fallback, 1, __ATOMIC_RELAXED);
+    }
+    return;
+  }
 
   if (have_adv && adv_x > 0.0f) memcpy(mx + 0x00, &adv_x, 4);
   float bounds[4] = { (float)l, (float)t, (float)(l + w), (float)(t + h) };
@@ -1028,7 +1131,12 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
         last_glyph.fdata == fdata && last_glyph.flen == flen && last_glyph.ttc == ttc &&
         last_glyph.packed == packed && last_glyph.w == gw && last_glyph.h == gh) {
       copy_mask_with_preblend((uint8_t *)img_buf, gw, last_glyph.buf, gw, gh, gw, (const uint8_t *)ctx);
+      int lifted = last_glyph.ui_lifted;
       last_glyph.valid = 0;
+      if (shim_status) {
+        __atomic_fetch_add(&shim_status->ft_glyphs, 1, __ATOMIC_RELAXED);
+        if (lifted) __atomic_fetch_add(&shim_status->ui_var_glyphs, 1, __ATOMIC_RELAXED);
+      }
       if (shim_debug) {
         static int logged = 0;
         if (!logged) {
@@ -1039,21 +1147,29 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
       pthread_mutex_unlock(&ft_lock);
       return;
     }
-    int l = 0, t = 0, w = 0, h = 0, pitch = 0;
+    int l = 0, t = 0, w = 0, h = 0, pitch = 0, ui_lifted = 0;
     const uint8_t *bm_buf = NULL;
     int ok = ft_render_glyph_locked((const uint8_t *)ctx, (const uint8_t *)glyph,
                                     &l, &t, &w, &h, NULL, NULL, &bm_buf, &pitch,
-                                    NULL, NULL, NULL);
-    if (ok && w == (int)gw && h == (int)gh && bm_buf) {
+                                    NULL, NULL, NULL, &ui_lifted);
+    if (ok == 1 && w == (int)gw && h == (int)gh && bm_buf) {
       copy_mask_with_preblend((uint8_t *)img_buf, gw, bm_buf, gw, gh, pitch, (const uint8_t *)ctx);
+      if (shim_status) {
+        __atomic_fetch_add(&shim_status->ft_glyphs, 1, __ATOMIC_RELAXED);
+        if (ui_lifted) __atomic_fetch_add(&shim_status->ui_var_glyphs, 1, __ATOMIC_RELAXED);
+      }
       pthread_mutex_unlock(&ft_lock);
       return;
     }
-    if (ok && w > 0 && h > 0 && bm_buf) {
+    if (ok == 1 && w > 0 && h > 0 && bm_buf) {
       memset(img_buf, 0, (size_t)gw * (size_t)gh);
       int cw = w < (int)gw ? w : (int)gw;
       int ch = h < (int)gh ? h : (int)gh;
       copy_mask_with_preblend((uint8_t *)img_buf, gw, bm_buf, cw, ch, pitch, (const uint8_t *)ctx);
+      if (shim_status) {
+        __atomic_fetch_add(&shim_status->ft_glyphs, 1, __ATOMIC_RELAXED);
+        if (ui_lifted) __atomic_fetch_add(&shim_status->ui_var_glyphs, 1, __ATOMIC_RELAXED);
+      }
       pthread_mutex_unlock(&ft_lock);
       return;
     }
@@ -1235,6 +1351,13 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
           : NULL;
       if (gi_tramp && gm_tramp) {
         __atomic_store_n(&fontations_vtbl, vtbl, __ATOMIC_RELEASE);
+        if (shim_status) {
+          shim_status->bref_off = (uint16_t)ctx_bref_off;
+          shim_status->ncoords_off = (uint16_t)ctx_ncoords_off;
+          shim_status->nc_layout = (uint8_t)ctx_nc_layout;
+          shim_status->nc_base = (uint16_t)ctx_nc_base;
+          __atomic_store_n(&shim_status->hooked, 1, __ATOMIC_RELEASE);
+        }
         if (shim_debug) {
           fprintf(stderr, "[fontlab-shim] hooked pid=%d vt=%p gm=%p gi=%p bref=+0x%zx ncoords=+0x%zx nc=%s+0x%zx\n",
                   (int)getpid(), (void *)vtbl, (void *)gm, (void *)gi, ctx_bref_off, ctx_ncoords_off,
@@ -1716,8 +1839,9 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
   exe[n] = 0;
   char *slash = strrchr(exe, '/');
   if (!slash) return;
+  const char *exe_base = slash + 1;
   for (int i = 0; BROWSER_EXES[i]; i++)
-    if (!strcmp(slash + 1, BROWSER_EXES[i])) is_browser = 1;
+    if (!strcmp(exe_base, BROWSER_EXES[i])) is_browser = 1;
   *slash = 0;
   int chromium = (file_in_dir(exe, "icudtl.dat") &&
                   (file_in_dir(exe, "resources.pak") || file_in_dir(exe, "v8_context_snapshot.bin") ||
@@ -1735,6 +1859,7 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
       if (!strncmp(argv[i], "--type=", 7)) child = 1;
     if (!child) ui_weight = ui_weight_cfg;
   }
+  init_status(exe_base, argc, argv);
   if (use_ft || ui_weight > 0) patch_skia();
   if (use_ft) return;
   const char *lp = getenv("LD_PRELOAD");

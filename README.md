@@ -12,11 +12,11 @@ Chromium removed FreeType on Linux in version 139 and switched to Fontations (Sk
 
 ## What you get
 
-- **Real FreeType inside Chromium-based apps:** hooks `SkFontationsScalerContext` in memory (x86-64 Linux) and rasterizes glyphs with your system `libfreetype.so.6`. Verified on Brave (Chromium 158), Vesktop, Antigravity, T3 Code (Electron AppImage) and Spotify (`libcef.so`). Color emoji, bitmap fonts, rotated text and unrecognized binaries pass through untouched.
+- **Real FreeType inside Chromium-based apps:** hooks `SkFontationsScalerContext` in memory (x86-64 Linux) and rasterizes glyphs with your system `libfreetype.so.6`. Verified on Brave (Chromium 158/159), Vesktop, Antigravity, T3 Code (Electron AppImage) and Spotify (`libcef.so`). Color emoji, bitmap fonts, rotated text and unrecognized binaries pass through untouched.
 - **Per-font stem darkening without blur:** choose `match` (follows `/etc/environment`), `freetype`, `lucidglyph` or `strong_small` (raises small sizes to FreeType's 500 cap while keeping lucidglyph's taper). Pair with `gamma=1.0` and `contrast=0.0` to match Firefox/Zen 1:1.
 - **Cleaner browser UI text:** `browser_ui_darkening` (`subtle`, `medium`, `strong`) lifts Regular variable UI fonts (like Adwaita Sans) and Inter (via `InterVariable.ttf`) to true optical `wght=475/500/550` (without double-darkening) in tabs and the address bar without touching web pages or Electron apps.
 - **Works across Linux desktops:** preloads through standard `~/.config/environment.d/90-fontlab.conf` (systemd user sessions on GNOME, KDE, Sway, Hyprland, Niri and others), plus `~/.config/uwsm/env` when UWSM is present.
-- **Built-in verification:** `fontlab doctor` scans installed Chromium, Electron and CEF binaries read-only and reports whether each one is hookable.
+- **Built-in verification:** `fontlab doctor` probes installed Chromium, Electron and CEF binaries read-only and reports live per-app status for every running app — showing whether it is actively rendering with **FreeType** or falling back to **Skia (Fontations)**, with live glyph counts and restart warnings.
 
 ## Install
 
@@ -74,7 +74,7 @@ fontlab fonts install inter
 fontlab preset save freetype-match
 fontlab preset load freetype-match
 fontlab preview --compare freetype-match
-fontlab doctor                     # check session preload and probe Chromium/Electron/CEF apps
+fontlab doctor                     # check session preload, hookability, and live FreeType vs Skia status
 ```
 
 Most apps read font settings on startup. Restart an app after changing settings (or open a new terminal window for terminal fonts).

@@ -9,6 +9,7 @@ Read only what applies to your task:
 - [docs/README.md](docs/README.md): documentation index.
 - [docs/internals/architecture.md](docs/internals/architecture.md): module layout, `apply()` flow, managed paths (`paths.py`), font package builds, and the Chromium shim.
 - [docs/internals/rendering-pipeline.md](docs/internals/rendering-pipeline.md): upstream Chromium, Fontations, Skia (`SkMaskGamma`, `SkTypeface_Fontations`), and FreeType behavior. Read this before proposing new settings or changing defaults.
+- [docs/internals/shim-maintenance.md](docs/internals/shim-maintenance.md): diagnosing and fixing `chromium/text-shim.c` after Chromium/Skia/skrifa updates (upstream source map, ABI offset table, disassembly recipe, and live `fontlab doctor` status checks).
 - [docs/research/experiments.md](docs/research/experiments.md): pixel benchmarks already run in headless Chromium and Firefox, plus ruled-out ideas and Google Sans notes. Check this before running new benchmarks.
 
 ## Repo skills

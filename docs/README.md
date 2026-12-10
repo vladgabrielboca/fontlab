@@ -8,6 +8,7 @@
 
 - [Architecture](internals/architecture.md): how `apply()` works, managed paths, font builds and the Chromium `LD_PRELOAD` shim.
 - [Rendering Pipeline](internals/rendering-pipeline.md): upstream Chromium/Fontations, Skia `SkMaskGamma`, FreeType stem darkening and Linux fontconfig behavior.
+- [Shim Maintenance](internals/shim-maintenance.md): diagnosing FreeType vs Skia fallback after Chromium/Skia updates, upstream source files, ABI assumptions, and disassembly recipes.
 
 ## Research
 

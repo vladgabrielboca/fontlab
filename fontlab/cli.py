@@ -12,7 +12,7 @@ from .apply import Report, apply, uninstall
 from .availability import Context
 from .download import DownloadError
 from .packages import BY_ID, PACKAGES, PackageError
-from .settings import BY_KEY, SETTINGS
+from .settings import BY_KEY, SETTINGS, UI_WEIGHT
 from .state import StateError
 
 EPILOG = """examples:
@@ -139,6 +139,7 @@ def cmd_doctor(_args) -> None:
     line(desktop.gsettings_available(), "gsettings (GNOME interface schema; optional)")
     ctx = Context.detect()
     line(ctx.shim, f"Chromium shim {paths.P.shim} (install.sh)")
+    st = statefile.load()
     if ctx.shim:
         if not chromium.session_env_enabled():
             line(False, f"shim not in session env ({paths.P.environment_d_conf}): run fontlab apply")
@@ -162,7 +163,16 @@ def cmd_doctor(_args) -> None:
             line(good == len(results), f"Chromium/Electron/CEF apps ({good}/{len(results)} hookable)")
             for name, binary, hooked, detail in results:
                 print(f"   {ok if hooked else warn} {name:<14} {binary} ({detail})")
-    st = statefile.load()
+        ft_on = chromium.darkening_curve(st) is not None
+        ui_on = UI_WEIGHT[st["browser_ui_darkening"]] is not None
+        live = chromium.running_apps(ft_expected=ft_on, ui_expected=ui_on)
+        if live:
+            good = sum(1 for r in live if r.ok)
+            hdr = (f"Running Chromium/Electron/CEF apps ({good}/{len(live)} ok)"
+                   if (ft_on or ui_on) else "Running Chromium/Electron/CEF apps (FreeType off in config)")
+            line(good == len(live), hdr)
+            for r in live:
+                print(f"   {ok if r.ok else warn} {r.name:<14} {r.detail}")
     for p in PACKAGES:
         line(p.installed or p.optional, f"font package {p.id}: " + ("installed" if p.installed else "not installed"))
     line(not desktop.environment_pending(st),
