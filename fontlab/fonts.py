@@ -108,8 +108,9 @@ def realize(sets: list[FontSet], progress: Progress = lambda _msg: None) -> dict
         before = len(pending)
         for f in fs.faces:
             inst, name = _instance_dir(fs.family, f, fs.weight), f.base.name
-            files.append(inst / name)
-            if (inst / MARKER).exists():
+            out = inst / name
+            files.append(out)
+            if (inst / MARKER).exists() and out.is_file() and out.stat().st_size > 0:
                 os.utime(inst)
                 continue
             job = {"src": str(f.base), "variable": str(f.variable), "method": f.method,

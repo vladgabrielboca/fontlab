@@ -186,12 +186,19 @@ class JetBrainsMono(Package):
     BASES = (("JetBrainsMonoNerdFont-Regular.ttf", "JetBrainsMonoNerdFont-Italic.ttf"),
              ("JetBrainsMono-Regular.ttf", "JetBrainsMono-Italic.ttf"))
 
-    def system_files(self) -> tuple[Path, Path] | None:
+    def system_file_pairs(self) -> list[tuple[Path, Path]]:
+        """All installed (Regular, Italic) pairs across Nerd Font and plain JetBrains Mono."""
+        pairs: list[tuple[Path, Path]] = []
         for regular_name, italic_name in self.BASES:
             for regular in find_fonts(regular_name):
-                if (regular.parent / italic_name).exists():
-                    return regular, regular.parent / italic_name
-        return None
+                italic = regular.parent / italic_name
+                if italic.exists():
+                    pairs.append((regular, italic))
+        return pairs
+
+    def system_files(self) -> tuple[Path, Path] | None:
+        pairs = self.system_file_pairs()
+        return pairs[0] if pairs else None
 
     def blocker(self):
         return None if self.system_files() else "JetBrains Mono (static Regular/Italic) is not installed"
@@ -206,14 +213,23 @@ class JetBrainsMono(Package):
         return self.VERSION
 
     def weight_faces(self):
-        """Grafted onto the installed copy, read when settings are applied: a system
-        update changes its fingerprint, and fontlab rebuilds on the next apply."""
+        """Grafted onto every installed copy (Nerd Font and plain), read when settings are
+        applied: a system update changes its fingerprint, and fontlab rebuilds on the next apply."""
         var = self.root / "variable"
-        faces = [WeightFace(base, var / v, "graft") for base, v in zip(self.system_files() or (), self.VARIABLE)]
-        return [f for f in faces if f.variable.exists()]
+        seen: set[str] = set()
+        faces: list[WeightFace] = []
+        for pair in self.system_file_pairs():
+            if pair[0].name in seen:
+                continue
+            seen.add(pair[0].name)
+            for base, v in zip(pair, self.VARIABLE):
+                vf = var / v
+                if vf.exists():
+                    faces.append(WeightFace(base, vf, "graft"))
+        return faces
 
     def replaces(self):
-        return [str(f) for f in self.system_files() or ()]
+        return [str(f) for pair in self.system_file_pairs() for f in pair]
 
 
 class GoogleSansFlex(Package):

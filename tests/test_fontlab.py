@@ -28,7 +28,8 @@ class TempHome(unittest.TestCase):
         self.system_fonts = self.home / "usr/share/fonts"
         self.builds: list[list[dict]] = []
         for patch in (mock.patch.object(packages, "SYSTEM_FONT_DIRS", (self.system_fonts,)),
-                      mock.patch.object(fonts, "run_builder", self.fake_builder)):
+                      mock.patch.object(fonts, "run_builder", self.fake_builder),
+                      mock.patch.object(paths, "ENVIRONMENT_FILE", self.home / "etc/environment")):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -891,6 +892,153 @@ class AuditFixesTest(TempHome):
         self.assertIsNotNone(xml)
         self.assertIn('<edit name="antialias" mode="assign"><bool>true</bool></edit>', xml)
         self.assertIn('<edit name="rgba" mode="assign"><const>none</const></edit>', xml)
+
+    def test_chromium_darkening_emits_icon_and_droid_shields_with_keep(self) -> None:
+        xml = chromium.fonts_conf(dict(DEFAULTS, freetype_darkening="keep", chromium_darkening="lucidglyph"))
+        self.assertIsNotNone(xml)
+        self.assertIn("Icon fonts", xml)
+        self.assertIn("Material Symbols", xml)
+        self.assertIn("Droid Sans Fallback", xml)
+        # Also when chromium_hinting differs from desktop hinting.
+        xml2 = chromium.fonts_conf(dict(DEFAULTS, freetype_darkening="keep",
+                                        chromium_darkening="lucidglyph", chromium_hinting="none"))
+        self.assertIn("Icon fonts", xml2)
+        self.assertIn("Droid Sans Fallback", xml2)
+
+    def test_keep_with_existing_env_darkening_emits_icon_and_droid_shields(self) -> None:
+        self.fake_font(paths.ENVIRONMENT_FILE, 'FREETYPE_PROPERTIES="autofitter:no-stem-darkening=0"\n')
+        self.assertTrue(fontconfig.freetype_darkening_on(dict(DEFAULTS, freetype_darkening="keep")))
+        xml = fontconfig.render_conf(dict(DEFAULTS, freetype_darkening="keep"), [])
+        self.assertIn("Icon fonts", xml)
+        self.assertIn("Droid Sans Fallback", xml)
+
+    def test_icon_families_use_contains_matching(self) -> None:
+        rules = fontconfig.icon_rules()
+        for fam in ("Symbols Nerd Font", "Material Symbols", "Material Icons", "Google Symbols"):
+            self.assertIn(f'compare="contains"><string>{fam}</string>', rules)
+
+    def test_non_x86_64_blocks_freetype_shim_hooks(self) -> None:
+        self.fake_font(paths.P.shim, "so")
+        with mock.patch("fontlab.availability.platform.machine", return_value="aarch64"):
+            ctx = Context.detect()
+        self.assertIsNone(ctx.setting_blocker(BY_KEY["gamma"]))
+        self.assertIn("x86_64", ctx.setting_blocker(BY_KEY["chromium_darkening"]))
+        self.assertIn("x86_64", ctx.setting_blocker(BY_KEY["browser_ui_darkening"]))
+        eff, notices = ctx.effective(dict(DEFAULTS, chromium_darkening="lucidglyph", browser_ui_darkening="medium"))
+        self.assertEqual(eff["chromium_darkening"], "off")
+        self.assertEqual(eff["browser_ui_darkening"], "off")
+        self.assertEqual(len(notices), 2)
+
+    def test_strong_sets_cff_type1_t1cid_darkening_parameters(self) -> None:
+        out = desktop.environment_text("", dict(DEFAULTS, freetype_darkening="strong"))
+        for drv in ("autofitter", "cff", "type1", "t1cid"):
+            self.assertIn(f"{drv}:darkening-parameters=500,400,1000,400,2500,400,4000,0", out)
+        # Switching back to off removes all driver darkening-parameters.
+        self.assertEqual(desktop.environment_text(out, dict(DEFAULTS, freetype_darkening="off")), "")
+
+    def test_jbm_grafts_and_hides_all_installed_pairs(self) -> None:
+        self.fake_jbm_system()
+        d = self.system_fonts / "TTF"
+        for name in ("JetBrainsMono-Regular.ttf", "JetBrainsMono-Italic.ttf"):
+            self.fake_font(d / name, f"400 {name}")
+        self.fake_package("jbm")
+        jbm = next(fs for fs in fonts.plan(dict(DEFAULTS, mono_weight="475")) if fs.family.id == "jbm")
+        face_names = sorted(f.base.name for f in jbm.faces)
+        self.assertEqual(face_names, [
+            "JetBrainsMono-Italic.ttf", "JetBrainsMono-Regular.ttf",
+            "JetBrainsMonoNerdFont-Italic.ttf", "JetBrainsMonoNerdFont-Regular.ttf",
+        ])
+        self.assertEqual(len(jbm.rejects), 4)
+
+    def test_realize_rebuilds_when_cached_output_missing(self) -> None:
+        self.fake_package("inter", ["Inter-Regular.ttf", "Inter-Italic.ttf"])
+        st = dict(DEFAULTS, ui_weight="450")
+        fonts.install(st)
+        self.assertEqual(len(self.builds), 1)
+        # Delete the built font file while leaving .fontlab-key marker behind.
+        for d in paths.P.builds_dir.iterdir():
+            for f in d.glob("*.ttf"):
+                f.unlink()
+        shutil.rmtree(paths.P.installed_fonts)
+        fonts.install(st)
+        self.assertEqual(len(self.builds), 2)
+
+    def test_system_sans_rewrites_takes_first_assigned_family_only(self) -> None:
+        confd = self.home / "conf.d"
+        confd.mkdir()
+        (confd / "50-distro.conf").write_text("""<fontconfig><match target="pattern">
+          <test name="family" qual="any"><string>sans-serif</string></test>
+          <edit name="family" mode="assign" binding="strong">
+            <string>Adwaita Sans</string>
+            <string>DejaVu Sans</string>
+          </edit>
+        </match></fontconfig>""")
+        with mock.patch.object(paths, "SYSTEM_FONTCONFIG_DIR", confd):
+            self.assertEqual(fontconfig.system_sans_rewrites(), ["Adwaita Sans"])
+
+    def test_gtk_ui_family_falls_back_to_gtk_settings_ini(self) -> None:
+        ini = paths.P.config_root / "gtk-3.0/settings.ini"
+        self.fake_font(ini, "[Settings]\ngtk-font-name=Adwaita Sans 11\n")
+        with mock.patch.object(desktop, "gsettings_get", return_value=None):
+            self.assertEqual(chromium.gtk_ui_family(), "Adwaita Sans")
+
+    def test_live_preview_strips_stale_fontconfig_and_text_conf(self) -> None:
+        from fontlab import preview
+        self.fake_font(paths.P.shim, "so")
+        captured = {}
+        def fake_popen(cmd, env=None, **_kw):
+            captured["env"] = env
+            return mock.MagicMock(poll=lambda: None)
+        with mock.patch.dict(os.environ, {"FONTLAB_TEXT_CONF": "/stale/text.conf",
+                                          "FONTCONFIG_FILE": "/stale/fonts.conf"}), \
+                mock.patch.object(chromium, "browser", return_value="/usr/bin/chromium"), \
+                mock.patch.object(preview.subprocess, "Popen", side_effect=fake_popen):
+            err = preview.Preview().show(dict(DEFAULTS))
+        self.assertIsNone(err)
+        self.assertNotIn("FONTLAB_TEXT_CONF", captured["env"])
+        self.assertNotIn("FONTCONFIG_FILE", captured["env"])
+        self.assertIn(str(paths.P.shim), captured["env"]["LD_PRELOAD"])
+
+    def test_apply_warns_on_non_slight_hinting_and_missing_weight_sources(self) -> None:
+        from fontlab import apply as applymod
+        self.fake_font(paths.P.shim, "so")
+        self.fake_package("inter", ["Inter-Regular.ttf"], variable=False)
+        with mock.patch.object(applymod, "fc_cache"), \
+                mock.patch.object(desktop, "apply_gsettings", return_value=False), \
+                mock.patch.object(desktop, "environment_pending", return_value=False), \
+                mock.patch.object(desktop, "shell_restart_available", return_value=False):
+            report = applymod.apply(dict(DEFAULTS, ui_weight="450", hinting="full",
+                                         freetype_darkening="strong",
+                                         chromium_darkening="lucidglyph", chromium_hinting="none"))
+        joined = "\n".join(report.notices)
+        self.assertIn("ui_weight=450 could not be built", joined)
+        self.assertIn("FreeType autofitter stem darkening only applies at slight hinting", joined)
+        self.assertIn("chromium_darkening forces slight hinting", joined)
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_shim_skips_when_text_gamma_passed_and_rejects_malformed_conf(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        so = self.home / "shim.so"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(so),
+                        str(repo / "chromium/text-shim.c"), "-ldl"], check=True)
+        d = self.home / "browser"
+        d.mkdir()
+        shutil.copy2(shutil.which("echo"), d / "chromium")
+        for n in ("icudtl.dat", "resources.pak"):
+            (d / n).write_text("")
+        text = self.home / "text.conf"
+        text.write_text("CONTRAST=0.5\nGAMMA=1.3\n")
+        base_env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "FONTCONFIG_FILE")}
+        base_env.update(HOME=str(self.home), LD_PRELOAD=str(so), FONTLAB_TEXT_CONF=str(text))
+        # Passing --text-gamma alone does not inject duplicate --text-gamma.
+        out = subprocess.run([str(d / "chromium"), "--text-gamma=1.0"], env=base_env,
+                             capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out, "--text-gamma=1.0")
+        # Malformed CONTRAST=1.2.3 is rejected.
+        text.write_text("CONTRAST=1.2.3\nGAMMA=1.3\n")
+        out2 = subprocess.run([str(d / "chromium"), "a"], env=base_env,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out2, "a")
 
 
 class BrowserTest(unittest.TestCase):

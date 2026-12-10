@@ -117,9 +117,25 @@ def text_conf(state: State) -> str | None:
     return "\n".join(lines) + "\n"
 
 
+def _gtk_ini_font() -> str | None:
+    """Fallback for non-GNOME desktops without gsettings: read gtk-font-name from settings.ini."""
+    for ver in ("gtk-4.0", "gtk-3.0"):
+        ini = paths.P.config_root / ver / "settings.ini"
+        if not ini.is_file():
+            continue
+        try:
+            for line in ini.read_text(errors="replace").splitlines():
+                key, eq, val = line.partition("=")
+                if eq and key.strip() == "gtk-font-name":
+                    return val.strip().strip('"\'') or None
+        except OSError:
+            continue
+    return None
+
+
 def gtk_ui_family() -> str | None:
     """Family of the GTK UI font: gsettings font-name "Adwaita Sans 11" -> "Adwaita Sans"."""
-    name = desktop.gsettings_get("font-name") or ""
+    name = desktop.gsettings_get("font-name") or _gtk_ini_font() or ""
     return re.sub(r"\s+[\d.]+$", "", name) or None
 
 
@@ -149,7 +165,7 @@ def hint_rule(state: State) -> str:
         return ""
     out = ("  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n"
            '  <match target="font">\n' + fontconfig.hint_edits(style) + "  </match>\n")
-    if fontconfig.darkening_on(state):
+    if fontconfig.darkening_on(state) or darkening_curve(state) is not None:
         out += fontconfig.icon_rules()
     return out
 
@@ -166,9 +182,22 @@ def grayscale_rule(state: State) -> str:
             '  </match>\n')
 
 
+def darkening_shields(state: State) -> str:
+    """Icon-font and Droid Sans shields for Chromium when the shim darkens, even if
+    native freetype_darkening is 'keep' or 'off'."""
+    if darkening_curve(state) is None:
+        return ""
+    return fontconfig.icon_rules() + fontconfig.darkening_rejects_xml()
+
+
 def fonts_conf(state: State) -> str | None:
     """The private fontconfig file, None when Chromium can use the normal one."""
-    rules = grayscale_rule(state) + hint_rule(state) + system_ui_rule(state)
+    hint = hint_rule(state)
+    shields = "" if (hint and darkening_curve(state) is not None) else darkening_shields(state)
+    # When hint_rule already emitted icon_rules(), still emit Droid Sans rejects if needed.
+    if hint and darkening_curve(state) is not None:
+        shields = fontconfig.darkening_rejects_xml()
+    rules = grayscale_rule(state) + hint + shields + system_ui_rule(state)
     if not rules:
         return None
     return _document(f'  <include ignore_missing="yes">{escape(str(paths.SYSTEM_FONTCONFIG_DIR.parent / "fonts.conf"))}</include>\n'

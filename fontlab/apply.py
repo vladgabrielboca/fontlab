@@ -37,6 +37,12 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
     fonts_changed, sets = fonts.install(state, progress)
     if fonts_changed:
         report.changed.append("fonts")
+    for fs in sets:
+        wk = fs.family.weight_key
+        if wk and fs.family.installed and state[wk] != "400" and not fs.faces:
+            report.notices.append(
+                f"{wk}={state[wk]} could not be built (missing source files for {fs.family.id}; "
+                f"reinstall with: fontlab fonts install {fs.family.id})")
 
     progress("fontconfig")
     render, web = fontconfig.confs(state, sets)
@@ -49,6 +55,15 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
         fc_cache()
     if fonts_changed and desktop.shell_restart_available():
         report.notices.append(desktop.SHELL_NOTICE)
+    if fontconfig.freetype_darkening_on(state):
+        non_slight = [k for k in ("hinting", "mono_hinting") if state[k] != "slight"]
+        if non_slight:
+            report.notices.append(
+                "FreeType autofitter stem darkening only applies at slight hinting ("
+                + ", ".join(f"{k}={state[k]}" for k in non_slight) + ")")
+    if chromium.darkening_curve(state) is not None and state["chromium_hinting"] != "slight":
+        report.notices.append(
+            f"chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting={state['chromium_hinting']})")
 
     progress("chromium")
     had_session_env = chromium.session_env_enabled()

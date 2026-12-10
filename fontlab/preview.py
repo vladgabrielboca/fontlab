@@ -142,9 +142,13 @@ class Preview:
         browser = chromium.browser()
         if not browser:
             return "no Chromium-based browser found (" + ", ".join(chromium.BROWSERS) + ")"
-        if env is None and paths.P.shim.exists():
-            env = dict(os.environ, LD_PRELOAD=chromium.merged_ld_preload(os.environ.get("LD_PRELOAD"),
-                                                                       str(paths.P.shim)))
+        if env is None:
+            env = dict(os.environ)
+            for key in ("FONTLAB_TEXT_CONF", "FONTCONFIG_FILE"):
+                env.pop(key, None)
+            if paths.P.shim.exists():
+                env["LD_PRELOAD"] = chromium.merged_ld_preload(os.environ.get("LD_PRELOAD"),
+                                                               str(paths.P.shim))
         d = paths.P.preview_dir
         d.mkdir(parents=True, exist_ok=True)
         html = d / f"{self.name}.html"

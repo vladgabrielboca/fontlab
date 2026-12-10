@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 
@@ -145,6 +146,15 @@ def cmd_doctor(_args) -> None:
             active = chromium.session_shim_active()
             line(active, "shim preloaded in this login" if active
                  else f"shim configured in {paths.P.environment_d_conf}: log out and back in")
+            env_dir = paths.P.environment_d_conf.parent
+            if env_dir.is_dir():
+                later = [f.name for f in sorted(env_dir.glob("*.conf"))
+                         if f.name > paths.P.environment_d_conf.name
+                         and any(ln.strip().startswith("LD_PRELOAD=") for ln in f.read_text(errors="replace").splitlines())]
+                if later:
+                    line(False, f"later environment.d file sets LD_PRELOAD ({', '.join(later)}): may override {paths.P.environment_d_conf.name}")
+        if fc := os.environ.get("FONTCONFIG_FILE"):
+            line(False, f"FONTCONFIG_FILE is set ({fc}): bypasses fontlab's chromium-fonts.conf grayscale rule")
         apps = chromium.discover_apps()
         if apps:
             results = [(name, binary, *chromium.probe_app(binary)) for name, binary in apps]

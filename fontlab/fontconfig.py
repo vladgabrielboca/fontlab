@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from html import escape
 from pathlib import Path
 
-from . import paths
+from . import desktop, paths
 from .settings import WEB_FONTS
 from .state import State
 
@@ -37,8 +37,9 @@ SCRIPT_PROBES = (
     0x0A05, 0x0A85, 0x0B05, 0x0C05, 0x0C85, 0x0D05, 0x0D85,  # Gurmukhi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Sinhala
     0x0E81, 0x0F40, 0x1000, 0x1780, 0x3042, 0x30A2, 0xAC00,  # Lao, Tibetan, Myanmar, Khmer, Hiragana, Katakana, Hangul
 )
-ICON_FAMILIES = (("contains", "Font Awesome"), ("eq", "codicon"), ("eq", "Symbols Nerd Font"),
-                 ("eq", "Material Symbols"), ("eq", "Google Symbols"))
+ICON_FAMILIES = (("contains", "Font Awesome"), ("contains", "codicon"),
+                 ("contains", "Symbols Nerd Font"), ("contains", "Material Symbols"),
+                 ("contains", "Material Icons"), ("contains", "Google Symbols"))
 NO_DARKEN = ('    <edit name="hinting" mode="assign"><bool>false</bool></edit>\n'
              '    <edit name="embolden" mode="assign"><bool>false</bool></edit>\n')
 # Google's pages ask for these by name and only sometimes load them as web fonts.
@@ -48,11 +49,24 @@ DARKENING_REJECTS = ("Droid Sans Fallback", "Droid Sans Japanese")
 
 
 def freetype_darkening_on(state: State) -> bool:
-    return state["freetype_darkening"] in ("all", "strong", "strong_small")
+    if state["freetype_darkening"] in ("all", "strong", "strong_small"):
+        return True
+    if state["freetype_darkening"] == "keep":
+        props = desktop.freetype_properties(state) or ""
+        values = dict(t.split("=", 1) for t in props.split() if "=" in t)
+        return values.get("autofitter:no-stem-darkening") == "0"
+    return False
 
 
 def darkening_on(state: State) -> bool:
     return freetype_darkening_on(state) or state["small_bold"] == "on"
+
+
+def darkening_rejects_xml() -> str:
+    return ("  <selectfont><rejectfont>\n"
+            + "".join(f'    <pattern><patelt name="family"><string>{f}</string></patelt></pattern>\n'
+                      for f in DARKENING_REJECTS)
+            + "  </rejectfont></selectfont>\n")
 
 
 def icon_rules() -> str:
@@ -146,7 +160,9 @@ def _rewrites(stamps: tuple[tuple[Path, int], ...]) -> list[str]:
                 continue
             for edit in match.findall("edit"):
                 if edit.get("name") == "family" and edit.get("mode", "").startswith("assign"):
-                    found += [s.text for s in edit.iter("string") if s.text and s.text not in found]
+                    first = next((s.text for s in edit.iter("string") if s.text), None)
+                    if first and first not in found:
+                        found.append(first)
     return found
 
 

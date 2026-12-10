@@ -9,6 +9,7 @@ state or preset from another machine is applied.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import platform
 
 from . import paths, vencord
 from .packages import BY_ID, Package, unlocking
@@ -24,17 +25,21 @@ def needs(s: Setting) -> tuple[str, ...]:
     return s.needs or tuple(p.id for p in unlocking(s.key))
 
 
+X86_64_ONLY = frozenset({"chromium_darkening", "browser_ui_darkening"})
+
+
 @dataclass(frozen=True)
 class Context:
     manifests: dict[str, str]     # installed package id -> version
     shim: bool
     vencord: bool = False
+    x86_64: bool = True
 
     @classmethod
     def detect(cls) -> Context:
         manifests = {p.id: m for p in BY_ID.values() if (m := p.manifest())}
         shim = paths.P.shim.exists()
-        return cls(manifests, shim, bool(vencord.css_files()))
+        return cls(manifests, shim, bool(vencord.css_files()), platform.machine() == "x86_64")
 
     def has(self, need: str) -> bool:
         if need in ("shim", "vencord"):
@@ -46,6 +51,8 @@ class Context:
         return NAMES.get(need) or BY_ID[need].name
 
     def setting_blocker(self, s: Setting) -> str | None:
+        if s.key in X86_64_ONLY and not self.x86_64:
+            return "needs x86_64 (FreeType shim hook is x86-64 only)"
         wanted = needs(s)
         if not wanted or any(self.has(n) for n in wanted):
             return None
