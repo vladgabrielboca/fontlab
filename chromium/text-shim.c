@@ -654,28 +654,58 @@ static FaceEntry *get_face_locked(const uint8_t *data, size_t len, uint32_t ttc)
 
 static size_t ctx_bref_off = 0xb8;
 static size_t ctx_ncoords_off = 0xc0;
+#define NC_LAYOUT_ENUM_V1  0
+#define NC_LAYOUT_SMALLVEC 1
+static int ctx_nc_layout = NC_LAYOUT_ENUM_V1;
+static size_t ctx_nc_base = 0;
 
 // Read skrifa::instance::Location inside BridgeNormalizedCoords (ctx + ctx_ncoords_off).
-// Inline storage (<= 8 axes): tag=0 at +0, len at +8, i16[8] at +16.
-// Heap storage (> 8 axes):    tag=1 at +0, len at +8, ptr at +16.
+// Supports both Skia layouts (auto-detected in detect_ctx_offsets):
+//   NC_LAYOUT_ENUM_V1  (Chromium <= 158 / Electron): tag (u32) at +0;
+//     tag==0 inline: len at +8, i16[8] at +16;
+//     tag==1 heap:   ptr at +16, len at +24.
+//   NC_LAYOUT_SMALLVEC (Chromium 159+): Location at +ctx_nc_base (e.g. +24 after Vec<DesignCoord>):
+//     disc at +16: disc <= 8 -> inline i16[disc] at +0;
+//                  disc >  8 -> heap ptr at +0, len at +8.
 static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
   const uint8_t *nc = *(const uint8_t *const *)(ctx + ctx_ncoords_off);
   if (!nc) return 0;
   if (!readable_ptr(nc)) return -1;
-  uint64_t tag;
-  size_t len;
-  memcpy(&tag, nc + 0, 8);
-  memcpy(&len, nc + 8, 8);
-  if (len == 0) return 0;
   const int16_t *src = NULL;
-  if (tag == 0 && len <= 8) {
-    src = (const int16_t *)(nc + 16);
-  } else if (tag == 1 && len <= MAX_VAR_AXES) {
-    const void *p = *(const void *const *)(nc + 16);
-    if (!readable_ptr(p)) return -1;
-    src = (const int16_t *)p;
+  size_t len = 0;
+  if (ctx_nc_layout == NC_LAYOUT_SMALLVEC) {
+    const uint8_t *loc = nc + ctx_nc_base;
+    uint64_t disc;
+    memcpy(&disc, loc + 16, 8);
+    if (disc == 0) return 0;
+    if (disc <= 8) {
+      len = (size_t)disc;
+      src = (const int16_t *)loc;
+    } else {
+      memcpy(&len, loc + 8, 8);
+      if (len == 0) return 0;
+      if (len > MAX_VAR_AXES) return -1;
+      const void *p = *(const void *const *)loc;
+      if (!readable_ptr(p)) return -1;
+      src = (const int16_t *)p;
+    }
   } else {
-    return -1;
+    uint32_t tag;
+    memcpy(&tag, nc + 0, 4);
+    if (tag == 0) {
+      memcpy(&len, nc + 8, 8);
+      if (len == 0) return 0;
+      if (len > 8) return -1;
+      src = (const int16_t *)(nc + 16);
+    } else if (tag == 1) {
+      const void *p = *(const void *const *)(nc + 16);
+      memcpy(&len, nc + 24, 8);
+      if (len == 0) return 0;
+      if (len > MAX_VAR_AXES || !readable_ptr(p)) return -1;
+      src = (const int16_t *)p;
+    } else {
+      return -1;
+    }
   }
   for (size_t i = 0; i < len; i++) {
     int16_t v = src[i];
@@ -1119,10 +1149,11 @@ static void *install_trampoline(uint8_t *fn, void *hook, void **orig_out) {
 static int looks_like_fontations_gen_image(const uint8_t *fn);
 
 // Inspect SkFontationsScalerContext::generateMetrics machine code to auto-detect
-// fBridgeFontRef and fBridgeNormalizedCoords offsets on `ctx` (handles future Skia shifts).
+// fBridgeFontRef, fBridgeNormalizedCoords offsets on `ctx`, and BridgeNormalizedCoords
+// internal layout (handles Skia/skrifa shifts across Chromium/Electron versions).
 // Returns 1 if fBridgeFontRef was positively identified, 0 otherwise (fail closed).
-static int detect_ctx_offsets(const uint8_t *gm) {
-  size_t found_bref = 0, found_nc = 0;
+static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exec_e) {
+  size_t found_bref = 0, found_nc = 0, nc_pos = 0;
   for (size_t i = 0; i + 7 <= 220; i++) {
     // mov disp32(%rsi/%r14), %rdi  ->  48/49 8b be <disp32>
     if (!found_bref && (gm[i] == 0x48 || gm[i] == 0x49) && gm[i + 1] == 0x8b && gm[i + 2] == 0xbe) {
@@ -1136,6 +1167,7 @@ static int detect_ctx_offsets(const uint8_t *gm) {
       memcpy(&d, gm + i + 3, 4);
       if ((size_t)d > found_bref && (size_t)d <= found_bref + 32 && (d & 7) == 0) {
         found_nc = (size_t)d;
+        nc_pos = i + 7;
         break;
       }
     }
@@ -1143,6 +1175,42 @@ static int detect_ctx_offsets(const uint8_t *gm) {
   if (!found_bref) return 0;
   ctx_bref_off = found_bref;
   ctx_ncoords_off = found_nc ? found_nc : (found_bref + 8);
+  ctx_nc_layout = NC_LAYOUT_ENUM_V1;
+  ctx_nc_base = 0;
+  // Inspect the first Rust FFI callee taking nc in %rsi (unhinted_advance_width_or_zero)
+  // to detect whether BridgeNormalizedCoords uses the newer SmallVec Location layout
+  // (`mov disp8(%rsi), %reg; ...; cmp $9, %reg`).
+  if (nc_pos > 0 && exec_s < exec_e) {
+    for (size_t i = nc_pos; i + 5 <= 220; i++) {
+      if (gm[i] != 0xe8) continue;
+      int32_t disp;
+      memcpy(&disp, gm + i + 1, 4);
+      uintptr_t target = (uintptr_t)(gm + i + 5) + (intptr_t)disp;
+      if (target < exec_s || target + 96 > exec_e || (target & 15) != 0) continue;
+      const uint8_t *fn = (const uint8_t *)target;
+      int is_pro = (fn[0] == 0x55 && fn[1] == 0x48 && fn[2] == 0x89 && fn[3] == 0xe5) ||
+                   (fn[0] == 0xf3 && fn[1] == 0x0f && fn[2] == 0x1e && fn[3] == 0xfa);
+      if (!is_pro) continue;
+      for (size_t j = 0; j + 8 <= 96; j++) {
+        // mov disp8(%rsi), %r64  ->  48/4c 8b <mod=01, rm=110 (6)> <disp8>
+        if ((fn[j] == 0x48 || fn[j] == 0x4c) && fn[j + 1] == 0x8b &&
+            (fn[j + 2] & 0xc7) == 0x46) {
+          uint8_t off = fn[j + 3];
+          if (off >= 0x10 && off <= 0x60 && (off & 7) == 0) {
+            for (size_t k = j + 4; k + 4 <= j + 20 && k + 4 <= 96; k++) {
+              if ((fn[k] == 0x48 || fn[k] == 0x49) && fn[k + 1] == 0x83 &&
+                  (fn[k + 2] & 0xf8) == 0xf8 && fn[k + 3] == 0x09) {
+                ctx_nc_layout = NC_LAYOUT_SMALLVEC;
+                ctx_nc_base = (size_t)(off - 0x10);
+                return 1;
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+  }
   return 1;
 }
 
@@ -1158,7 +1226,7 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
     if (gm >= exec_s && gm + 220 <= exec_e && gi >= exec_s && gi + 128 <= exec_e &&
         looks_like_fontations_gen_image((const uint8_t *)gi) &&
         safe_prologue_len((const uint8_t *)gm) && safe_prologue_len((const uint8_t *)gi) &&
-        detect_ctx_offsets((const uint8_t *)gm)) {
+        detect_ctx_offsets((const uint8_t *)gm, exec_s, exec_e)) {
       __atomic_store_n(&hook_attempted, 1, __ATOMIC_RELEASE);
       // Patch generateImage first: harmless if generateMetrics fails (no glyph gets tagged).
       void *gi_tramp = install_trampoline((uint8_t *)gi, (void *)&hook_gen_image, (void **)&orig_gen_image);
@@ -1168,8 +1236,9 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
       if (gi_tramp && gm_tramp) {
         __atomic_store_n(&fontations_vtbl, vtbl, __ATOMIC_RELEASE);
         if (shim_debug) {
-          fprintf(stderr, "[fontlab-shim] hooked pid=%d vt=%p gm=%p gi=%p bref=+0x%zx ncoords=+0x%zx\n",
-                  (int)getpid(), (void *)vtbl, (void *)gm, (void *)gi, ctx_bref_off, ctx_ncoords_off);
+          fprintf(stderr, "[fontlab-shim] hooked pid=%d vt=%p gm=%p gi=%p bref=+0x%zx ncoords=+0x%zx nc=%s+0x%zx\n",
+                  (int)getpid(), (void *)vtbl, (void *)gm, (void *)gi, ctx_bref_off, ctx_ncoords_off,
+                  ctx_nc_layout == NC_LAYOUT_SMALLVEC ? "smallvec" : "enum", ctx_nc_base);
         }
       }
     }
