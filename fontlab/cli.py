@@ -202,12 +202,25 @@ def cmd_doctor(_args) -> None:
         excluded = chromium.load_excluded()
         apps = chromium.discover_apps()
         if apps:
+            to_probe = [(i, binary) for i, (name, binary) in enumerate(apps)
+                        if not chromium.is_excluded(name, binary, excluded)]
+            probed: dict[int, tuple[bool, str]] = {}
+            if len(to_probe) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                workers = min(len(to_probe), os.cpu_count() or 4)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for i, res in zip((i for i, _ in to_probe),
+                                      pool.map(chromium.probe_app, (b for _, b in to_probe))):
+                        probed[i] = res
+            elif to_probe:
+                i, binary = to_probe[0]
+                probed[i] = chromium.probe_app(binary)
             results = []
-            for name, binary in apps:
-                if chromium.is_excluded(name, binary, excluded):
+            for i, (name, binary) in enumerate(apps):
+                if i not in probed:
                     results.append((name, binary, True, "excluded", True))
                 else:
-                    hooked, detail = chromium.probe_app(binary)
+                    hooked, detail = probed[i]
                     results.append((name, binary, hooked, detail, False))
             active_apps = [r for r in results if not r[4]]
             n_excl = len(results) - len(active_apps)

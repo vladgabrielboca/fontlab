@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import shutil
 import tempfile
 import zipfile
@@ -61,13 +62,22 @@ def font_dirs() -> list[Path]:
 
 def find_fonts(*patterns: str) -> list[Path]:
     """Font files matching any of the glob patterns in any font folder, fontlab's output
-    excluded. One walk for all patterns: each walk scans every font folder."""
+    excluded. One walk for all patterns, pruning fontlab's own output directory."""
     own = paths.P.installed_fonts
-    found = []
+    own_str = str(own)
+    found: list[Path] = []
     for d in font_dirs():
-        if d.is_dir():
-            found += [p for p in d.rglob("*") if p.is_file() and own not in p.parents
-                      and any(fnmatch.fnmatch(p.name, pat) for pat in patterns)]
+        if not d.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(d):
+            if dirpath == own_str:
+                dirnames[:] = []
+                continue
+            if dirnames:
+                dirnames[:] = [dn for dn in dirnames if os.path.join(dirpath, dn) != own_str]
+            for name in filenames:
+                if any(fnmatch.fnmatchcase(name, pat) for pat in patterns):
+                    found.append(Path(dirpath, name))
     return sorted(found)
 
 
@@ -188,9 +198,13 @@ class JetBrainsMono(Package):
 
     def system_file_pairs(self) -> list[tuple[Path, Path]]:
         """All installed (Regular, Italic) pairs across Nerd Font and plain JetBrains Mono."""
+        italic_for = dict(self.BASES)
+        by_name: dict[str, list[Path]] = {reg: [] for reg, _ in self.BASES}
+        for regular in find_fonts(*italic_for):
+            by_name[regular.name].append(regular)
         pairs: list[tuple[Path, Path]] = []
         for regular_name, italic_name in self.BASES:
-            for regular in find_fonts(regular_name):
+            for regular in by_name[regular_name]:
                 italic = regular.parent / italic_name
                 if italic.exists():
                     pairs.append((regular, italic))
