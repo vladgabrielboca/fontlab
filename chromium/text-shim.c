@@ -1274,66 +1274,137 @@ static int looks_like_fontations_gen_image(const uint8_t *fn);
 // Inspect SkFontationsScalerContext::generateMetrics machine code to auto-detect
 // fBridgeFontRef, fBridgeNormalizedCoords offsets on `ctx`, and BridgeNormalizedCoords
 // internal layout (handles Skia/skrifa shifts across Chromium/Electron versions).
+// Look for Skrifa SmallVec access in machine code: `mov disp8(%nc_reg), %r64`
+// (disp8 in 0x10..0x60, 8-byte aligned) followed within ~20 bytes by
+// `cmp $0x9, %r64` on the same destination register. Supports any x86-64 GPR.
+// Returns the matched disp8, or -1 if not found.
+static int scan_smallvec_access(const uint8_t *code, size_t len, int nc_reg) {
+  if (nc_reg < 0 || nc_reg > 15) return -1;
+  int want_b = nc_reg >> 3;
+  for (size_t j = 0; j + 4 <= len; j++) {
+    uint8_t rex = code[j];
+    if ((rex & 0xf8) != 0x48 || code[j + 1] != 0x8b) continue; // REX.W + mov r64, r/m64
+    if ((rex & 1) != want_b) continue;
+    uint8_t modrm = code[j + 2];
+    if ((modrm & 0xc0) != 0x40) continue; // mod=01 (disp8)
+    size_t after;
+    uint8_t disp;
+    if ((modrm & 7) == 4) { // SIB byte
+      if (j + 5 > len) break;
+      uint8_t sib = code[j + 3];
+      if ((sib & 0x38) != 0x20 || (rex & 2) != 0) continue; // no index register (plain [r12])
+      if (((sib & 7) | (want_b << 3)) != nc_reg) continue;
+      disp = code[j + 4];
+      after = j + 5;
+    } else {
+      if (((modrm & 7) | (want_b << 3)) != nc_reg) continue;
+      disp = code[j + 3];
+      after = j + 4;
+    }
+    if (disp < 0x10 || disp > 0x60 || (disp & 7) != 0) continue;
+    int dst_reg = ((modrm >> 3) & 7) | ((rex & 0x04) ? 8 : 0);
+    for (size_t k = after; k + 4 <= len && k < after + 20; k++) {
+      // cmp $0x9, %dst_reg  ->  REX.W 83 /7 09
+      uint8_t crex = code[k];
+      if ((crex & 0xfe) != 0x48) continue; // REX.W, R/X clear
+      if ((crex & 1) != (dst_reg >> 3)) continue;
+      if (code[k + 1] != 0x83 || (code[k + 2] & 0xf8) != 0xf8) continue;
+      if ((code[k + 2] & 7) != (dst_reg & 7) || code[k + 3] != 0x09) continue;
+      // Old enum layout: mov 0x18(%rsi), %r15 (heap len) is followed in the
+      // inline branch by mov 0x8(%rsi), %r15 before cmp $9, %r15. Reject a
+      // reload of the same base/dst with a different displacement.
+      int reloaded = 0;
+      if ((nc_reg & 7) != 4) {
+        for (size_t p = after; p + 4 <= k; p++) {
+          uint8_t prex = code[p];
+          if ((prex & 0xf8) != 0x48 || code[p + 1] != 0x8b || (prex & 1) != want_b) continue;
+          uint8_t pm = code[p + 2];
+          if ((pm & 0xc7) != (0x40 | (nc_reg & 7))) continue;
+          int pr = ((pm >> 3) & 7) | ((prex & 0x04) ? 8 : 0);
+          if (pr == dst_reg && code[p + 3] != disp) { reloaded = 1; break; }
+        }
+      }
+      if (reloaded) continue;
+      return (int)disp;
+    }
+  }
+  return -1;
+}
+
 // Returns 1 if fBridgeFontRef was positively identified, 0 otherwise (fail closed).
 static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exec_e) {
-  size_t found_bref = 0, found_nc = 0, nc_pos = 0;
-  for (size_t i = 0; i + 7 <= 220; i++) {
+  size_t avail = exec_e > (uintptr_t)gm ? (size_t)(exec_e - (uintptr_t)gm) : 0;
+  size_t found_bref = 0;
+  size_t bref_limit = avail < 220 ? avail : 220;
+  for (size_t i = 0; i + 7 <= bref_limit; i++) {
     // mov disp32(%rsi/%r14), %rdi  ->  48/49 8b be <disp32>
-    if (!found_bref && (gm[i] == 0x48 || gm[i] == 0x49) && gm[i + 1] == 0x8b && gm[i + 2] == 0xbe) {
+    if ((gm[i] == 0x48 || gm[i] == 0x49) && gm[i + 1] == 0x8b && gm[i + 2] == 0xbe) {
       int32_t d;
       memcpy(&d, gm + i + 3, 4);
-      if (d >= 0x70 && d <= 0x180 && (d & 7) == 0) found_bref = (size_t)d;
-    }
-    // mov disp32(%rsi/%r14), %rsi  ->  48/49 8b b6 <disp32>
-    if (found_bref && !found_nc && (gm[i] == 0x48 || gm[i] == 0x49) && gm[i + 1] == 0x8b && gm[i + 2] == 0xb6) {
-      int32_t d;
-      memcpy(&d, gm + i + 3, 4);
-      if ((size_t)d > found_bref && (size_t)d <= found_bref + 32 && (d & 7) == 0) {
-        found_nc = (size_t)d;
-        nc_pos = i + 7;
+      if (d >= 0x70 && d <= 0x180 && (d & 7) == 0) {
+        found_bref = (size_t)d;
         break;
       }
     }
   }
   if (!found_bref) return 0;
   ctx_bref_off = found_bref;
-  ctx_ncoords_off = found_nc ? found_nc : (found_bref + 8);
   ctx_nc_layout = NC_LAYOUT_ENUM_V1;
   ctx_nc_base = 0;
-  // Inspect the first Rust FFI callee taking nc in %rsi (unhinted_advance_width_or_zero)
-  // to detect whether BridgeNormalizedCoords uses the newer SmallVec Location layout
-  // (`mov disp8(%rsi), %reg; ...; cmp $9, %reg`).
-  if (nc_pos > 0 && exec_s < exec_e) {
-    for (size_t i = nc_pos; i + 5 <= 220; i++) {
-      if (gm[i] != 0xe8) continue;
-      int32_t disp;
-      memcpy(&disp, gm + i + 1, 4);
-      uintptr_t target = (uintptr_t)(gm + i + 5) + (intptr_t)disp;
-      if (target < exec_s || target + 96 > exec_e || (target & 15) != 0) continue;
-      const uint8_t *fn = (const uint8_t *)target;
-      int is_pro = (fn[0] == 0x55 && fn[1] == 0x48 && fn[2] == 0x89 && fn[3] == 0xe5) ||
-                   (fn[0] == 0xf3 && fn[1] == 0x0f && fn[2] == 0x1e && fn[3] == 0xfa);
-      if (!is_pro) continue;
-      for (size_t j = 0; j + 8 <= 96; j++) {
-        // mov disp8(%rsi), %r64  ->  48/4c 8b <mod=01, rm=110 (6)> <disp8>
-        if ((fn[j] == 0x48 || fn[j] == 0x4c) && fn[j + 1] == 0x8b &&
-            (fn[j + 2] & 0xc7) == 0x46) {
-          uint8_t off = fn[j + 3];
-          if (off >= 0x10 && off <= 0x60 && (off & 7) == 0) {
-            for (size_t k = j + 4; k + 4 <= j + 20 && k + 4 <= 96; k++) {
-              if ((fn[k] == 0x48 || fn[k] == 0x49) && fn[k + 1] == 0x83 &&
-                  (fn[k + 2] & 0xf8) == 0xf8 && fn[k + 3] == 0x09) {
-                ctx_nc_layout = NC_LAYOUT_SMALLVEC;
-                ctx_nc_base = (size_t)(off - 0x10);
-                return 1;
-              }
-            }
-          }
+  size_t best_nc = 0;
+
+  // Scan a wider window for `mov disp32(%base), %dst` loads of fields after
+  // fBridgeFontRef (candidate fBridgeNormalizedCoords offsets), then check
+  // either inline (LTO inlining of unhinted_advance_width_or_zero) or the
+  // first valid callee taking it in %rsi (non-LTO) for SmallVec access.
+  size_t scan_len = avail < 900 ? avail : 900;
+  for (size_t i = 0; i + 7 <= scan_len; i++) {
+    uint8_t rex = gm[i];
+    if ((rex & 0xf8) != 0x48 || gm[i + 1] != 0x8b) continue; // REX.W + mov
+    uint8_t modrm = gm[i + 2];
+    if ((modrm & 0xc0) != 0x80) continue; // mod=10 (disp32)
+    if ((modrm & 7) == 4 || (modrm & 7) == 5) continue; // SIB / rbp(r13)
+    int32_t d;
+    memcpy(&d, gm + i + 3, 4);
+    if (d <= 0 || (size_t)d <= found_bref || (size_t)d > found_bref + 32 || (d & 7) != 0) continue;
+    if (!best_nc || (size_t)d < best_nc) best_nc = (size_t)d;
+
+    int dst_reg = ((modrm >> 3) & 7) | ((rex & 0x04) ? 8 : 0);
+    size_t after = i + 7;
+    size_t rem = avail > after ? avail - after : 0;
+    if (rem > 128) rem = 128;
+
+    int off = scan_smallvec_access(gm + after, rem, dst_reg);
+    if (off >= 0) {
+      ctx_ncoords_off = (size_t)d;
+      ctx_nc_layout = NC_LAYOUT_SMALLVEC;
+      ctx_nc_base = (size_t)(off - 0x10);
+      return 1;
+    }
+
+    if (dst_reg == 6 && exec_s < exec_e) {
+      for (size_t k = after; k + 5 <= after + rem; k++) {
+        if (gm[k] != 0xe8) continue;
+        int32_t disp;
+        memcpy(&disp, gm + k + 1, 4);
+        uintptr_t target = (uintptr_t)(gm + k + 5) + (intptr_t)disp;
+        if (target < exec_s || target + 96 > exec_e || (target & 15) != 0) continue;
+        const uint8_t *fn = (const uint8_t *)target;
+        int is_pro = (fn[0] == 0x55 && fn[1] == 0x48 && fn[2] == 0x89 && fn[3] == 0xe5) ||
+                     (fn[0] == 0xf3 && fn[1] == 0x0f && fn[2] == 0x1e && fn[3] == 0xfa);
+        if (!is_pro) continue;
+        off = scan_smallvec_access(fn, 96, 6);
+        if (off >= 0) {
+          ctx_ncoords_off = (size_t)d;
+          ctx_nc_layout = NC_LAYOUT_SMALLVEC;
+          ctx_nc_base = (size_t)(off - 0x10);
+          return 1;
         }
+        break;
       }
-      break;
     }
   }
+  ctx_ncoords_off = best_nc ? best_nc : (found_bref + 8);
   return 1;
 }
 

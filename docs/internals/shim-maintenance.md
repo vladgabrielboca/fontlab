@@ -102,8 +102,8 @@ Direct links:
 | `SkFontationsScalerContext::generateImage` | Auto-detected | 1–3 hop caller BFS from `LCD_STOCK` LEA, matched by `looks_like_fontations_gen_image()` (`0x2a(%rsi)` compared to `1`) |
 | `SkFontationsScalerContext` vtable | Auto-detected | `vt[2]` = `generateMetrics`, `vt[3]` = `generateImage`, `vt[0..6]` all in `.text` |
 | `ctx->fBridgeFontRef` (`ctx_bref_off`) | Auto-detected | First `mov disp32(%rsi/%r14), %rdi` in `generateMetrics` (`0x70..0x180`, 8-byte aligned; typically `+0xb8`) |
-| `ctx->fBridgeNormalizedCoords` (`ctx_ncoords_off`) | Auto-detected | Next `mov disp32(%rsi/%r14), %rsi` within `+32` of `bref` (typically `+0xc0`) |
-| `BridgeNormalizedCoords` layout (`ctx_nc_layout`, `ctx_nc_base`) | Auto-detected | Inspects first callee (`unhinted_advance_width_or_zero`): `mov disp8(%rsi), %r64; ...; cmp $9, %r64` → `NC_LAYOUT_SMALLVEC` at `disp8 - 0x10`; else `NC_LAYOUT_ENUM_V1` at `+0x0` |
+| `ctx->fBridgeNormalizedCoords` (`ctx_ncoords_off`) | Auto-detected | Smallest `mov disp32(%base), %dst` in the 900-byte scan within `+32` of `bref` (typically `+0xc0`) |
+| `BridgeNormalizedCoords` layout (`ctx_nc_layout`, `ctx_nc_base`) | Auto-detected | Scans 900 bytes of `generateMetrics` for loads in `(bref, bref+32]`; checks inline (LTO) code right after the load and, when the pointer loads into `%rsi`, the first valid callee (`unhinted_advance_width_or_zero`) for `mov disp8(%reg), %r64; ...; cmp $9, %r64` → `NC_LAYOUT_SMALLVEC` at `disp8 - 0x10`; else `NC_LAYOUT_ENUM_V1` at `+0x0` |
 | `BridgeFontRef` fields | Hardcoded | `data` at `+0`, `len` at `+8`, `ttc_index` (`u32`) at `+32` (`extract_font_ref()`) |
 | `SkScalerContext` base fields | Hardcoded | `fRec` at `ctx + 8` (`textSize` +4, `preScaleX` +8, `preSkewX` +12, `post2x2` +16..+28, `frameWidth` +32, `maskFormat` +52, `flags` +54); `fPathEffect` at `ctx + 0x48`; `fMaskFilter` at `ctx + 0x50`; `fPreBlend.fG` at `ctx + 0x68` |
 | `SkGlyph` fields | Hardcoded | `fWidth` at `+0`, `fHeight` at `+2`, `fMaskFormat` at `+0x28`, `fScalerContextBits` at `+0x2a`, `fID` (`SkPackedGlyphID`) at `+0x2c` |
@@ -143,7 +143,7 @@ When `FONTLAB_SHIM_DEBUG=1` prints `hooked pid=... vt=... gm=0x... gi=0x...`, or
   mov    0x18(%r15), %r15      ; heap ptr at nc + 0x18
   ```
   For static fonts, the empty `Vec` at `+0x00` held `{cap=0, ptr=0x4, len=0}`, which the old enum decoder misread as `tag=0, len=4`, tripping `n > e->naxis` (`4 > 2`) on `InterVariable.ttf`.
-- **Fix:** `detect_ctx_offsets()` now inspects the first callee of `generateMetrics` (`unhinted_advance_width_or_zero`) for `mov disp8(%rsi), %r64; ...; cmp $9, %r64` and sets `ctx_nc_layout = NC_LAYOUT_SMALLVEC`, `ctx_nc_base = disp8 - 0x10`, keeping `NC_LAYOUT_ENUM_V1` for older Electron/CEF binaries (like Vesktop).
+- **Fix:** `detect_ctx_offsets()` scans a 900-byte window of `generateMetrics` for candidate `fBridgeNormalizedCoords` loads (smallest offset in `(bref, bref + 32]`), then checks for `mov disp8(%reg), %r64; ...; cmp $9, %r64` inline after the load (LTO builds that inline `unhinted_advance_width_or_zero`) or in its first valid `%rsi` callee (non-LTO builds). A match sets `ctx_nc_layout = NC_LAYOUT_SMALLVEC`, `ctx_nc_base = disp8 - 0x10`, keeping `NC_LAYOUT_ENUM_V1` for older Electron/CEF binaries (like Vesktop).
 
 ## 8. Verification checklist after patching `chromium/text-shim.c`
 
