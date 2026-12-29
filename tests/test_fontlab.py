@@ -1329,6 +1329,71 @@ class ExcludeAppsTest(TempHome):
         self.assertEqual(out_helper, "unset|unset|arg")
         self.assertEqual(list(sdir.glob("status-*.bin")), [])
 
+        # Non-rendering Chromium subprocesses (--type=crashpad-handler, network --type=utility) are skipped;
+        # print compositor utility subprocesses remain active.
+        for extra_args in (("--type=crashpad-handler",),
+                           ("--type=utility", "--utility-sub-type=network.mojom.NetworkService")):
+            out_skip = subprocess.run([str(d / "chromium"), "-c", code, *extra_args], env=env,
+                                      capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out_skip, f"unset|unset|{' '.join(extra_args)}")
+            self.assertEqual(list(sdir.glob("status-*.bin")), [])
+        out_print = subprocess.run(
+            [str(d / "chromium"), "-c", code, "--type=utility",
+             "--utility-sub-type=printing.mojom.PrintCompositor"],
+            env=env, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertIn(str(paths.P.chromium_fonts_conf), out_print)
+        self.assertTrue(list(sdir.glob("status-*.bin")))
+        for f in sdir.glob("status-*.bin"):
+            f.unlink()
+
+        # ELECTRON_RUN_AS_NODE=1 skips Electron binaries (resources/app.asar) without stripping LD_PRELOAD,
+        # while browsers (BROWSER_EXES) still hook even if ELECTRON_RUN_AS_NODE=1 is in the environment.
+        elec = self.home / "elec"
+        (elec / "resources").mkdir(parents=True)
+        shutil.copy2(sys.executable, elec / "myelectron")
+        for n in ("icudtl.dat", "resources.pak", "resources/app.asar"):
+            (elec / n).write_text("")
+        env_node = dict(env, ELECTRON_RUN_AS_NODE="1")
+        out_node = subprocess.run([str(elec / "myelectron"), "-c", code, "arg"], env=env_node,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        self.assertTrue(out_node.startswith("unset|"))
+        self.assertIn("fontlab-text-shim.so", out_node)
+        self.assertEqual(list(sdir.glob("status-*.bin")), [])
+        out_browser_in_node = subprocess.run([str(d / "chromium"), "-c", code, "arg"], env=env_node,
+                                             capture_output=True, text=True, check=True).stdout.strip()
+        self.assertIn(str(paths.P.chromium_fonts_conf), out_browser_in_node)
+        self.assertTrue(list(sdir.glob("status-*.bin")))
+
+    @unittest.skipUnless(shutil.which("cc") and os.uname().machine == "x86_64", "needs a C compiler on x86-64")
+    def test_shim_rva_cache_round_trip_and_invalidation(self) -> None:
+        src, so = self.home / "cache_test.c", self.home / "cache_test.so"
+        src.write_text(f'#include "{self.REPO / "chromium/text-shim.c"}"\n'
+                       "int test_cache(const char *dir) {\n"
+                       "  setenv(\"FONTLAB_SHIM_CACHE_DIR\", dir, 1);\n"
+                       "  ObjIdentity id = { SHIM_ID_BUILD_ID, 20, {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20} };\n"
+                       "  ctx_bref_off = 0xb8; ctx_ncoords_off = 0xc0; ctx_nc_layout = NC_LAYOUT_SMALLVEC; ctx_nc_base = 0x18;\n"
+                       "  ShimCacheEntry ent;\n"
+                       "  if (read_shim_cache(&id, 0x100000, &ent)) return -1;\n"
+                       "  write_shim_cache(&id, 0x100000, 2, 0x12340, 0x23450, 0x34560);\n"
+                       "  if (!read_shim_cache(&id, 0x100000, &ent)) return -2;\n"
+                       "  if (ent.hop != 2 || ent.gm_rva != 0x12340 || ent.gi_rva != 0x23450 || ent.vtbl_rva != 0x34560) return -3;\n"
+                       "  if (ent.bref_off != 0xb8 || ent.ncoords_off != 0xc0 || ent.nc_layout != 1 || ent.nc_base != 0x18) return -4;\n"
+                       "  if (read_shim_cache(&id, 0x200000, &ent)) return -5;\n"
+                       "  id.bytes[0] = 99;\n"
+                       "  if (read_shim_cache(&id, 0x100000, &ent)) return -6;\n"
+                       "  return 0;\n"
+                       "}\n")
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(so), str(src), "-ldl"], check=True)
+        fn = ctypes.CDLL(str(so)).test_cache
+        fn.argtypes, fn.restype = [ctypes.c_char_p], ctypes.c_int
+        cdir = self.home / "shim-cache"
+        self.assertEqual(fn(os.fsencode(cdir)), 0)
+        # Corrupting the cache file must fail closed cleanly.
+        files = list(cdir.glob("v1-*.bin"))
+        self.assertEqual(len(files), 1)
+        files[0].write_bytes(b"BAD!" * 10)
+        self.assertEqual(fn(os.fsencode(cdir)), 0)
+
     def test_tui_apps_tab_state_and_toggling(self) -> None:
         from fontlab import tui
         fake_scr = mock.MagicMock()

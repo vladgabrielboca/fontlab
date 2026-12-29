@@ -383,16 +383,49 @@ def session_env_enabled() -> bool:
     return paths.P.environment_d_conf.exists() or uwsm_env_enabled()
 
 
+# Directories that never contain Chromium/Electron/CEF installs; pruning them keeps
+# discover_apps() (~20-40 ms) from walking huge icon/locale/kernel/profile-cache trees.
+_SKIP_DISCOVER_DIRS = frozenset({
+    "icons", "locale", "locales", "man", "doc", "docs", "info", "fonts", "terminfo",
+    "zoneinfo", "modules", "firmware", "kbd", "i18n", "vim", "nvim", "help", "mime",
+    "sounds", "themes", "backgrounds", "wallpapers", "texlive", "texmf", "gtk-doc",
+    "gir-1.0", "gettext", "groff", "perl5", "ruby", "go", "rustlib", "gcc", "clang",
+    "node_modules", "__pycache__", ".git", ".cache", "Trash",
+    "Cache", "Code Cache", "GPUCache", "IndexedDB", "Local Storage", "Session Storage",
+    "Service Worker", "blob_storage", "DawnCache", "GrShaderCache", "ShaderCache",
+    "GraphiteDawnCache", "Extensions", "Crash Reports", "BrowserMetrics", "Safe Browsing",
+    "Default", "Profile 1", "Profile 2", "SingletonSocket", "WidevineCdm",
+})
+
+
+def _skip_discover_dir(name: str) -> bool:
+    return (name in _SKIP_DISCOVER_DIRS or name.startswith(("python", "perl", "gcc-", "llvm-")))
+
+
 def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path]]:
     """Find installed Chromium/Electron/CEF binaries or libcef.so/libelectron*.so on disk.
     Read-only filesystem scan (never launches apps); deduplicated by real path."""
     if roots is None:
         home = paths.P.home
-        roots = (Path("/opt"), Path("/usr/lib"), Path("/usr/lib64"), Path("/usr/share"),
-                 paths.P.data_root, paths.P.config_root, home / ".local/share", home / ".local/opt")
+        raw_roots = (Path("/opt"), Path("/usr/lib"), Path("/usr/lib64"), Path("/usr/share"),
+                     paths.P.data_root, paths.P.config_root, home / ".local/share", home / ".local/opt")
         tmp = Path("/tmp")
         if tmp.is_dir():
-            roots = (*roots, *(p for p in sorted(tmp.glob(".mount_*")) if p.is_dir()))
+            raw_roots = (*raw_roots, *(p for p in sorted(tmp.glob(".mount_*")) if p.is_dir()))
+        # Deduplicate symlinks/aliases (e.g. /usr/lib64 -> /usr/lib, data_root == ~/.local/share).
+        deduped: list[Path] = []
+        seen_roots: set[Path] = set()
+        for r in raw_roots:
+            if not r.is_dir():
+                continue
+            try:
+                rr = r.resolve()
+            except OSError:
+                continue
+            if rr not in seen_roots:
+                seen_roots.add(rr)
+                deduped.append(r)
+        roots = tuple(deduped)
 
     found: list[tuple[str, Path]] = []
     seen_real: set[Path] = set()
@@ -400,10 +433,13 @@ def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path
         if not root.is_dir():
             continue
         base_depth = len(root.parts)
+        max_depth = 2 if root in (Path("/usr/share"), Path("/usr/lib"), Path("/usr/lib64")) else 4
         for dirpath, dirnames, filenames in os.walk(root):
             depth = len(Path(dirpath).parts) - base_depth
-            if depth >= 4:
+            if depth >= max_depth:
                 dirnames[:] = []
+            elif dirnames:
+                dirnames[:] = [dn for dn in dirnames if not _skip_discover_dir(dn)]
             if "icudtl.dat" not in filenames:
                 continue
             d = Path(dirpath)
@@ -462,6 +498,22 @@ _PROBE_ERRORS = {
 }
 
 
+_PROBE_FN_CACHE: dict[tuple[str, int, int], object] = {}
+
+
+def _probe_fn(so: Path):
+    st = so.stat()
+    key = (str(so), st.st_ino, st.st_mtime_ns)
+    fn = _PROBE_FN_CACHE.get(key)
+    if fn is None:
+        lib = ctypes.CDLL(str(so))
+        fn = lib.fontlab_probe_elf
+        fn.argtypes = [ctypes.c_char_p]
+        fn.restype = ctypes.c_int
+        _PROBE_FN_CACHE[key] = fn
+    return fn
+
+
 def probe_app(binary: Path, shim_path: Path | None = None) -> tuple[bool, str]:
     """Check whether `binary` is hookable by fontlab-text-shim.so (read-only ELF probe).
     Uses fontlab_probe_elf() inside the compiled shim so doctor matches runtime 1:1."""
@@ -469,14 +521,11 @@ def probe_app(binary: Path, shim_path: Path | None = None) -> tuple[bool, str]:
     if not so.exists():
         return False, "shim not installed"
     try:
-        lib = ctypes.CDLL(str(so))
-        fn = lib.fontlab_probe_elf
+        fn = _probe_fn(so)
     except AttributeError:
         return False, "rebuild shim with ./install.sh to probe apps"
     except OSError as e:
         return False, f"shim probe unavailable ({e})"
-    fn.argtypes = [ctypes.c_char_p]
-    fn.restype = ctypes.c_int
     rc = int(fn(os.fsencode(binary)))
     if rc > 0:
         return True, f"hookable, hop {rc}"

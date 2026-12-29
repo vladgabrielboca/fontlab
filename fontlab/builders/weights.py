@@ -42,7 +42,7 @@ def at_weight(base, variable, method, axes, wght):
     """The face `base` rebuilt at weight wght from `variable`."""
     if method == "instance":
         f = instance(variable, {**axes, "wght": wght})
-        _take_identity(f, TTFont(base))
+        _take_identity(f, TTFont(base, lazy=True))
         return f
     if method == "graft":
         donor = instantiateVariableFont(TTFont(variable), {**axes, "wght": wght}, inplace=True)
