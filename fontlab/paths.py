@@ -112,8 +112,13 @@ class Paths:
     @property
     def session_env_conf(self) -> Path:
         """Optional UWSM env file (~/.config/uwsm/env), managed when UWSM is present.
-        fontlab owns one marked block in it that adds the shim to LD_PRELOAD."""
+        fontlab owns one marked block in it for session environment variables."""
         return self.config_root / "uwsm/env"
+
+    @property
+    def gtk4_settings(self) -> Path:
+        """GTK4 settings.ini; fontlab updates only the font rendering keys in [Settings]."""
+        return self.config_root / "gtk-4.0/settings.ini"
 
     @property
     def runtime_dir(self) -> Path:

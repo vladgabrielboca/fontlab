@@ -68,6 +68,11 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("small_bold", "Rendering", "GTK fake bold (<14px)", ("off", "on"), "off",
             "fontconfig synthetic bold for text smaller than 14px. Icon fonts are excluded.",
             "GTK/Pango apps only (Chromium and Qt ignore it)"),
+    Setting("qml_native_text", "Rendering", "Qt Quick native text", ("off", "on"), "off",
+            "Sets QML_DISABLE_DISTANCEFIELD=1 and QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough "
+            "in your session environment so Qt Quick / QML apps draw native FreeType outlines "
+            "instead of blurry signed distance fields.",
+            "Qt Quick / QML apps; restart those apps or log out and back in"),
     # Fonts: families and weights installed into ~/.local/share/fonts/fontlab.
     Setting("ui_weight", "Fonts", "Inter weight", WEIGHTS, "400",
             "Static weight built for Inter Regular and Italic. 400 = stock.",

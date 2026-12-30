@@ -642,7 +642,7 @@ class Screen:
 
     def restart_shell(self) -> None:
         if not desktop.shell_restart_available():
-            self.message = f"no Omarchy shell here ({desktop.SHELL_RESTART} not found)"
+            self.message = "shell restart not available on this desktop (log out and back in)"
             return
 
         def job(_progress: Callable[[str], None]) -> None:

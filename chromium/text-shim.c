@@ -974,22 +974,19 @@ static VarFace *apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx, int *o
 
 // ---- Locating SkFontationsScalerContext via SkScalerContext's LCD table ----
 // pack4xHToMask() in SkScalerContext.cpp is the only code that reads Skia's compiled-in
-// LCD filter table (uint32[36]). From it we find generateImageFromPath, its caller
-// SkScalerContext::getImage, and SkFontationsScalerContext::generateImage / vtable.
-// Any mismatch leaves Skia untouched.
+// LCD filter table (uint32[36]). From it we find SkFontationsScalerContext::generateImage
+// and its vtable before main() spawns any threads or engages seccomp. Any mismatch fails
+// closed and leaves Skia untouched.
 static const uint32_t LCD_STOCK[36] = {
   3, 11, 28, 51, 64, 57, 36, 16, 5, 1, 0, 0,
   0, 2, 8, 22, 43, 61, 61, 43, 22, 8, 2, 0,
   0, 0, 1, 5, 16, 36, 57, 64, 51, 28, 11, 3};
 
-typedef void (*get_img_fn)(void *, void *, void *, long, long, long, long);
 typedef void (*gen_metrics_fn)(void *, void *, const void *, void *);
 typedef void (*gen_image_fn)(void *, const void *, void *);
 
-static get_img_fn orig_get_img = NULL;
 static gen_metrics_fn orig_gen_metrics = NULL;
 static gen_image_fn orig_gen_image = NULL;
-static uintptr_t skia_lo, skia_hi;
 static uintptr_t fontations_vtbl = 0;
 static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1343,11 +1340,17 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
   orig(ctx, glyph, img_buf);
 }
 
+static int has_endbr64(const uint8_t *p) {
+  return p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e && p[3] == 0xfa;
+}
+
 // Decode only safe, position-independent x86-64 prologue instructions. Returns total
-// instruction-aligned byte count >= 14, or 0 if any instruction is unrecognized/RIP-relative.
+// instruction-aligned byte count >= 14 (or >= 18 when fn starts with endbr64, so endbr64
+// stays intact for hardware Intel CET/IBT), or 0 if any instruction is unrecognized.
 static size_t safe_prologue_len(const uint8_t *p) {
+  size_t need = has_endbr64(p) ? 18 : 14;
   size_t off = 0;
-  while (off < 14 && off < 48) {
+  while (off < need && off < 52) {
     uint8_t b = p[off];
     if (b == 0xf3 && p[off + 1] == 0x0f && p[off + 2] == 0x1e && p[off + 3] == 0xfa) {
       off += 4;   // endbr64
@@ -1379,47 +1382,83 @@ static size_t safe_prologue_len(const uint8_t *p) {
       return 0;
     }
   }
-  return (off >= 14 && off <= 48) ? off : 0;
+  return (off >= need && off <= 52) ? off : 0;
+}
+
+// Allocate a trampoline page preferably within +/-2 GiB of near_addr so the trampoline
+// can return via a direct 5-byte `jmp rel32` (never triggering Intel CET/IBT on fn+plen).
+static uint8_t *alloc_trampoline_page(uintptr_t near_addr, size_t pg) {
+  static const intptr_t deltas[] = {
+    -0x2000000L, 0x2000000L, -0x10000000L, 0x10000000L, -0x40000000L, 0x40000000L
+  };
+  uintptr_t mask = ~(uintptr_t)(pg - 1);
+  for (size_t i = 0; i < sizeof deltas / sizeof deltas[0]; i++) {
+    intptr_t cand = (intptr_t)(near_addr & mask) + deltas[i];
+    if (cand < 0x10000L) continue;
+    void *p = mmap((void *)(uintptr_t)cand, pg, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) continue;
+    intptr_t diff = (intptr_t)near_addr - (intptr_t)((uintptr_t)p + 64);
+    if (diff >= -0x7f000000L && diff <= 0x7f000000L) return (uint8_t *)p;
+    munmap(p, pg);
+  }
+  void *p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : (uint8_t *)p;
 }
 
 static void *install_trampoline(uint8_t *fn, void *hook, void **orig_out) {
+  size_t patch_off = has_endbr64(fn) ? 4 : 0;
   size_t plen = safe_prologue_len(fn);
-  if (!plen) return NULL;
+  if (!plen || plen < patch_off + 14) return NULL;
   long pg = sysconf(_SC_PAGESIZE);
   if (pg <= 0) return NULL;
-  uint8_t *tramp = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (tramp == MAP_FAILED) return NULL;
-  memcpy(tramp, fn, plen);
-  tramp[plen]     = 0xff;
-  tramp[plen + 1] = 0x25;
-  memset(tramp + plen + 2, 0, 4);
   uintptr_t ret_addr = (uintptr_t)fn + plen;
-  memcpy(tramp + plen + 6, &ret_addr, 8);
+  uint8_t *tramp = alloc_trampoline_page(ret_addr, (size_t)pg);
+  if (!tramp) return NULL;
+  // Copy fn[0..plen] verbatim (preserves endbr64 at tramp[0..3] for indirect orig() calls).
+  memcpy(tramp, fn, plen);
+  intptr_t rel = (intptr_t)ret_addr - (intptr_t)((uintptr_t)(tramp + plen + 5));
+  if (rel >= INT32_MIN && rel <= INT32_MAX) {
+    int32_t disp = (int32_t)rel;
+    tramp[plen] = 0xe9;
+    memcpy(tramp + plen + 1, &disp, 4);
+  } else {
+    tramp[plen]     = 0xff;
+    tramp[plen + 1] = 0x25;
+    memset(tramp + plen + 2, 0, 4);
+    memcpy(tramp + plen + 6, &ret_addr, 8);
+  }
   if (mprotect(tramp, (size_t)pg, PROT_READ | PROT_EXEC)) {
     munmap(tramp, (size_t)pg);
     return NULL;
   }
-  uintptr_t pa = (uintptr_t)fn & ~(uintptr_t)(pg - 1);
-  uintptr_t pe = ((uintptr_t)fn + plen + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
+  uint8_t *dst = fn + patch_off;
+  size_t dst_len = plen - patch_off;
+  uintptr_t pa = (uintptr_t)dst & ~(uintptr_t)(pg - 1);
+  uintptr_t pe = ((uintptr_t)dst + dst_len + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
   if (mprotect((void *)pa, pe - pa, PROT_READ | PROT_WRITE)) {
     munmap(tramp, (size_t)pg);
     return NULL;
   }
   // Publish the trampoline before patching fn so concurrent threads never observe NULL.
   if (orig_out) __atomic_store_n(orig_out, (void *)tramp, __ATOMIC_RELEASE);
-  // Write the upper bytes and NOPs first, then publish the leading 8 bytes with a single
-  // aligned atomic store (fn is 16-byte aligned) to avoid tearing the jump opcode.
+  // Leave fn[0..3] (endbr64) intact when present; patch the 14-byte jump at fn + patch_off.
   uintptr_t hook_addr = (uintptr_t)hook;
   uint8_t patch[14];
   patch[0] = 0xff;
   patch[1] = 0x25;
   memset(patch + 2, 0, 4);
   memcpy(patch + 6, &hook_addr, 8);
-  memcpy(fn + 8, patch + 8, 6);
-  for (size_t i = 14; i < plen; i++) fn[i] = 0x90;
-  uint64_t head;
-  memcpy(&head, patch, 8);
-  __atomic_store_n((uint64_t *)fn, head, __ATOMIC_RELEASE);
+  memcpy(dst + 8, patch + 8, 6);
+  for (size_t i = 14; i < dst_len; i++) dst[i] = 0x90;
+  if (((uintptr_t)dst & 7) == 0) {
+    uint64_t head;
+    memcpy(&head, patch, 8);
+    __atomic_store_n((uint64_t *)dst, head, __ATOMIC_RELEASE);
+  } else {
+    memcpy(dst, patch, 8);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+  }
   mprotect((void *)pa, pe - pa, PROT_READ | PROT_EXEC);
   return tramp;
 }
@@ -1604,28 +1643,6 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
   return ok;
 }
 
-static uintptr_t skia_exec_lo, skia_exec_hi;
-
-static void hook_get_img(void *a0, void *a1, void *a2, long a3, long a4, long a5, long a6) {
-  if (ft_ready && !__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) &&
-      !__atomic_load_n(&hook_attempted, __ATOMIC_ACQUIRE) && readable_ptr(a0)) {
-    uintptr_t vtbl = *(uintptr_t *)a0;
-    if (vtbl >= skia_lo && vtbl + 56 <= skia_hi && !(vtbl & 7)) {
-      const uintptr_t *vt = (const uintptr_t *)vtbl;
-      int vt_ok = 1;
-      for (int i = 0; i < 7; i++) {
-        if (vt[i] < skia_exec_lo || vt[i] >= skia_exec_hi) { vt_ok = 0; break; }
-      }
-      if (vt_ok && vt[3] + 128 <= skia_exec_hi &&
-          looks_like_fontations_gen_image((const uint8_t *)vt[3])) {
-        hook_fontations_vtable(vtbl, skia_exec_lo, skia_exec_hi);
-      }
-    }
-  }
-  get_img_fn orig = __atomic_load_n(&orig_get_img, __ATOMIC_ACQUIRE);
-  orig(a0, a1, a2, a3, a4, a5, a6);
-}
-
 // Walk backwards from pc inside [exec_start, exec_end) to find the enclosing function's
 // `push %rbp; mov %rsp, %rbp`, aligned to 16 bytes and preceded by padding (int3/nop/ret) or
 // by a 5-byte `jmp rel32` tail call that ends exactly there (VS Code 1.151's generateImage).
@@ -1642,24 +1659,6 @@ static uint8_t *find_enclosing_prologue(uintptr_t exec_start, uintptr_t pc) {
       return (uint8_t *)a;
   }
   return NULL;
-}
-
-static uintptr_t find_unique_call(uintptr_t start, uintptr_t end, uintptr_t target, int *count) {
-  const uint8_t *b = (const uint8_t *)start;
-  size_t len = end - start;
-  uintptr_t hit = 0;
-  int n = 0;
-  for (size_t i = 0; i + 5 <= len; i++) {
-    if (b[i] != 0xe8) continue;
-    int32_t disp;
-    memcpy(&disp, b + i + 1, 4);
-    if ((uintptr_t)(start + i + 5 + (intptr_t)disp) == target) {
-      hit = start + i;
-      n++;
-    }
-  }
-  *count = n;
-  return hit;
 }
 
 // Check if fn looks like SkFontationsScalerContext::generateImage: reads glyph.extraBits()
@@ -2248,7 +2247,7 @@ static int accept_runtime_topdown(const uint8_t *caller, size_t foff, int hop, v
 static void install_skia_hooks(const struct skia_scan *s) {
   uintptr_t exec_start = s->exec_start, exec_end = s->exec_end;
   uintptr_t lcd_table_addr = (uintptr_t)s->hit;
-  if (orig_get_img || exec_end <= exec_start + 16) return;
+  if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) || exec_end <= exec_start + 16) return;
   const uint8_t *b = (const uint8_t *)exec_start;
   size_t len = exec_end - exec_start;
 
@@ -2369,22 +2368,8 @@ static void install_skia_hooks(const struct skia_scan *s) {
     ncur = nnext;
   }
 
-  // Fallback (builds where Fontations::generateImage wasn't matched statically):
-  // hook SkScalerContext::getImage and discover SkFontationsScalerContext's vtable on first call.
-  int callers = 0;
-  uintptr_t call_pc = find_unique_call(exec_start, exec_end, fn_va, &callers);
-  if (callers == 1) {
-    fn = find_enclosing_prologue(exec_start, call_pc);
-    if (!fn) return;
-    int parent_callers = 0;
-    find_unique_call(exec_start, exec_end, (uintptr_t)fn, &parent_callers);
-    if (parent_callers < 1) return;
-  } else if (callers < 2) {
-    return;
-  }
-  if (install_trampoline(fn, (void *)&hook_get_img, (void **)&orig_get_img) && shim_debug) {
-    fprintf(stderr, "[fontlab-shim] fallback getImage hooked pid=%d fn=%p\n", (int)getpid(), (void *)fn);
-  }
+  if (shim_debug)
+    fprintf(stderr, "[fontlab-shim] skip pid=%d: SkFontationsScalerContext::generateImage not matched at startup\n", (int)getpid());
 }
 
 static int skia_object(const char *name) {
@@ -2424,10 +2409,6 @@ static int scan_object(struct dl_phdr_info *info, size_t size, void *data) {
   if (have_id) {
     ShimCacheEntry ent;
     if (read_shim_cache(&id, (uint64_t)(ex_e - ex_s), &ent)) {
-      skia_lo = lo;
-      skia_hi = hi;
-      skia_exec_lo = ex_s;
-      skia_exec_hi = ex_e;
       if (hook_fontations_cached(info->dlpi_addr, ex_s, ex_e, lo, hi, &ent)) {
         list->hooked_from_cache = 1;
         return 1;   // stop dl_iterate_phdr immediately; zero .rodata/.text scanned
@@ -2496,13 +2477,8 @@ static void patch_skia(void) {
     return;
   }
   for (int i = 0; i < list.ncands; i++) {
-    skia_lo = list.cands[i].lo;
-    skia_hi = list.cands[i].hi;
-    skia_exec_lo = list.cands[i].exec_start;
-    skia_exec_hi = list.cands[i].exec_end;
     install_skia_hooks(&list.cands[i]);
-    if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&orig_get_img, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE))
       return;
   }
 }

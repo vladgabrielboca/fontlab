@@ -92,6 +92,7 @@ Most apps read font settings on startup. Restart an app after changing settings 
 | `hinting` | Desktop hinting | Grid fitting for GTK, Qt, terminals, and Firefox (`none`, `slight`, `medium`, `full`). Chromium uses `chromium_hinting` |
 | `mono_hinting` | Monospace hinting | Separate hinting for monospace fonts so terminal cell widths stay stable |
 | `small_bold` | GTK fake bold (<14px) | Fontconfig synthetic bold below 14px (GTK/Pango only; Chromium and Qt ignore it) |
+| `qml_native_text` | Qt Quick native text | Sets `QML_DISABLE_DISTANCEFIELD=1` and `QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough` in your session environment so Qt Quick / QML apps draw native FreeType outlines instead of blurry distance fields |
 | `ui_weight` | Inter weight | Static weight built for Inter Regular and Italic (`400` stock up to `500`) |
 | `mono_weight` | JetBrains Mono weight | Static weight built for JetBrains Mono Regular and Italic |
 | `web_fonts` | Default sans/web font | Maps `sans-serif`, `system-ui`, Arial, Helvetica, and Segoe UI to `system` (distro default) or `inter` |
@@ -137,7 +138,7 @@ From `~/.config/fontlab/state.toml`, `fontlab` manages:
 - `~/.config/fontconfig/conf.d/70-fontlab-render.conf` and `71-fontlab-web.conf`
 - `~/.config/fontlab/chromium-text.conf`, `chromium-fonts.conf`, and `chromium-exclude`
 - `~/.config/environment.d/90-fontlab.conf` (and a marked block in `~/.config/uwsm/env` when UWSM is present)
-- GNOME `org.gnome.desktop.interface` font keys, when `gsettings` is available
+- GNOME `org.gnome.desktop.interface` font keys (`font-antialiasing`, `font-hinting`, `font-rendering=manual`) when `gsettings` is available, plus matching font keys in `~/.config/gtk-4.0/settings.ini`
 - A marked block in Vencord/Vesktop/Equibop `quickCss.css`, only for installed clients
 - `/etc/environment`, only when you explicitly apply `freetype_darkening` or `qt_no_synth_bold` with `sudo` (`--system` or `!`)
 

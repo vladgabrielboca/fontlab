@@ -68,7 +68,7 @@ finally:
 |---|---|---|
 | `skip: no unique LCD table found` | Binary name not in `skia_object()`, or Skia changed `LCD_STOCK` | `skia_object()`, `LCD_STOCK`, `scan_object()` |
 | `skip: LCD LEA enclosing functions=0` (or `>1`) | Compiler changed LEA encoding or prologue pattern | `install_skia_hooks()`, `find_enclosing_prologue()` |
-| `fallback getImage hooked` (no `hooked vt=...`) | `SkGlyph::fScalerContextBits` offset (`+0x2a`) or compare instruction changed, or >3 inlining hops | `looks_like_fontations_gen_image()`, BFS loop in `install_skia_hooks()` |
+| `SkFontationsScalerContext::generateImage not matched at startup` | `SkGlyph::fScalerContextBits` offset (`+0x2a`) or compare instruction changed, or >3 inlining hops (fails closed; never patches `.text` post-startup) | `looks_like_fontations_gen_image()`, `scan_gen_img_topdown()`, BFS loop in `install_skia_hooks()` |
 | `hooked ...` missing and `fallback` missing | `detect_ctx_offsets()` failed to find `fBridgeFontRef` in `generateMetrics`, or `safe_prologue_len()` rejected a new instruction | `detect_ctx_offsets()`, `safe_prologue_len()`, `hook_fontations_vtable()` |
 | `hooked ...` prints, `skia_fallback > 0`, `ft_glyphs == 0` | `extract_font_ref()` (`BridgeFontRef` layout) or `read_norm_coords()` (`BridgeNormalizedCoords` layout) or `SkScalerContextRec` / `SkGlyph` offset shifted | `extract_font_ref()`, `read_norm_coords()`, `ft_render_glyph_locked()` |
 | Static fonts work, variable fonts (e.g. `Google Sans Flex`, `InterVariable`) fall back | `BridgeNormalizedCoords` / `skrifa::instance::Location` layout changed | `detect_ctx_offsets()`, `read_norm_coords()`, `apply_var_coords_locked()` |

@@ -106,7 +106,8 @@ def compare_setup(state: State) -> dict[str, str]:
     keyfile.parent.mkdir(parents=True, exist_ok=True)
     keyfile.write_text(f"[org/gnome/desktop/interface]\n"
                        f"font-antialiasing='grayscale'\n"
-                       f"font-hinting='{state['chromium_hinting']}'\n")
+                       f"font-hinting='{state['chromium_hinting']}'\n"
+                       f"font-rendering='manual'\n")
     env["GSETTINGS_BACKEND"] = "keyfile"
     env["XDG_CONFIG_HOME"] = str(xdg)
     env["GTK_USE_PORTAL"] = "0"

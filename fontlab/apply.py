@@ -73,10 +73,13 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
 
     progress("chromium")
     had_session_env = chromium.session_env_enabled()
+    had_qml_env = chromium.session_qml_env_enabled()
     if chromium.apply(state, ctx.shim):
         report.changed.append("chromium")
     if chromium.session_env_enabled() != had_session_env:
         report.notices.append("Chromium shim added to or removed from the session: log out and back in so every app gets it")
+    if chromium.session_qml_env_enabled() != had_qml_env:
+        report.notices.append("Qt Quick native text changed: restart Qt Quick / QML apps or log out and back in")
 
     progress("vencord")
     if vencord.apply(state):
@@ -85,6 +88,10 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
     progress("gsettings")
     if desktop.apply_gsettings(state):
         report.changed.append("gsettings")
+
+    progress("gtk4")
+    if desktop.apply_gtk4_settings(state):
+        report.changed.append("gtk4")
 
     if desktop.environment_pending(state):
         if desktop.apply_environment(state, interactive=system):
@@ -116,6 +123,9 @@ def uninstall(purge: bool = False) -> list[str]:
         shutil.rmtree(p.installed_fonts)
         removed.append(str(p.installed_fonts))
     desktop.reset_gsettings()
+    if desktop.reset_gtk4_settings():
+        removed.append(str(p.gtk4_settings) if not p.gtk4_settings.exists()
+                       else f"fontlab keys in {p.gtk4_settings}")
     if purge:
         for d in (p.sources, p.cache_dir, p.config_dir, p.venv):
             if d.exists():

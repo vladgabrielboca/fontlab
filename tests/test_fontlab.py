@@ -540,7 +540,9 @@ class CompareTest(TempHome):
         self.assertEqual(env["FONTCONFIG_FILE"], str(d / "fonts.conf"))
         self.assertEqual(env["GSETTINGS_BACKEND"], "keyfile")
         self.assertEqual(env["XDG_CONFIG_HOME"], str(d / "xdg"))
-        self.assertIn("font-antialiasing='grayscale'", (d / "xdg/glib-2.0/settings/keyfile").read_text())
+        keyfile_text = (d / "xdg/glib-2.0/settings/keyfile").read_text()
+        self.assertIn("font-antialiasing='grayscale'", keyfile_text)
+        self.assertIn("font-rendering='manual'", keyfile_text)
         self.assertIn("CONTRAST=0.5", Path(env["FONTLAB_TEXT_CONF"]).read_text())
         self.assertEqual(env["LD_PRELOAD"], str(paths.P.shim))
 
@@ -1426,6 +1428,146 @@ class ExcludeAppsTest(TempHome):
         self.assertTrue(scr.row.custom)
         scr.toggle_app(scr.row)
         self.assertEqual(chromium.load_excluded(), [])
+
+
+class ClearstemImprovementsTest(TempHome):
+    REPO = Path(__file__).resolve().parent.parent
+
+    def test_qml_native_text_session_env_with_and_without_shim(self) -> None:
+        env_d = paths.P.environment_d_conf
+        uwsm = paths.P.session_env_conf
+        uwsm.parent.mkdir(parents=True)
+        uwsm.write_text("export FOO=1\n")
+
+        # Without shim, qml_native_text=on still writes Qt Quick vars (and no LD_PRELOAD).
+        st_on = dict(DEFAULTS, qml_native_text="on")
+        self.assertTrue(chromium.apply(st_on, shim=False))
+        self.assertFalse(chromium.session_env_enabled())
+        self.assertTrue(chromium.session_qml_env_enabled())
+        text = env_d.read_text()
+        self.assertNotIn("LD_PRELOAD=", text)
+        self.assertIn("QML_DISABLE_DISTANCEFIELD=1\n", text)
+        self.assertIn("QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n", text)
+        self.assertIn('export QML_DISABLE_DISTANCEFIELD="1"\n', uwsm.read_text())
+        self.assertFalse(chromium.apply(st_on, shim=False))   # idempotent
+
+        # With shim also installed, both LD_PRELOAD and Qt Quick vars coexist in one file/block.
+        self.fake_font(paths.P.shim)
+        self.assertTrue(chromium.apply(st_on, shim=True))
+        self.assertTrue(chromium.session_env_enabled())
+        self.assertTrue(chromium.session_qml_env_enabled())
+        self.assertIn("LD_PRELOAD=", env_d.read_text())
+        self.assertIn("QML_DISABLE_DISTANCEFIELD=1\n", env_d.read_text())
+
+        # Turning qml_native_text back off keeps LD_PRELOAD and drops Qt Quick vars.
+        self.assertTrue(chromium.apply(dict(DEFAULTS), shim=True))
+        self.assertTrue(chromium.session_env_enabled())
+        self.assertFalse(chromium.session_qml_env_enabled())
+        self.assertIn("LD_PRELOAD=", env_d.read_text())
+        self.assertNotIn("QML_DISABLE_DISTANCEFIELD", env_d.read_text())
+        self.assertNotIn("QML_DISABLE_DISTANCEFIELD", uwsm.read_text())
+
+        # remove_all removes everything while preserving unrelated uwsm lines.
+        self.assertTrue(chromium.remove_all())
+        self.assertFalse(env_d.exists())
+        self.assertEqual(uwsm.read_text(), "export FOO=1\n")
+
+    def test_gtk4_settings_ini_merge_apply_and_reset(self) -> None:
+        ini = paths.P.gtk4_settings
+        ini.parent.mkdir(parents=True)
+        ini.write_text("[Settings]\ngtk-theme-name=Adwaita-dark\ngtk-xft-hintstyle=hintfull\n\n[Other]\nfoo=bar\n")
+
+        self.assertTrue(desktop.apply_gtk4_settings(dict(DEFAULTS, hinting="slight")))
+        content = ini.read_text()
+        self.assertIn("gtk-theme-name=Adwaita-dark\n", content)
+        self.assertIn("gtk-font-rendering=manual\n", content)
+        self.assertIn("gtk-xft-antialias=1\n", content)
+        self.assertIn("gtk-xft-hinting=1\n", content)
+        self.assertIn("gtk-xft-hintstyle=hintslight\n", content)
+        self.assertIn("gtk-xft-rgba=none\n", content)
+        self.assertIn("[Other]\nfoo=bar\n", content)
+        self.assertFalse(desktop.apply_gtk4_settings(dict(DEFAULTS, hinting="slight")))   # idempotent
+
+        self.assertTrue(desktop.apply_gtk4_settings(dict(DEFAULTS, hinting="none")))
+        self.assertIn("gtk-xft-hinting=0\n", ini.read_text())
+        self.assertIn("gtk-xft-hintstyle=hintnone\n", ini.read_text())
+
+        # Reset removes only fontlab's keys, keeping user theme and other sections.
+        self.assertTrue(desktop.reset_gtk4_settings())
+        after = ini.read_text()
+        self.assertIn("gtk-theme-name=Adwaita-dark\n", after)
+        self.assertIn("[Other]\nfoo=bar\n", after)
+        for key in desktop.GTK4_MANAGED_KEYS:
+            self.assertNotIn(key, after)
+        self.assertFalse(desktop.reset_gtk4_settings())
+
+        # When fontlab created the file from scratch, reset deletes it cleanly.
+        ini.unlink()
+        self.assertTrue(desktop.apply_gtk4_settings(dict(DEFAULTS)))
+        self.assertTrue(ini.exists())
+        self.assertTrue(desktop.reset_gtk4_settings())
+        self.assertFalse(ini.exists())
+
+    def test_gsettings_sets_font_rendering_manual(self) -> None:
+        vals = desktop.gsettings_values(dict(DEFAULTS, hinting="slight"))
+        self.assertEqual(vals["font-rendering"], "manual")
+        self.assertEqual(vals["font-hinting"], "slight")
+        self.assertEqual(vals["font-antialiasing"], "grayscale")
+
+    @unittest.skipUnless(shutil.which("cc") and os.uname().machine == "x86_64", "needs a C compiler on x86-64")
+    def test_trampoline_preserves_endbr64_and_uses_direct_return(self) -> None:
+        src, so = self.home / "cet_test.c", self.home / "cet_test.so"
+        src.write_text(f'#include "{self.REPO / "chromium/text-shim.c"}"\n'
+                       "typedef int (*fn_t)(int);\n"
+                       "static fn_t orig_fn = NULL;\n"
+                       "static int hook_calls = 0;\n"
+                       "static int my_hook(int x) { hook_calls++; return orig_fn(x) + 10; }\n"
+                       "int test_cet(void) {\n"
+                       "  /* Reject short endbr64 prologue (<18 bytes). */\n"
+                       "  static const uint8_t short_eb[] = { 0xf3,0x0f,0x1e,0xfa, 0x55, 0x48,0x89,0xe5, 0x48,0x83,0xec,0x10, 0xc3 };\n"
+                       "  if (safe_prologue_len(short_eb) != 0) return -1;\n"
+                       "  /* Synthetic endbr64 target function: returns arg + 5. */\n"
+                       "  static const uint8_t body[] = {\n"
+                       "    0xf3,0x0f,0x1e,0xfa,       /* endbr64 (4) */\n"
+                       "    0x55,                       /* push %rbp (1) */\n"
+                       "    0x48,0x89,0xe5,             /* mov %rsp, %rbp (3) */\n"
+                       "    0x41,0x57,                  /* push %r15 (2) */\n"
+                       "    0x41,0x56,                  /* push %r14 (2) */\n"
+                       "    0x41,0x55,                  /* push %r13 (2) */\n"
+                       "    0x41,0x54,                  /* push %r12 (2) */\n"
+                       "    0x53,                       /* push %rbx (1) */\n"
+                       "    0x48,0x83,0xec,0x08,        /* sub $8, %rsp (4) -> total 21 >= 18 */\n"
+                       "    0x8d,0x47,0x05,             /* lea 5(%rdi), %eax */\n"
+                       "    0x48,0x83,0xc4,0x08,        /* add $8, %rsp */\n"
+                       "    0x5b, 0x41,0x5c, 0x41,0x5d, 0x41,0x5e, 0x41,0x5f, 0x5d, 0xc3\n"
+                       "  };\n"
+                       "  size_t plen = safe_prologue_len(body);\n"
+                       "  if (plen != 21) return -2;\n"
+                       "  long pg = sysconf(_SC_PAGESIZE);\n"
+                       "  uint8_t *code = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+                       "  if (code == MAP_FAILED) return -3;\n"
+                       "  memcpy(code, body, sizeof body);\n"
+                       "  if (mprotect(code, (size_t)pg, PROT_READ | PROT_EXEC) != 0) return -4;\n"
+                       "  uint8_t *tramp = (uint8_t *)install_trampoline(code, (void *)&my_hook, (void **)&orig_fn);\n"
+                       "  if (!tramp) return -5;\n"
+                       "  /* endbr64 must remain intact at code[0..3] and jump start at code[4]. */\n"
+                       "  if (!has_endbr64(code)) return -6;\n"
+                       "  if (code[4] != 0xff || code[5] != 0x25) return -7;\n"
+                       "  /* Trampoline must keep endbr64 at tramp[0..3] and return via direct jmp rel32. */\n"
+                       "  if (!has_endbr64(tramp)) return -8;\n"
+                       "  if (tramp[plen] != 0xe9) return -9;\n"
+                       "  /* Invoking patched code runs my_hook -> orig_fn(7) + 10 == 22. */\n"
+                       "  int res = ((fn_t)code)(7);\n"
+                       "  munmap(tramp, (size_t)pg);\n"
+                       "  munmap(code, (size_t)pg);\n"
+                       "  if (hook_calls != 1 || res != 22) return -10;\n"
+                       "  return 0;\n"
+                       "}\n")
+        subprocess.run(["cc", "-O2", "-fcf-protection=branch", "-shared", "-fPIC", "-o", str(so), str(src), "-ldl"],
+                       check=True)
+        fn = ctypes.CDLL(str(so)).test_cet
+        fn.argtypes, fn.restype = [], ctypes.c_int
+        self.assertEqual(fn(), 0)
 
 
 if __name__ == "__main__":

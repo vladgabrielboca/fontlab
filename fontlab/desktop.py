@@ -1,18 +1,20 @@
 """Desktop-wide settings outside fontconfig.
 
-gsettings: GTK and the Chromium UI read antialiasing (always grayscale) and hinting from here (GNOME schema;
-skipped where it is not installed).
+gsettings & GTK4 settings.ini: GTK and the Chromium UI read antialiasing (always grayscale),
+hinting, and font-rendering=manual from here (GNOME schema skipped where not installed).
 /etc/environment: FREETYPE_PROPERTIES for FreeType apps, QT_NO_SYNTHESIZED_BOLD for Qt. Root-owned and read at
 login, so changing it needs sudo and a new login.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
 
 from . import paths
+from .fsutil import remove, write_if_changed
 from .state import State
 
 SCHEMA = "org.gnome.desktop.interface"
@@ -60,7 +62,11 @@ def restart_shell() -> None:
 
 
 def gsettings_values(state: State) -> dict[str, str]:
-    return {"font-antialiasing": "grayscale", "font-hinting": state["hinting"]}
+    return {
+        "font-antialiasing": "grayscale",
+        "font-hinting": state["hinting"],
+        "font-rendering": "manual",
+    }
 
 
 def gsettings_available() -> bool:
@@ -96,8 +102,101 @@ def apply_gsettings(state: State) -> bool:
 
 def reset_gsettings() -> None:
     if gsettings_available():
-        for key in ("font-antialiasing", "font-rgba-order", "font-hinting"):
+        for key in ("font-antialiasing", "font-rgba-order", "font-hinting", "font-rendering"):
             subprocess.run(["gsettings", "reset", SCHEMA, key], check=False)
+
+
+GTK4_MANAGED_KEYS = (
+    "gtk-font-rendering",
+    "gtk-xft-antialias",
+    "gtk-xft-hinting",
+    "gtk-xft-hintstyle",
+    "gtk-xft-rgba",
+)
+
+
+def gtk4_settings_values(state: State) -> dict[str, str]:
+    hinting = state["hinting"]
+    return {
+        "gtk-font-rendering": "manual",
+        "gtk-xft-antialias": "1",
+        "gtk-xft-hinting": "0" if hinting == "none" else "1",
+        "gtk-xft-hintstyle": f"hint{hinting}",
+        "gtk-xft-rgba": "none",
+    }
+
+
+def merge_gtk4_settings(current: str, values: dict[str, str] | None) -> str:
+    """Update or remove fontlab's font rendering keys in [Settings] of gtk-4.0/settings.ini,
+    preserving existing themes, icons, dark-mode, comments, and other sections."""
+    lines = current.splitlines()
+    start: int | None = None
+    end = len(lines)
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s == "[Settings]":
+            start = i
+        elif start is not None and s.startswith("[") and s.endswith("]"):
+            end = i
+            break
+
+    if values is None:
+        if start is None:
+            return current
+        managed = set(GTK4_MANAGED_KEYS)
+        section = [
+            ln for ln in lines[start + 1 : end]
+            if ln.partition("=")[0].strip() not in managed
+        ]
+        before, after = lines[:start], lines[end:]
+        if not any(ln.strip() for ln in section):
+            out = before + after
+        else:
+            out = before + ["[Settings]"] + section + after
+        if not any(ln.strip() for ln in out):
+            return ""
+        return "\n".join(out).rstrip() + "\n"
+
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[Settings]")
+        start = len(lines) - 1
+        end = len(lines)
+
+    section = list(lines[start + 1 : end])
+    for key, val in values.items():
+        pat = re.compile(rf"^\s*{re.escape(key)}\s*=")
+        for idx, line in enumerate(section):
+            if pat.match(line):
+                section[idx] = f"{key}={val}"
+                break
+        else:
+            section.append(f"{key}={val}")
+
+    out = lines[: start + 1] + section + lines[end:]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def apply_gtk4_settings(state: State) -> bool:
+    """Keep ~/.config/gtk-4.0/settings.ini aligned with desktop hinting/grayscale AA and
+    gtk-font-rendering=manual (GTK 4.16+ otherwise defaults to automatic/unhinted)."""
+    p = paths.P.gtk4_settings
+    cur = p.read_text(errors="replace") if p.exists() else ""
+    new = merge_gtk4_settings(cur, gtk4_settings_values(state))
+    return write_if_changed(p, new)
+
+
+def reset_gtk4_settings() -> bool:
+    """Remove only fontlab's font rendering keys from ~/.config/gtk-4.0/settings.ini."""
+    p = paths.P.gtk4_settings
+    if not p.exists():
+        return False
+    cur = p.read_text(errors="replace")
+    new = merge_gtk4_settings(cur, None)
+    if not new:
+        return remove(p)
+    return write_if_changed(p, new)
 
 
 # Every property any FREETYPE choice sets, so switching choices removes the old ones.
