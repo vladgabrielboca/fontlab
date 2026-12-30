@@ -1570,5 +1570,238 @@ class ClearstemImprovementsTest(TempHome):
         self.assertEqual(fn(), 0)
 
 
+class ShimAutoRebuildTest(TempHome):
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_build_shim_is_atomic_idempotent_and_detects_source_edits(self) -> None:
+        src = self.home / "chromium-src"
+        src.mkdir()
+        c_file = src / "text-shim.c"
+        c_file.write_text("int fontlab_dummy(void) { return 1; }\n")
+
+        # Not installed yet -> shim_stale is False.
+        self.assertFalse(chromium.shim_stale(src))
+
+        # Initial build installs .so and source hash stamp.
+        self.assertTrue(chromium.build_shim(src))
+        self.assertTrue(paths.P.shim.exists())
+        self.assertTrue(paths.P.shim_stamp.exists())
+        self.assertFalse(chromium.shim_stale(src))
+        self.assertFalse(chromium.build_shim(src))
+
+        # Editing the C source marks it stale; rebuild replaces by rename (new inode).
+        old_ino = paths.P.shim.stat().st_ino
+        c_file.write_text("int fontlab_dummy(void) { return 2; }\n")
+        self.assertTrue(chromium.shim_stale(src))
+        self.assertTrue(chromium.build_shim(src))
+        self.assertNotEqual(paths.P.shim.stat().st_ino, old_ino)
+        self.assertFalse(chromium.shim_stale(src))
+
+        # Without stamp (installed by an older install.sh), mtime comparison catches newer source.
+        paths.P.shim_stamp.unlink()
+        self.assertFalse(chromium.shim_stale(src))
+        later = paths.P.shim.stat().st_mtime_ns + 5_000_000_000
+        os.utime(c_file, ns=(later, later))
+        self.assertTrue(chromium.shim_stale(src))
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_apply_auto_rebuilds_stale_shim_and_stays_idempotent(self) -> None:
+        from fontlab import apply as applymod
+        src = self.home / "chromium-src"
+        src.mkdir()
+        c_file = src / "text-shim.c"
+        c_file.write_text("int fontlab_dummy(void) { return 1; }\n")
+        chromium.build_shim(src)
+        c_file.write_text("int fontlab_dummy(void) { return 2; }\n")
+
+        with mock.patch.object(paths, "CHROMIUM_SRC_DIR", src), \
+                mock.patch.object(applymod, "fc_cache"), \
+                mock.patch.object(applymod.chromium, "apply", return_value=False), \
+                mock.patch.object(desktop, "apply_gsettings", return_value=False), \
+                mock.patch.object(desktop, "environment_pending", return_value=False), \
+                mock.patch.object(desktop, "shell_restart_available", return_value=False):
+            r1 = applymod.apply(dict(DEFAULTS))
+            self.assertIn("shim", r1.changed)
+            self.assertTrue(any("Chromium shim rebuilt" in n for n in r1.notices))
+            r2 = applymod.apply(dict(DEFAULTS))
+            self.assertEqual(r2.changed, [])
+            self.assertEqual(r2.summary(), "already applied")
+
+
+class UpdateTest(TempHome):
+    def _git(self, repo: Path, *args: str) -> str:
+        env = dict(os.environ,
+                   GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="t@example.com")
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env)
+        return r.stdout.strip()
+
+    def _make_repos(self) -> tuple[Path, Path, Path]:
+        """Return (bare_origin, upstream_work, local_clone) all on master."""
+        bare = self.home / "origin.git"
+        up = self.home / "upstream"
+        local = self.home / "local"
+        bare.mkdir()
+        self._git(bare, "init", "--bare", "-b", "master")
+        up.mkdir()
+        self._git(up, "init", "-b", "master")
+        self._git(up, "remote", "add", "origin", str(bare))
+        (up / "a.txt").write_text("v1\n")
+        self._git(up, "add", "a.txt")
+        self._git(up, "commit", "-m", "initial")
+        self._git(up, "push", "-u", "origin", "master")
+        subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
+        return bare, up, local
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_check_cache_ahead_and_pull_fast_forward(self) -> None:
+        from fontlab import update
+        _, up, local = self._make_repos()
+
+        # Up to date initially; writes 24h cache.
+        st1 = update.check_for_update(repo=local, now=1000.0)
+        self.assertIsNotNone(st1)
+        self.assertFalse(st1.available)
+        self.assertFalse(st1.from_cache)
+        self.assertTrue(paths.P.update_cache.exists())
+
+        # Push a new commit upstream.
+        (up / "a.txt").write_text("v2\n")
+        self._git(up, "commit", "-am", "second commit")
+        self._git(up, "push", "-q", "origin", "master")
+        remote_sha = self._git(up, "rev-parse", "HEAD")
+
+        # Within 24h TTL, passive check uses cache; force or expired TTL sees the new commit.
+        cached = update.check_for_update(repo=local, now=1000.0 + 60.0)
+        self.assertTrue(cached.from_cache)
+        self.assertFalse(cached.available)
+
+        forced = update.check_for_update(force=True, repo=local, now=1000.0 + 60.0)
+        self.assertFalse(forced.from_cache)
+        self.assertTrue(forced.available)
+        self.assertEqual(forced.remote_sha, remote_sha)
+        self.assertIn("press u to update", forced.notice)
+
+        expired = update.check_for_update(repo=local, now=1000.0 + 60.0 + update.CHECK_TTL + 1.0)
+        self.assertFalse(expired.from_cache)
+        self.assertTrue(expired.available)
+
+        # Dirty working tree refuses to pull.
+        (local / "a.txt").write_text("dirty\n")
+        with self.assertRaisesRegex(update.UpdateError, "local changes"):
+            update.pull_update(repo=local)
+        self._git(local, "checkout", "--", "a.txt")
+
+        # Non-master branch refuses to pull.
+        self._git(local, "checkout", "-q", "-b", "feat")
+        with self.assertRaisesRegex(update.UpdateError, "branch 'feat'"):
+            update.pull_update(repo=local)
+        self._git(local, "checkout", "-q", "master")
+
+        # Clean fast-forward pull succeeds and reports commits.
+        res = update.pull_update(repo=local)
+        self.assertTrue(res.updated)
+        self.assertEqual(res.new_sha, remote_sha)
+        self.assertEqual(len(res.commits), 1)
+        self.assertIn("second commit", res.commits[0])
+        self.assertEqual((local / "a.txt").read_text(), "v2\n")
+
+        # Pulling again is a clean no-op.
+        res2 = update.pull_update(repo=local)
+        self.assertFalse(res2.updated)
+
+        # Local unpushed commit ahead of origin/master must NOT report update available.
+        (local / "a.txt").write_text("local-ahead\n")
+        self._git(local, "commit", "-am", "local unpushed")
+        ahead = update.check_for_update(force=True, repo=local)
+        self.assertFalse(ahead.available)
+
+        # Diverged history (both local and remote moved) refuses fast-forward.
+        (up / "b.txt").write_text("upstream-diverge\n")
+        self._git(up, "add", "b.txt")
+        self._git(up, "commit", "-m", "upstream diverge")
+        self._git(up, "push", "-q", "origin", "master")
+        with self.assertRaisesRegex(update.UpdateError, "fast-forward"):
+            update.pull_update(repo=local)
+
+    def test_non_git_checkout_is_silent_passively_and_errors_on_force(self) -> None:
+        from fontlab import update
+        plain = self.home / "plain"
+        plain.mkdir()
+        self.assertIsNone(update.check_for_update(repo=plain))
+        with self.assertRaisesRegex(update.UpdateError, "not a git checkout"):
+            update.check_for_update(force=True, repo=plain)
+        with self.assertRaisesRegex(update.UpdateError, "not a git checkout"):
+            update.pull_update(repo=plain)
+
+    def test_cli_update_check_and_pull(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from fontlab import cli, update
+        st = update.UpdateStatus(True, "1111111" + "0" * 33, "2222222" + "0" * 33, "master", 1000.0)
+        buf = io.StringIO()
+        with mock.patch.object(update, "check_for_update", return_value=st), redirect_stdout(buf):
+            self.assertEqual(cli.main(["update", "--check"]), 0)
+        self.assertIn("update available (1111111 -> 2222222)", buf.getvalue())
+
+        pull_res = update.PullResult(True, st.local_sha, st.remote_sha, ["2222222 fix shim"])
+        buf = io.StringIO()
+        with mock.patch.object(update, "pull_update", return_value=pull_res), \
+                mock.patch.object(cli.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0)) as m_run, \
+                redirect_stdout(buf):
+            self.assertEqual(cli.main(["update"]), 0)
+        self.assertIn("updated 1111111 -> 2222222", buf.getvalue())
+        self.assertIn("2222222 fix shim", buf.getvalue())
+        self.assertEqual(m_run.call_args[0][0][-2:], [str(paths.REPO_DIR / "bin/fontlab"), "apply"])
+
+    def test_tui_update_notice_and_keybind(self) -> None:
+        from fontlab import tui, update
+        scr = tui.Screen.__new__(tui.Screen)
+        scr.state = dict(DEFAULTS)
+        scr.message = ""
+        scr.update_status = None
+        scr._reload_message = None
+
+        class InlineWorker:
+            pending = False
+            def task(self, _label, fn):
+                fn(lambda _m: None)
+            def request(self, _st):
+                pass
+
+        scr.worker = InlineWorker()
+
+        # Non-master branch must not set update_status in the TUI.
+        feat_status = update.UpdateStatus(True, "a" * 40, "b" * 40, "feat", 1000.0)
+        with mock.patch.object(update, "check_for_update", return_value=feat_status):
+            t = tui.threading.Thread
+            with mock.patch.object(tui.threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)):
+                scr.start_update_check()
+        self.assertIsNone(scr.update_status)
+
+        # Master branch with available update sets update_status.
+        master_status = update.UpdateStatus(True, "a" * 40, "b" * 40, "master", 1000.0)
+        with mock.patch.object(update, "check_for_update", return_value=master_status), \
+                mock.patch.object(tui.threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)):
+            scr.start_update_check()
+        self.assertEqual(scr.update_status, master_status)
+
+        # Pressing u when updated sets _reload_message and clears update_status.
+        pull_res = update.PullResult(True, "a" * 40, "b" * 40, ["bbbbbbb fix one", "ccccccc fix two"])
+        with mock.patch.object(update, "pull_update", return_value=pull_res):
+            scr.update_fontlab()
+        self.assertIsNone(scr.update_status)
+        self.assertEqual(scr._reload_message, "updated aaaaaaa → bbbbbbb (2 commits)")
+
+        # Pressing u when already up to date shows message and does not request reload.
+        scr._reload_message = None
+        noop = update.PullResult(False, "b" * 40, "b" * 40, [])
+        with mock.patch.object(update, "pull_update", return_value=noop), \
+                mock.patch.object(chromium, "shim_stale", return_value=False):
+            scr.update_fontlab()
+        self.assertIsNone(scr._reload_message)
+        self.assertEqual(scr.message, "already up to date (bbbbbbb)")
+
+
 if __name__ == "__main__":
     unittest.main()

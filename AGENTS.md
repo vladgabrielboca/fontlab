@@ -40,6 +40,7 @@ fontlab/
   vencord.py                 Marked QuickCSS block for Vesktop/Vencord/Equibop
   apply.py                   Idempotent apply() and uninstall() orchestrator
   preview.py                 Live preview and isolated compare_setup() Chromium window
+  update.py                  24h-cached origin/master update check and safe fast-forward pull
   cli.py / tui.py            CLI subcommands and curses TUI
   builders/                  Runs in isolated Python with fontTools (never imports fontlab)
     run.py                   JSON jobs on stdin, run in parallel (weight builds)

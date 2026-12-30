@@ -23,11 +23,8 @@ echo "command: ~/.local/bin/fontlab -> $PWD/bin/fontlab"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "note: add ~/.local/bin to your PATH";; esac
 
 if command -v cc >/dev/null; then
-  make -s -C chromium
-  mkdir -p "$RUNTIME"
   # Replace, never overwrite in place: running processes have the old file mapped.
-  install -m755 chromium/fontlab-text-shim.so "$RUNTIME/.fontlab-text-shim.so.new"
-  mv -f "$RUNTIME/.fontlab-text-shim.so.new" "$RUNTIME/fontlab-text-shim.so"
+  python3 -c 'import sys; sys.path.insert(0, "."); from fontlab import chromium; chromium.build_shim(force=True)'
   echo "shim: $RUNTIME/fontlab-text-shim.so"
 else
   echo "note: no C compiler (cc), skipping the Chromium shim. Install gcc and run this again."

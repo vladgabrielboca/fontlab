@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 
-from . import chromium, desktop, fonts, paths, state as statefile, toolchain
+from . import chromium, desktop, fonts, paths, state as statefile, toolchain, update
 from .apply import Report, apply, uninstall
 from .availability import Context
 from .download import DownloadError
@@ -24,9 +25,11 @@ EPILOG = """examples:
   fontlab preset save mac-half
   fontlab preview --compare mac-half   live settings and a saved preset side by side
   fontlab doctor                   check this system
+  fontlab update                   pull latest master, rebuild shim if needed, and apply
 """
 
-ERRORS = (StateError, desktop.DesktopError, PackageError, DownloadError, toolchain.ToolError, OSError, UnicodeError)
+ERRORS = (StateError, desktop.DesktopError, PackageError, DownloadError,
+          toolchain.ToolError, chromium.ShimBuildError, update.UpdateError, OSError, UnicodeError)
 
 
 def print_report(report: Report) -> None:
@@ -181,7 +184,10 @@ def cmd_doctor(_args) -> None:
     line(True, f"fontTools: {toolchain.fonttools_source()}")
     line(desktop.gsettings_available(), "gsettings (GNOME interface schema; optional)")
     ctx = Context.detect()
-    line(ctx.shim, f"Chromium shim {paths.P.shim} (install.sh)")
+    if ctx.shim and chromium.shim_stale():
+        line(False, f"Chromium shim {paths.P.shim} is older than {paths.CHROMIUM_SRC_DIR / 'text-shim.c'}: run fontlab apply")
+    else:
+        line(ctx.shim, f"Chromium shim {paths.P.shim} (install.sh)")
     st = statefile.load()
     if ctx.shim:
         if not chromium.session_env_enabled():
@@ -265,6 +271,36 @@ def cmd_cache(_args) -> None:
     print(f"removed {fonts.clean_cache()} cached builds")
 
 
+def cmd_update(args) -> None:
+    if args.check:
+        status = update.check_for_update(force=True)
+        assert status is not None
+        if status.available:
+            print(f"update available ({status.local_sha[:7]} -> {status.remote_sha[:7]})")
+            print("Run: fontlab update")
+        else:
+            print(f"up to date ({status.local_sha[:7]})")
+        return
+
+    res = update.pull_update(progress=lambda msg: print(msg, flush=True))
+    if res.updated:
+        print(f"updated {res.old_sha[:7]} -> {res.new_sha[:7]}")
+        for commit in res.commits:
+            print(f"  {commit}")
+        # Re-exec the newly pulled entrypoint so any new apply/build logic runs.
+        cmd = [sys.executable, str(paths.REPO_DIR / "bin/fontlab"), "apply"]
+        if args.system:
+            cmd.append("--system")
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            raise update.UpdateError(f"apply failed after update (exit {r.returncode})")
+        return
+
+    print(f"already up to date ({res.new_sha[:7]})")
+    if chromium.shim_stale():
+        print_report(apply(statefile.load(), system=args.system))
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fontlab", description="Font rendering settings, one place.",
                                 epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -302,6 +338,10 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--purge", action="store_true", help="also delete font packages, presets, state and cache")
     u.set_defaults(func=cmd_uninstall)
     sub.add_parser("clean-cache", help="delete cached font builds").set_defaults(func=cmd_cache)
+    up = sub.add_parser("update", help="pull latest master, rebuild shim if needed, and apply")
+    up.add_argument("--check", action="store_true", help="check origin/master without pulling")
+    up.add_argument("--system", action="store_true", help="also write /etc/environment (sudo)")
+    up.set_defaults(func=cmd_update)
     return p
 
 

@@ -30,11 +30,14 @@ Chromium. fontconfig reads it live, so a fontconfig or distro update needs no ne
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import platform
 import re
 import shutil
 import struct
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
@@ -981,6 +984,94 @@ def remove_all() -> bool:
     p = paths.P
     changed = remove(p.chromium_text_conf) | remove(p.chromium_fonts_conf)
     return changed | apply_session_env(False, qml_native=False)
+
+
+class ShimBuildError(RuntimeError):
+    pass
+
+
+def shim_source_hash(src_dir: Path | None = None) -> str | None:
+    """SHA-256 of chromium/text-shim.c, Makefile, and machine arch, or None if sources are absent."""
+    d = src_dir or paths.CHROMIUM_SRC_DIR
+    c_file = d / "text-shim.c"
+    if not c_file.is_file():
+        return None
+    h = hashlib.sha256()
+    h.update(platform.machine().encode())
+    h.update(b"\0")
+    for name in ("text-shim.c", "Makefile"):
+        f = d / name
+        if f.is_file():
+            h.update(name.encode())
+            h.update(b"\0")
+            h.update(f.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def shim_stale(src_dir: Path | None = None) -> bool:
+    """True when an installed shim is out of date with chromium/text-shim.c or Makefile."""
+    if not paths.P.shim.exists():
+        return False
+    d = src_dir or paths.CHROMIUM_SRC_DIR
+    c_file = d / "text-shim.c"
+    if not c_file.is_file():
+        return False
+    if paths.P.shim_stamp.is_file():
+        want = shim_source_hash(d)
+        cur = paths.P.shim_stamp.read_text(errors="replace").strip()
+        return bool(want) and cur != want
+    try:
+        shim_mtime = paths.P.shim.stat().st_mtime_ns
+        src_mtime = max(p.stat().st_mtime_ns for p in (c_file, d / "Makefile") if p.is_file())
+    except OSError:
+        return False
+    return src_mtime > shim_mtime
+
+
+def build_shim(src_dir: Path | None = None, *, force: bool = False) -> bool:
+    """Compile chromium/text-shim.c and atomically replace paths.P.shim by rename.
+    Never overwrites in place: running processes in the session have the old file mapped.
+    Returns True if rebuilt, False if already up to date."""
+    d = src_dir or paths.CHROMIUM_SRC_DIR
+    c_file = d / "text-shim.c"
+    if not c_file.is_file():
+        raise ShimBuildError(f"shim source not found: {c_file}")
+    if not force and paths.P.shim.exists() and not shim_stale(d):
+        return False
+    if not shutil.which("cc"):
+        raise ShimBuildError("no C compiler (cc) found; install gcc and try again")
+
+    paths.P.runtime_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(prefix=".fontlab-text-shim.so.", dir=paths.P.runtime_dir)
+    os.close(fd)
+    tmp = Path(tmp_str)
+    try:
+        if shutil.which("make") and (d / "Makefile").is_file() and os.access(d, os.W_OK):
+            r = subprocess.run(["make", "-B", "-s", "-C", str(d)], capture_output=True, text=True)
+            if r.returncode != 0:
+                lines = (r.stderr or r.stdout).strip().splitlines()
+                raise ShimBuildError("shim build failed: " + (lines[-1] if lines else f"exit {r.returncode}"))
+            shutil.copyfile(d / "fontlab-text-shim.so", tmp)
+        else:
+            cmd = ["cc", "-O2", "-Wall", "-Wextra"]
+            if platform.machine() == "x86_64":
+                cmd.append("-fcf-protection=branch")
+            cmd += ["-shared", "-fPIC", "-Wl,--as-needed", "-Wl,-Bsymbolic-functions",
+                    "-Wl,-z,lazy", "-s", "-o", str(tmp), str(c_file), "-ldl"]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                lines = (r.stderr or r.stdout).strip().splitlines()
+                raise ShimBuildError("shim build failed: " + (lines[-1] if lines else f"exit {r.returncode}"))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, paths.P.shim)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    if digest := shim_source_hash(d):
+        write_if_changed(paths.P.shim_stamp, digest + "\n")
+    return True
 
 
 def apply(state: State, shim: bool) -> bool:

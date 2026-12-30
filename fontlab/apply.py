@@ -30,8 +30,22 @@ def fc_cache() -> None:
 def apply(state: State, *, system: bool = False, progress: Progress = lambda _msg: None) -> Report:
     """system=True also writes /etc/environment, asking for the sudo password."""
     report = Report()
+    shim_rebuilt = False
+    shim_no_cc = False
+    if chromium.shim_stale():
+        if shutil.which("cc"):
+            progress("shim")
+            chromium.build_shim()
+            report.changed.append("shim")
+            shim_rebuilt = True
+        else:
+            shim_no_cc = True
     ctx = Context.detect()
     state, report.notices = ctx.effective(state)
+    if shim_rebuilt:
+        report.notices.append("Chromium shim rebuilt: restart Chromium/Electron apps to load the new shim")
+    elif shim_no_cc:
+        report.notices.append("Chromium shim source changed, but no C compiler (cc) was found")
 
     progress("fonts")
     fonts_changed, sets = fonts.install(state, progress)

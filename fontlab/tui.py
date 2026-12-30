@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import curses
 import os
+import sys
 import textwrap
 import threading
 import time
@@ -20,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import chromium, desktop, paths, state as statefile
+from . import chromium, desktop, paths, state as statefile, update
 from .apply import apply
 from .availability import Context, needs, unlocks
 from .packages import PACKAGES, Package
@@ -114,6 +115,9 @@ class Worker(threading.Thread):
             if self.preview_on:
                 self.status += ", preview restarted"
                 self.error = self.preview.show(state)
+        except (update.UpdateError, chromium.ShimBuildError) as e:
+            self.error = str(e)
+            self.status = "failed"
         except Exception as e:  # shown on screen; the TUI keeps running
             log = paths.P.cache_dir / "error.log"
             log.parent.mkdir(parents=True, exist_ok=True)
@@ -148,12 +152,14 @@ class Screen:
         self.cursors = [1, 1, 0]               # row 0 of each non-empty tab is a heading
         self.tops = [0, 0, 0]
         self.rebuild_apps_tab()
-        self.message = ""
+        self.message = os.environ.pop("FONTLAB_UPDATED", "")
+        self.update_status: update.UpdateStatus | None = None
+        self._reload_message: str | None = None
         self.has_shell_restart = desktop.shell_restart_available()
         self.global_keys = (
-            "tab switch tab  p preview  c compare preset  s save preset  o open preset  "
+            "tab switch tab  p preview  c compare  s save  o open  "
             + ("b restart shell  " if self.has_shell_restart else "")
-            + "! sudo  q quit"
+            + "u update  ! sudo  q quit"
         )
         self.preview = Preview()
         self.compare = Preview("compare")     # a saved preset, not applied
@@ -401,7 +407,8 @@ class Screen:
         if self.compare.running:
             preview += f", vs {self.compare_name}"
         self.put(y, max(2, w - len(preview) - 2), preview, self.ACCENT if wk.preview_on else curses.A_DIM)
-        for j, notice in enumerate(wk.notices[:2]):
+        notices = ([self.update_status.notice] if self.update_status else []) + wk.notices
+        for j, notice in enumerate(notices[:2]):
             self.put(y + 1 + j, 2, "! " + notice, self.WARN)
         self.put(h - 2, 2, self.message or self.keys(), self.ACCENT if self.message else curses.A_DIM)
         self.put(h - 1, 2, self.global_keys, curses.A_DIM)
@@ -652,6 +659,34 @@ class Screen:
 
         self.worker.task("restarting the Omarchy shell", job)
 
+    def start_update_check(self) -> None:
+        """Passive 24h-cached check against origin/master; silent on offline or non-master."""
+        def job() -> None:
+            status = update.check_for_update()
+            if status and status.available and status.branch == update.UPSTREAM_BRANCH:
+                self.update_status = status
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def update_fontlab(self) -> None:
+        if self.worker.pending:
+            self.message = "still working, wait a moment"
+            return
+
+        def job(progress: Callable[[str], None]) -> None:
+            res = update.pull_update(progress=progress)
+            self.update_status = None
+            if res.updated:
+                n = len(res.commits)
+                suffix = f" ({n} commit{'s' if n != 1 else ''})" if n else ""
+                self._reload_message = f"updated {res.old_sha[:7]} → {res.new_sha[:7]}{suffix}"
+                return
+            if chromium.shim_stale():
+                self.worker.request(self.state)
+            self.message = f"already up to date ({res.new_sha[:7]})"
+
+        self.worker.task("updating fontlab", job)
+
     def sudo_apply(self) -> None:
         if not desktop.environment_pending(self.state):
             self.message = "/etc/environment already matches"
@@ -723,6 +758,8 @@ class Screen:
             self.save_preset()
         elif k == ord("o"):
             self.open_preset()
+        elif k == ord("u"):
+            self.update_fontlab()
         elif k == ord("!"):
             self.sudo_apply()
         elif k == ord("q"):       # not Esc: a stray escape sequence must not quit
@@ -732,13 +769,16 @@ class Screen:
                 return False
         return True
 
-    def run(self) -> None:
+    def run(self) -> str | None:
         self.init_colors()
         self.scr.keypad(True)
         self.scr.timeout(100)
         self.worker.request(self.state)       # bring the system in line on start
+        self.start_update_check()
         try:
             while True:
+                if self._reload_message is not None and not self.worker.busy:
+                    return self._reload_message
                 self.draw()
                 k = self.scr.getch()
                 if k == -1:
@@ -746,7 +786,7 @@ class Screen:
                 if k != curses.KEY_RESIZE:
                     self.message = ""
                 if not self.handle(k):
-                    break
+                    return None
         finally:
             self.preview.stop()
             self.compare.stop()
@@ -754,4 +794,7 @@ class Screen:
 
 def main() -> None:
     os.environ.setdefault("ESCDELAY", "25")   # Esc closes popups without a 1 s wait
-    curses.wrapper(lambda stdscr: Screen(stdscr).run())
+    reload_msg = curses.wrapper(lambda stdscr: Screen(stdscr).run())
+    if reload_msg is not None:
+        os.environ["FONTLAB_UPDATED"] = reload_msg
+        os.execv(sys.executable, [sys.executable, str(paths.REPO_DIR / "bin/fontlab")])

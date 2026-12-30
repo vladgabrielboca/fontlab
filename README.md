@@ -35,7 +35,7 @@ Requirements: Python 3.11+ and `fontconfig`. Optional tools:
 - `gcc` (or `cc`): builds the Chromium/Electron/CEF FreeType shim (`chromium/fontlab-text-shim.so`). Without it, Chromium settings stay disabled.
 - `uv` or `python-fonttools`: only needed if you build heavier static font weights (`ui_weight` / `mono_weight` above 400). If neither is installed, `fontlab` creates a private venv on first use.
 
-Log out and back in once after the first install so your graphical session picks up `LD_PRELOAD` for every app you launch. Run `./install.sh` again after `git pull` to rebuild the shim in place (it replaces the `.so` atomically by rename, so running apps keep working).
+Log out and back in once after the first install so your graphical session picks up `LD_PRELOAD` for every app you launch. To update later, run `fontlab update` or press `u` in the TUI (it fast-forward pulls `master`, rebuilds the shim atomically by rename if `chromium/text-shim.c` changed, and runs `fontlab apply`). Any local edit to `chromium/text-shim.c` is also rebuilt automatically on the next `fontlab apply`.
 
 ### Recommended starting point (match Firefox / Zen)
 
@@ -63,6 +63,7 @@ The TUI has three tabs: **Settings**, **Fonts**, and **Apps** (exclude specific 
 | `c` | Open a second window with a saved preset side by side (`c` again closes it) |
 | `s` / `o` | Save or load a preset |
 | `b` | Restart the Omarchy shell after font files change (shown only when installed) |
+| `u` | Pull the latest `master`, rebuild the shim if needed, apply, and reload |
 | `!` | Apply `/etc/environment` changes via `sudo` |
 | `q` | Quit |
 
@@ -81,6 +82,8 @@ fontlab preset save freetype-match
 fontlab preset load freetype-match
 fontlab preview --compare freetype-match
 fontlab doctor                     # check session preload, hookability, and live FreeType vs Skia status
+fontlab update                     # fast-forward pull master, rebuild shim if changed, and apply
+fontlab update --check             # check whether origin/master has new commits without pulling
 ```
 
 Most apps read font settings on startup. Restart an app after changing settings (or open a new terminal window for terminal fonts).

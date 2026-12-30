@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_DIR = PACKAGE_DIR.parent
+CHROMIUM_SRC_DIR = REPO_DIR / "chromium"
 DATA_DIR = PACKAGE_DIR / "data"
 
 
@@ -130,6 +132,11 @@ class Paths:
         return self.runtime_dir / "fontlab-text-shim.so"
 
     @property
+    def shim_stamp(self) -> Path:
+        """SHA-256 of chromium/text-shim.c + Makefile at the last shim build."""
+        return self.runtime_dir / ".shim-source.sha256"
+
+    @property
     def venv(self) -> Path:
         """Private Python with fontTools for the builders, made when the system Python has
         none and there is no uv (toolchain.py)."""
@@ -147,6 +154,11 @@ class Paths:
     @property
     def preview_dir(self) -> Path:
         return self.cache_dir / "preview"
+
+    @property
+    def update_cache(self) -> Path:
+        """Cached remote HEAD check for origin/master (24h TTL)."""
+        return self.cache_dir / "update-check.json"
 
 
 ENVIRONMENT_FILE = Path("/etc/environment")
