@@ -7,12 +7,188 @@ pub struct Context {
     pub x86_64: bool
 }
 
-pub fn needs(s: fontlab.settings.Setting) -> Vec<str> { let _ = s; [] }
-pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; Context { manifests: Map.new(), shim: false, vencord: false, x86_64: true } }
-pub fn Context.has(ctx: Context, need: str) -> bool { let _ = ctx; let _ = need; false }
-pub fn Context.setting_blocker(ctx: Context, s: fontlab.settings.Setting) -> Option<str> { let _ = ctx; let _ = s; .None }
-pub fn Context.choice_blocker(ctx: Context, s: fontlab.settings.Setting, choice: str) -> Option<str> { let _ = ctx; let _ = s; let _ = choice; .None }
-pub fn Context.blocker(ctx: Context, key: str, value: str) -> Option<str> { let _ = ctx; let _ = key; let _ = value; .None }
-pub fn Context.choices(ctx: Context, s: fontlab.settings.Setting) -> Vec<str> { let _ = ctx; s.choices.clone() }
-pub fn Context.effective(ctx: Context, st: Map<str, str>) -> (Map<str, str>, Vec<str>) { let _ = ctx; (st.clone(), []) }
-pub fn unlocks(pkg_id: str) -> Vec<str> { let _ = pkg_id; [] }
+priv fn fallback_weight_key(pkg_id: str) -> Option<str> {
+    match pkg_id {
+        "inter" => .Some("ui_weight")
+        "jbm" => .Some("mono_weight")
+        _ => .None
+    }
+}
+
+pub fn needs(s: fontlab.settings.Setting) -> Vec<str> {
+    if !s.needs.is_empty() {
+        return s.needs.clone()
+    }
+    let out: Vec<str> = []
+    for pkg in fontlab.packages.unlocking(s.key) {
+        out.push(pkg.id.clone())
+    }
+    if out.is_empty() {
+        if s.key == "ui_weight" {
+            out.push("inter")
+        } else if s.key == "mono_weight" {
+            out.push("jbm")
+        }
+    }
+    out
+}
+
+pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.posix.Sys } {
+    let manifests: Map<str, str> = Map.new()
+    for pkg in fontlab.packages.all() {
+        if fontlab.packages.manifest(p, pkg.id) is .Some(version) {
+            manifests.insert(pkg.id.clone(), version)
+        }
+    }
+    let shim = fontlab.fsutil.file_exists(p.shim())
+    let vencord = !fontlab.vencord.css_files(p).is_empty()
+    let x86_64 = fontlab.posix.arch_is_x86_64()
+    Context {
+        manifests: manifests,
+        shim: shim,
+        vencord: vencord,
+        x86_64: x86_64,
+    }
+}
+
+pub fn Context.has(ctx: Context, need: str) -> bool {
+    if need == "shim" {
+        return ctx.shim
+    }
+    if need == "vencord" {
+        return ctx.vencord
+    }
+    ctx.manifests.contains(need)
+}
+
+priv fn need_name(need: str) -> str {
+    if need == "shim" {
+        return "the Chromium shim (run install.sh)"
+    }
+    if need == "vencord" {
+        return "a Vencord client (Vesktop, Vencord or Equibop)"
+    }
+    if fontlab.packages.by_id(need) is .Some(pkg) {
+        if !pkg.name.is_empty() {
+            return pkg.name.clone()
+        }
+    }
+    match need {
+        "inter" => "Inter"
+        "jbm" => "JetBrains Mono"
+        "googlesans" => "Google Sans Flex"
+        _ => need.clone()
+    }
+}
+
+priv fn is_x86_64_only(key: str) -> bool {
+    key == "chromium_darkening" || key == "browser_ui_darkening"
+}
+
+pub fn Context.setting_blocker(ctx: Context, s: fontlab.settings.Setting) -> Option<str> {
+    if is_x86_64_only(s.key) && !ctx.x86_64 {
+        return .Some("needs x86_64 (FreeType shim hook is x86-64 only)")
+    }
+    let wanted = needs(s)
+    if wanted.is_empty() {
+        return .None
+    }
+    for need in wanted {
+        if ctx.has(need) {
+            return .None
+        }
+    }
+    let names: Vec<str> = []
+    for need in wanted {
+        names.push(need_name(need))
+    }
+    .Some("needs ${std.text.join(names, " or ")}")
+}
+
+pub fn Context.choice_blocker(ctx: Context, s: fontlab.settings.Setting, choice: str) -> Option<str> {
+    if choice == s.default {
+        return .None
+    }
+    if s.key == "web_fonts" {
+        if fontlab.settings.web_font(choice) is .Some(web_font) {
+            if web_font.package is .Some(pkg_id) {
+                if ctx.has(pkg_id) {
+                    return .None
+                }
+                return .Some("needs ${need_name(pkg_id)}")
+            }
+        }
+    }
+    ctx.setting_blocker(s)
+}
+
+pub fn Context.blocker(ctx: Context, key: str, value: str) -> Option<str> {
+    let .Some(s) = fontlab.settings.by_key(key) else {
+        return .None
+    }
+    if ctx.setting_blocker(s) is .Some(reason) {
+        return .Some(reason)
+    }
+    ctx.choice_blocker(s, value)
+}
+
+pub fn Context.choices(ctx: Context, s: fontlab.settings.Setting) -> Vec<str> {
+    let out: Vec<str> = []
+    for choice in s.choices {
+        if ctx.choice_blocker(s, choice).is_none() {
+            out.push(choice.clone())
+        }
+    }
+    out
+}
+
+pub fn Context.effective(ctx: Context, st: Map<str, str>) -> (Map<str, str>, Vec<str>) {
+    let out = st.clone()
+    let notices: Vec<str> = []
+    for key in st.keys() {
+        let value = st.get(key) ?? ""
+        let .Some(s) = fontlab.settings.by_key(key) else {
+            continue
+        }
+        if value != s.default {
+            if ctx.blocker(key, value) is .Some(reason) {
+                out.insert(key.clone(), s.default.clone())
+                notices.push("${key}=${value} skipped (${reason}), using ${s.default}")
+            }
+        }
+    }
+    (out, notices)
+}
+
+pub fn unlocks(pkg_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in fontlab.settings.all() {
+        let matched = false
+        let pkgs = fontlab.packages.unlocking(s.key)
+        if !pkgs.is_empty() {
+            for pkg in pkgs {
+                if pkg.id == pkg_id {
+                    matched = true
+                    break
+                }
+            }
+        } else if fallback_weight_key(pkg_id) is .Some(weight_key) {
+            if weight_key == s.key {
+                matched = true
+            }
+        }
+        if matched {
+            out.push(s.label.clone())
+        }
+    }
+    for choice in fontlab.settings.web_font_keys() {
+        if fontlab.settings.web_font(choice) is .Some(web_font) {
+            if web_font.package is .Some(pkg) {
+                if pkg == pkg_id {
+                    out.push("web font $choice")
+                }
+            }
+        }
+    }
+    out
+}

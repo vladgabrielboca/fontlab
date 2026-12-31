@@ -1,0 +1,235 @@
+namespace fontlab.availability_tests
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn fresh_ctx() -> fontlab.availability.Context {
+    fontlab.availability.Context {
+        manifests: Map.new(),
+        shim: false,
+        vencord: false,
+        x86_64: true,
+    }
+}
+
+test "needs maps settings to packages and special needs" {
+    let .Some(ui) = fontlab.settings.by_key("ui_weight") else {
+        assert false
+        return
+    }
+    let .Some(mono) = fontlab.settings.by_key("mono_weight") else {
+        assert false
+        return
+    }
+    let .Some(gamma) = fontlab.settings.by_key("gamma") else {
+        assert false
+        return
+    }
+    let .Some(darkening) = fontlab.settings.by_key("chromium_darkening") else {
+        assert false
+        return
+    }
+    let .Some(hinting) = fontlab.settings.by_key("hinting") else {
+        assert false
+        return
+    }
+    let .Some(vencord) = fontlab.settings.by_key("vencord_fonts") else {
+        assert false
+        return
+    }
+
+    let ui_needs = fontlab.availability.needs(ui)
+    assert ui_needs.len() == 1 && ui_needs[0] == "inter"
+    let mono_needs = fontlab.availability.needs(mono)
+    assert mono_needs.len() == 1 && mono_needs[0] == "jbm"
+    let gamma_needs = fontlab.availability.needs(gamma)
+    assert gamma_needs.len() == 1 && gamma_needs[0] == "shim"
+    let dark_needs = fontlab.availability.needs(darkening)
+    assert dark_needs.len() == 1 && dark_needs[0] == "shim"
+    assert fontlab.availability.needs(hinting).is_empty()
+    let vencord_needs = fontlab.availability.needs(vencord)
+    assert vencord_needs.len() == 1 && vencord_needs[0] == "vencord"
+}
+
+test "Context.has checks flags and installed manifests" {
+    let manifests: Map<str, str> = Map.new()
+    manifests.insert("inter", "4.1")
+    let ctx = fontlab.availability.Context {
+        manifests: manifests,
+        shim: true,
+        vencord: false,
+        x86_64: true,
+    }
+    assert ctx.has("inter")
+    assert !ctx.has("jbm")
+    assert ctx.has("shim")
+    assert !ctx.has("vencord")
+    assert !ctx.has("googlesans")
+}
+
+test "blockers on a fresh machine and after installing dependencies" {
+    let .Some(ui) = fontlab.settings.by_key("ui_weight") else {
+        assert false
+        return
+    }
+    let .Some(gamma) = fontlab.settings.by_key("gamma") else {
+        assert false
+        return
+    }
+    let .Some(hinting) = fontlab.settings.by_key("hinting") else {
+        assert false
+        return
+    }
+    let .Some(vencord) = fontlab.settings.by_key("vencord_fonts") else {
+        assert false
+        return
+    }
+    let .Some(web_fonts) = fontlab.settings.by_key("web_fonts") else {
+        assert false
+        return
+    }
+    let .Some(chromium_hinting) = fontlab.settings.by_key("chromium_hinting") else {
+        assert false
+        return
+    }
+    let .Some(chromium_darkening) = fontlab.settings.by_key("chromium_darkening") else {
+        assert false
+        return
+    }
+    let .Some(browser_ui) = fontlab.settings.by_key("browser_ui_darkening") else {
+        assert false
+        return
+    }
+
+    let fresh = fresh_ctx()
+    assert fresh.setting_blocker(hinting).is_none()
+    assert fresh.setting_blocker(ui).unwrap_or("") == "needs Inter"
+    assert fresh.setting_blocker(gamma).unwrap_or("") == "needs the Chromium shim (run install.sh)"
+    assert fresh.setting_blocker(chromium_hinting).unwrap_or("") == "needs the Chromium shim (run install.sh)"
+    assert fresh.setting_blocker(vencord).unwrap_or("") == "needs a Vencord client (Vesktop, Vencord or Equibop)"
+    assert fresh.setting_blocker(chromium_darkening).unwrap_or("") == "needs the Chromium shim (run install.sh)"
+
+    let fresh_web_choices = fresh.choices(web_fonts)
+    assert fresh_web_choices.len() == 1 && fresh_web_choices[0] == "system"
+    let fresh_weights = fresh.choices(ui)
+    assert fresh_weights.len() == 1 && fresh_weights[0] == "400"
+    assert fresh.choice_blocker(ui, "400").is_none()
+    assert fresh.choice_blocker(ui, "450").unwrap_or("") == "needs Inter"
+    assert fresh.choice_blocker(web_fonts, "system").is_none()
+    assert fresh.choice_blocker(web_fonts, "inter").unwrap_or("") == "needs Inter"
+    assert fresh.choice_blocker(gamma, "1.2").is_none()
+    assert fresh.blocker("ui_weight", "450").unwrap_or("") == "needs Inter"
+    assert fresh.blocker("gamma", "1.2").unwrap_or("") == "needs the Chromium shim (run install.sh)"
+    assert fresh.blocker("web_fonts", "inter").unwrap_or("") == "needs Inter"
+    assert fresh.blocker("missing", "x").is_none()
+
+    let manifests: Map<str, str> = Map.new()
+    manifests.insert("inter", "4.1")
+    let installed = fontlab.availability.Context {
+        manifests: manifests,
+        shim: true,
+        vencord: true,
+        x86_64: true,
+    }
+    assert installed.setting_blocker(ui).is_none()
+    assert installed.setting_blocker(gamma).is_none()
+    assert installed.setting_blocker(vencord).is_none()
+    assert installed.setting_blocker(chromium_darkening).is_none()
+    assert installed.choice_blocker(ui, "450").is_none()
+    assert installed.choice_blocker(web_fonts, "inter").is_none()
+    assert installed.blocker("ui_weight", "450").is_none()
+    assert std.text.join(installed.choices(ui), ", ") == "400, 430, 450, 475, 500"
+    assert std.text.join(installed.choices(web_fonts), ", ") == "system, inter"
+}
+
+test "non-x86_64 blocks only the FreeType shim hook settings" {
+    let .Some(gamma) = fontlab.settings.by_key("gamma") else {
+        assert false
+        return
+    }
+    let .Some(chromium_darkening) = fontlab.settings.by_key("chromium_darkening") else {
+        assert false
+        return
+    }
+    let .Some(browser_ui) = fontlab.settings.by_key("browser_ui_darkening") else {
+        assert false
+        return
+    }
+    let .Some(hinting) = fontlab.settings.by_key("hinting") else {
+        assert false
+        return
+    }
+    let ctx = fontlab.availability.Context {
+        manifests: Map.new(),
+        shim: true,
+        vencord: false,
+        x86_64: false,
+    }
+    assert ctx.setting_blocker(hinting).is_none()
+    assert ctx.setting_blocker(gamma).is_none()
+    let expected = "needs x86_64 (FreeType shim hook is x86-64 only)"
+    assert ctx.setting_blocker(chromium_darkening).unwrap_or("") == expected
+    assert ctx.setting_blocker(browser_ui).unwrap_or("") == expected
+}
+
+test "effective replaces blocked non-default values with notices" {
+    let st = fontlab.settings.defaults()
+    st.insert("web_fonts", "inter")
+    st.insert("ui_weight", "450")
+    st.insert("hinting", "full")
+
+    let (out, notices) = fresh_ctx().effective(st)
+    assert (out.get("web_fonts") ?? "") == "system"
+    assert (out.get("ui_weight") ?? "") == "400"
+    assert (out.get("hinting") ?? "") == "full"
+    assert notices.len() == 2
+    let joined = std.text.join(notices, "\n")
+    assert joined.contains("ui_weight=450 skipped (needs Inter), using 400")
+    assert joined.contains("web_fonts=inter skipped (needs Inter), using system")
+
+    let manifests: Map<str, str> = Map.new()
+    manifests.insert("inter", "4.1")
+    let ctx = fontlab.availability.Context {
+        manifests: manifests,
+        shim: true,
+        vencord: true,
+        x86_64: true,
+    }
+    let st2 = fontlab.settings.defaults()
+    st2.insert("web_fonts", "inter")
+    st2.insert("ui_weight", "450")
+    st2.insert("hinting", "full")
+    let (out2, notices2) = ctx.effective(st2)
+    assert (out2.get("web_fonts") ?? "") == "inter"
+    assert (out2.get("ui_weight") ?? "") == "450"
+    assert (out2.get("hinting") ?? "") == "full"
+    assert notices2.is_empty()
+}
+
+test "unlocks lists settings and web fonts for a package id" {
+    assert std.text.join(fontlab.availability.unlocks("inter"), "|") == "Inter weight|web font inter"
+    assert std.text.join(fontlab.availability.unlocks("jbm"), "|") == "JetBrains Mono weight"
+    assert fontlab.availability.unlocks("googlesans").is_empty()
+    assert fontlab.availability.unlocks("unknown").is_empty()
+}
+
+test "detect reads shim presence and host architecture in TempDir" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-availability-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let ctx = fontlab.availability.detect(p)
+        assert ctx.manifests.is_empty()
+        assert !ctx.shim
+        assert !ctx.vencord
+        assert ctx.x86_64 == fontlab.posix.arch_is_x86_64()
+
+        write_file(p.shim(), "not really a shared object")?
+        let ctx2 = fontlab.availability.detect(p)
+        assert ctx2.shim
+        assert ctx2.manifests.is_empty()
+    }
+}
