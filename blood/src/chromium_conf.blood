@@ -119,6 +119,17 @@ pub fn freetype_curve(properties: Option<str>) -> Option<[i32; 8]> {
     .Some(curve)
 }
 
+pub fn darkening_curve_from(st: Map<str, str>, ft_props: Option<str>) -> Option<[i32; 8]> {
+    let choice = sv(st, "chromium_darkening", "off")
+    if choice == "off" {
+        return .None
+    }
+    if choice == "match" {
+        return freetype_curve(ft_props)
+    }
+    fontlab.settings.darken_curve(choice)
+}
+
 pub fn darkening_curve(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<[i32; 8]> needs { std.sys.Fs } {
     let choice = sv(st, "chromium_darkening", "off")
     if choice == "off" {
@@ -163,10 +174,9 @@ pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> nee
     }
 }
 
-pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+priv fn text_conf_with(p: fontlab.paths.Paths, st: Map<str, str>, curve: Option<[i32; 8]>) -> Option<str> needs { std.sys.Fs } {
     let contrast = sv(st, "contrast", "0.2")
     let gamma = sv(st, "gamma", "1.2")
-    let curve = darkening_curve(p, st)
     let ui = fontlab.settings.ui_weight_value(sv(st, "browser_ui_darkening", "off"))
     if contrast == "0.2" && gamma == "1.2" && curve.is_none() && ui.is_none() {
         return .None
@@ -190,6 +200,10 @@ pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs
         }
     }
     .Some(out)
+}
+
+pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    text_conf_with(p, st, darkening_curve(p, st))
 }
 
 priv fn strip_font_size(name: str) -> str {
@@ -272,6 +286,31 @@ pub fn gtk_ui_family(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Env,
     }
 }
 
+priv fn system_ui_rule_with(p: fontlab.paths.Paths, st: Map<str, str>, gs_all: Option<Map<str, str>>) -> str needs { std.sys.Fs } {
+    let target = match fontlab.settings.web_font(sv(st, "web_fonts", "system")) {
+        .Some(w) => match w.system_ui {
+            .Some(t) => t,
+            .None => return "",
+        },
+        .None => return "",
+    }
+    let name_opt: Option<str> = match gs_all {
+        .Some(m) => match m.lookup("font-name") {
+            .Some(v) => if v.is_empty() { gtk_ini_font(p) } else { .Some(v) },
+            .None => gtk_ini_font(p),
+        },
+        .None => gtk_ini_font(p),
+    }
+    let .Some(name) = name_opt else { return "" }
+    let ui = strip_font_size(name)
+    if ui.is_empty() || ui == target {
+        return ""
+    }
+    let ui_x = fontlab.fsutil.xml_escape(ui)
+    let target_x = fontlab.fsutil.xml_escape(target)
+    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_x. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
+}
+
 pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let target = match fontlab.settings.web_font(sv(st, "web_fonts", "system")) {
         .Some(w) => match w.system_ui {
@@ -331,19 +370,37 @@ priv fn document(body: str) -> str {
     out
 }
 
-pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let hint = hint_rule(p, st)
-    let has_hint = !hint.is_empty()
-    let curve = darkening_curve(p, st)
-    let shields = if has_hint && curve.is_some() {
-        fontlab.fontconfig.darkening_rejects_xml()
-    } else {
-        darkening_shields(p, st)
+priv fn fonts_conf_with(p: fontlab.paths.Paths, st: Map<str, str>, ft_darken: bool, curve: Option<[i32; 8]>, gs_all: Option<Map<str, str>>) -> Option<str> needs { std.sys.Fs } {
+    let style = sv(st, "chromium_hinting", "slight")
+    let desk = sv(st, "hinting", "slight")
+    let mono = sv(st, "mono_hinting", "slight")
+    let hint = ""
+    if style != desk || style != mono {
+        hint = "  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n  <match target=\"font\">\n"
+        hint.push(fontlab.fontconfig.hint_edits(style, "    "))
+        hint.push("  </match>\n")
+        if ft_darken || sv(st, "small_bold", "off") == "on" || curve.is_some() {
+            hint.push(fontlab.fontconfig.icon_rules())
+        }
     }
-    let rules = grayscale_rule(p, st)
+    let shields = if !hint.is_empty() && curve.is_some() {
+        fontlab.fontconfig.darkening_rejects_xml()
+    } else if curve.is_some() {
+        let out = fontlab.fontconfig.icon_rules()
+        out.push(fontlab.fontconfig.darkening_rejects_xml())
+        out
+    } else {
+        ""
+    }
+    let gray = if curve.is_some() || fontlab.settings.ui_weight_value(sv(st, "browser_ui_darkening", "off")).is_some() {
+        "  <!-- FreeType shim requires grayscale A8 masks. -->\n  <match target=\"font\">\n    <edit name=\"antialias\" mode=\"assign\"><bool>true</bool></edit>\n    <edit name=\"rgba\" mode=\"assign\"><const>none</const></edit>\n  </match>\n"
+    } else {
+        ""
+    }
+    let rules = gray
     rules.push(hint)
     rules.push(shields)
-    rules.push(system_ui_rule(p, st))
+    rules.push(system_ui_rule_with(p, st, gs_all))
     if rules.is_empty() {
         return .None
     }
@@ -354,6 +411,13 @@ pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> need
     let body = "  <include ignore_missing=\"yes\">${fontlab.fsutil.xml_escape(fonts_conf_path)}</include>\n"
     body.push(rules)
     .Some(document(body))
+}
+
+pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ft_darken = fontlab.fontconfig.freetype_darkening_on(p, st)
+    let curve = darkening_curve(p, st)
+    let gs_all: Option<Map<str, str>> = if !p.is_test_home { fontlab.desktop.gsettings_all() } else { .None }
+    fonts_conf_with(p, st, ft_darken, curve, gs_all)
 }
 
 pub fn private_fonts_conf(p: fontlab.paths.Paths, rules: str, user_confs: Vec<str>, preview_fonts: str) -> str needs { std.sys.Fs } {
@@ -781,7 +845,7 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
     changed
 }
 
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn apply_with(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool, ft_darken: bool, curve: Option<[i32; 8]>, gs_all: Option<Map<str, str>>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let qml_native = sv(st, "qml_native_text", "off") == "on"
     let changed = false
     if !shim {
@@ -796,10 +860,9 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool need
         }
         return changed
     }
-    match text_conf(p, st) {
+    match text_conf_with(p, st, curve) {
         .Some(text) => {
-            let ch = fontlab.fsutil.write_if_changed(p.chromium_text_conf(), text)?
-            if ch {
+            if fontlab.fsutil.write_if_changed(p.chromium_text_conf(), text)? {
                 changed = true
             }
         }
@@ -809,10 +872,9 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool need
             }
         }
     }
-    match fonts_conf(p, st) {
+    match fonts_conf_with(p, st, ft_darken, curve, gs_all) {
         .Some(conf) => {
-            let ch = fontlab.fsutil.write_if_changed(p.chromium_fonts_conf(), conf)?
-            if ch {
+            if fontlab.fsutil.write_if_changed(p.chromium_fonts_conf(), conf)? {
                 changed = true
             }
         }
@@ -828,7 +890,14 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool need
     changed
 }
 
-pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ft_darken = fontlab.fontconfig.freetype_darkening_on(p, st)
+    let curve = darkening_curve(p, st)
+    let gs_all: Option<Map<str, str>> = if !p.is_test_home { fontlab.desktop.gsettings_all() } else { .None }
+    apply_with(p, st, shim, ft_darken, curve, gs_all)?
+}
+
+pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let changed = false
     if fontlab.fsutil.remove_file(p.chromium_text_conf()) {
         changed = true

@@ -130,7 +130,7 @@ priv fn resolve_repo(p: fontlab.paths.Paths, repo_override: Option<str>) -> str 
     if raw.is_empty() {
         return raw
     }
-    std.path.resolve(raw.clone()) catch { std.sys.IoError { .. } => raw.clone() }
+    std.path.resolve(raw) catch { std.sys.IoError { .. } => raw }
 }
 
 priv fn read_cache(p: fontlab.paths.Paths, repo: str, now: i64) -> Option<(str, i64)> needs { std.sys.Fs } {
@@ -169,20 +169,20 @@ pub fn check_cached_update(p: fontlab.paths.Paths, repo_override: Option<str>, n
         .Some(n) => n,
         .None => std.time.wall_ns() / 1_000_000_000,
     }
-    if root.is_empty() || !fontlab.fsutil.file_exists(std.path.join(root.clone(), ".git")) {
+    if root.is_empty() || !fontlab.fsutil.file_exists(std.path.join(root, ".git")) {
         return .None
     }
-    let .Some(c) = read_cache(p, root.clone(), ts) else {
+    let .Some(c) = read_cache(p, root, ts) else {
         return .None
     }
-    let head = git_run(root.clone(), ["rev-parse", "HEAD"], 5)
+    let head = git_run(root, ["rev-parse", "HEAD"], 5)
     let local_sha = head.stdout.trim().clone()
     if !head.ok || !is_hex_sha(local_sha) {
         return .None
     }
-    let br = git_run(root.clone(), ["symbolic-ref", "--short", "-q", "HEAD"], 5)
+    let br = git_run(root, ["symbolic-ref", "--short", "-q", "HEAD"], 5)
     let branch = if br.ok { br.stdout.trim().clone() } else { "" }
-    let available = c.0 != local_sha && !has_commit(root, c.0.clone())
+    let available = c.0 != local_sha && !has_commit(root, c.0)
     .Some(UpdateStatus {
         available: available,
         local_sha: local_sha,
@@ -199,13 +199,13 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
         .Some(n) => n,
         .None => std.time.wall_ns() / 1_000_000_000,
     }
-    if root.is_empty() || fontlab.fsutil.which("git").is_none() || !fontlab.fsutil.file_exists(std.path.join(root.clone(), ".git")) {
+    if root.is_empty() || fontlab.fsutil.which("git").is_none() || !fontlab.fsutil.file_exists(std.path.join(root, ".git")) {
         if force {
             fail UpdateError { message: "not a git checkout; update from your package manager or reinstall" }
         }
         return .None
     }
-    let head = git_run(root.clone(), ["rev-parse", "HEAD"], 5)
+    let head = git_run(root, ["rev-parse", "HEAD"], 5)
     if !head.spawned {
         if force {
             fail UpdateError { message: "git rev-parse failed: ${head.err_text}" }
@@ -220,20 +220,20 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
         return .None
     }
 
-    let br = git_run(root.clone(), ["symbolic-ref", "--short", "-q", "HEAD"], 5)
+    let br = git_run(root, ["symbolic-ref", "--short", "-q", "HEAD"], 5)
     let branch = if br.ok { br.stdout.trim().clone() } else { "" }
 
     if !force {
-        match read_cache(p, root.clone(), ts) {
+        match read_cache(p, root, ts) {
             .Some(c) => {
                 let remote_sha = c.0
                 let checked_at = c.1
-                let available = remote_sha != local_sha && !has_commit(root.clone(), remote_sha.clone())
+                let available = remote_sha != local_sha && !has_commit(root, remote_sha)
                 return .Some(UpdateStatus {
                     available: available,
-                    local_sha: local_sha.clone(),
+                    local_sha: local_sha,
                     remote_sha: remote_sha,
-                    branch: branch.clone(),
+                    branch: branch,
                     checked_at: checked_at,
                     from_cache: true,
                 })
@@ -243,7 +243,7 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
     }
 
     let refspec = "refs/heads/${UPSTREAM_BRANCH}"
-    let r = git_run(root.clone(), ["ls-remote", "--heads", UPSTREAM_REMOTE, refspec], CHECK_TIMEOUT)
+    let r = git_run(root, ["ls-remote", "--heads", UPSTREAM_REMOTE, refspec], CHECK_TIMEOUT)
     if !r.spawned {
         if force {
             fail UpdateError { message: "could not reach ${UPSTREAM_REMOTE}: ${r.err_text}" }
@@ -264,8 +264,8 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
         }
         return .None
     }
-    write_cache(p, root.clone(), remote_sha.clone(), ts)
-    let available = remote_sha != local_sha && !has_commit(root.clone(), remote_sha.clone())
+    write_cache(p, root, remote_sha, ts)
+    let available = remote_sha != local_sha && !has_commit(root, remote_sha)
     .Some(UpdateStatus {
         available: available,
         local_sha: local_sha,
@@ -304,7 +304,7 @@ pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> bool ne
     std.sys.arg(mut cmd, "--opt=z")
     std.sys.arg(mut cmd, "--lto=full")
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, tmp.clone())
+    std.sys.arg(mut cmd, tmp)
     let res = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => fail UpdateError { message: "rebuild failed: ${kind.message()}" }
     }
@@ -330,18 +330,18 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
     if fontlab.fsutil.which("git").is_none() {
         fail UpdateError { message: "git is not installed" }
     }
-    if root.is_empty() || !fontlab.fsutil.file_exists(std.path.join(root.clone(), ".git")) {
+    if root.is_empty() || !fontlab.fsutil.file_exists(std.path.join(root, ".git")) {
         fail UpdateError { message: "not a git checkout; update from your package manager or reinstall" }
     }
 
-    let br = git_run(root.clone(), ["symbolic-ref", "--short", "-q", "HEAD"], 5)
+    let br = git_run(root, ["symbolic-ref", "--short", "-q", "HEAD"], 5)
     let branch = if br.ok { br.stdout.trim().clone() } else { "" }
     if branch != UPSTREAM_BRANCH {
         let where_desc = if branch.is_empty() { "detached HEAD" } else { "branch '${branch}'" }
         fail UpdateError { message: "cannot update on ${where_desc} (switch to ${UPSTREAM_BRANCH} first)" }
     }
 
-    let dirty = git_run(root.clone(), ["status", "--porcelain", "--untracked-files=no"], 5)
+    let dirty = git_run(root, ["status", "--porcelain", "--untracked-files=no"], 5)
     if !dirty.spawned {
         fail UpdateError { message: "git status failed: ${dirty.err_text}" }
     }
@@ -352,7 +352,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
         fail UpdateError { message: "local changes in checkout; commit or stash them before updating" }
     }
 
-    let head = git_run(root.clone(), ["rev-parse", "HEAD"], 5)
+    let head = git_run(root, ["rev-parse", "HEAD"], 5)
     if !head.spawned {
         fail UpdateError { message: "could not read HEAD: ${head.err_text}" }
     }
@@ -362,7 +362,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
     }
 
     _on_progress("fetching ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}…")
-    let fetched = git_run(root.clone(), ["fetch", "--quiet", UPSTREAM_REMOTE, UPSTREAM_BRANCH], PULL_TIMEOUT)
+    let fetched = git_run(root, ["fetch", "--quiet", UPSTREAM_REMOTE, UPSTREAM_BRANCH], PULL_TIMEOUT)
     if !fetched.spawned {
         fail UpdateError { message: "git fetch failed: ${fetched.err_text}" }
     }
@@ -370,7 +370,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
         fail UpdateError { message: "git fetch failed: ${error_detail(fetched)}" }
     }
 
-    let fhead = git_run(root.clone(), ["rev-parse", "FETCH_HEAD"], 5)
+    let fhead = git_run(root, ["rev-parse", "FETCH_HEAD"], 5)
     if !fhead.spawned {
         fail UpdateError { message: "could not read FETCH_HEAD: ${fhead.err_text}" }
     }
@@ -379,9 +379,9 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
         fail UpdateError { message: "could not read FETCH_HEAD: ${error_detail(fhead)}" }
     }
     let now = std.time.wall_ns() / 1_000_000_000
-    write_cache(p, root.clone(), remote_sha.clone(), now)
+    write_cache(p, root, remote_sha, now)
 
-    if old_sha == remote_sha || has_commit(root.clone(), remote_sha.clone()) {
+    if old_sha == remote_sha || has_commit(root, remote_sha) {
         return PullResult {
             updated: false,
             old_sha: old_sha.clone(),
@@ -391,7 +391,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
     }
 
     _on_progress("pulling update…")
-    let merged = git_run(root.clone(), ["merge", "--ff-only", "FETCH_HEAD"], PULL_TIMEOUT)
+    let merged = git_run(root, ["merge", "--ff-only", "FETCH_HEAD"], PULL_TIMEOUT)
     if !merged.spawned {
         fail UpdateError { message: "cannot fast-forward to ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}: ${merged.err_text}" }
     }
@@ -399,7 +399,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
         fail UpdateError { message: "cannot fast-forward to ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}: ${error_detail(merged)}" }
     }
 
-    let new_head = git_run(root.clone(), ["rev-parse", "HEAD"], 5)
+    let new_head = git_run(root, ["rev-parse", "HEAD"], 5)
     let new_sha = if new_head.ok {
         let s = new_head.stdout.trim()
         if s.is_empty() { remote_sha.clone() } else { s.clone() }
@@ -407,7 +407,7 @@ pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progr
         remote_sha.clone()
     }
     let range = "${old_sha}..${new_sha}"
-    let log = git_run(root.clone(), ["log", "--oneline", range], 10)
+    let log = git_run(root, ["log", "--oneline", range], 10)
     let commits: Vec<str> = []
     if log.ok {
         for ln in log.stdout.lines() {

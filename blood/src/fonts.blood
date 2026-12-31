@@ -299,7 +299,7 @@ priv fn run_build_job(job: BuildJob) -> BuildOut {
     }
 }
 
-pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { FontError } {
+pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.tasks.Tasks } fails { FontError } {
     let final: Map<str, Vec<str>> = Map.new()
     let pending: Vec<PendingFace> = []
     let building: Vec<str> = []
@@ -475,7 +475,7 @@ priv fn matches_installed(p: fontlab.paths.Paths, fs: FontSet) -> bool needs { s
     true
 }
 
-pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { FontError } {
+pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.tasks.Tasks } fails { FontError } {
     let sets = plan(p, st)
     let todo: Vec<FontSet> = []
     for fs in sets {

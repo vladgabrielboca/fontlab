@@ -473,7 +473,7 @@ priv fn chmod_tree(dir: str, mode: u32) needs { std.sys.Fs, fontlab.posix.Sys } 
     }
 }
 
-pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, fontlab.posix.Sys } fails { PackageError } {
+pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { PackageError } {
     let .Some(info) = by_id(pkg_id) else {
         fail PackageError { message: "unknown package '$pkg_id'" }
     }

@@ -1590,8 +1590,11 @@ static int scan_smallvec_access(const uint8_t *code, size_t len, int nc_reg) {
   return -1;
 }
 
+// Thread-safe layout detector: writes detected offsets into out-params.
 // Returns 1 if fBridgeFontRef was positively identified, 0 otherwise (fail closed).
-static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exec_e) {
+static int detect_ctx_offsets_into(const uint8_t *gm, uintptr_t exec_s, uintptr_t exec_e,
+                                   size_t *bref_out, size_t *ncoords_out,
+                                   int *layout_out, size_t *nc_base_out) {
   size_t avail = exec_e > (uintptr_t)gm ? (size_t)(exec_e - (uintptr_t)gm) : 0;
   size_t found_bref = 0;
   size_t bref_limit = avail < 220 ? avail : 220;
@@ -1607,9 +1610,9 @@ static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exe
     }
   }
   if (!found_bref) return 0;
-  ctx_bref_off = found_bref;
-  ctx_nc_layout = NC_LAYOUT_ENUM_V1;
-  ctx_nc_base = 0;
+  *bref_out = found_bref;
+  *layout_out = NC_LAYOUT_ENUM_V1;
+  *nc_base_out = 0;
   size_t best_nc = 0;
 
   // Scan a wider window for `mov disp32(%base), %dst` loads of fields after
@@ -1635,9 +1638,9 @@ static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exe
 
     int off = scan_smallvec_access(gm + after, rem, dst_reg);
     if (off >= 0) {
-      ctx_ncoords_off = (size_t)d;
-      ctx_nc_layout = NC_LAYOUT_SMALLVEC;
-      ctx_nc_base = (size_t)(off - 0x10);
+      *ncoords_out = (size_t)d;
+      *layout_out = NC_LAYOUT_SMALLVEC;
+      *nc_base_out = (size_t)(off - 0x10);
       return 1;
     }
 
@@ -1654,17 +1657,22 @@ static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exe
         if (!is_pro) continue;
         off = scan_smallvec_access(fn, 96, 6);
         if (off >= 0) {
-          ctx_ncoords_off = (size_t)d;
-          ctx_nc_layout = NC_LAYOUT_SMALLVEC;
-          ctx_nc_base = (size_t)(off - 0x10);
+          *ncoords_out = (size_t)d;
+          *layout_out = NC_LAYOUT_SMALLVEC;
+          *nc_base_out = (size_t)(off - 0x10);
           return 1;
         }
         break;
       }
     }
   }
-  ctx_ncoords_off = best_nc ? best_nc : (found_bref + 8);
+  *ncoords_out = best_nc ? best_nc : (found_bref + 8);
   return 1;
+}
+
+static int detect_ctx_offsets(const uint8_t *gm, uintptr_t exec_s, uintptr_t exec_e) {
+  return detect_ctx_offsets_into(gm, exec_s, exec_e, &ctx_bref_off, &ctx_ncoords_off,
+                                 &ctx_nc_layout, &ctx_nc_base);
 }
 
 static int hook_attempted = 0;
@@ -1905,8 +1913,10 @@ static int read_shim_cache(const ObjIdentity *id, uint64_t exec_size, ShimCacheE
   return 1;
 }
 
-static void write_shim_cache(const ObjIdentity *id, uint64_t exec_size, uint8_t hop,
-                             uint64_t gm_rva, uint64_t gi_rva, uint64_t vtbl_rva) {
+static void write_shim_cache_vals(const ObjIdentity *id, uint64_t exec_size, uint8_t hop,
+                                  uint64_t gm_rva, uint64_t gi_rva, uint64_t vtbl_rva,
+                                  size_t bref_off, size_t ncoords_off,
+                                  int nc_layout, size_t nc_base) {
   char dir[512], path[576], tmp[600];
   if (!shim_cache_path(id, dir, sizeof dir, path, sizeof path)) return;
   // Create parent dir (e.g. ~/.cache/fontlab) and cache dir; ignore EEXIST.
@@ -1929,10 +1939,10 @@ static void write_shim_cache(const ObjIdentity *id, uint64_t exec_size, uint8_t 
   ent.id_kind = id->kind;
   ent.id_len = id->len;
   ent.hop = hop;
-  ent.nc_layout = (uint8_t)ctx_nc_layout;
-  ent.bref_off = (uint16_t)ctx_bref_off;
-  ent.ncoords_off = (uint16_t)ctx_ncoords_off;
-  ent.nc_base = (uint16_t)ctx_nc_base;
+  ent.nc_layout = (uint8_t)nc_layout;
+  ent.bref_off = (uint16_t)bref_off;
+  ent.ncoords_off = (uint16_t)ncoords_off;
+  ent.nc_base = (uint16_t)nc_base;
   ent.exec_size = exec_size;
   ent.gm_rva = gm_rva;
   ent.gi_rva = gi_rva;
@@ -1941,6 +1951,12 @@ static void write_shim_cache(const ObjIdentity *id, uint64_t exec_size, uint8_t 
   ssize_t nw = write(fd, &ent, sizeof ent);
   close(fd);
   if (nw != (ssize_t)sizeof ent || rename(tmp, path) != 0) unlink(tmp);
+}
+
+static void write_shim_cache(const ObjIdentity *id, uint64_t exec_size, uint8_t hop,
+                             uint64_t gm_rva, uint64_t gi_rva, uint64_t vtbl_rva) {
+  write_shim_cache_vals(id, exec_size, hop, gm_rva, gi_rva, vtbl_rva,
+                        ctx_bref_off, ctx_ncoords_off, ctx_nc_layout, ctx_nc_base);
 }
 
 // Fast AVX2/SSE2 scan for LCD_STOCK in a PF_R-only segment [start, end] (4-byte aligned).
@@ -2526,10 +2542,108 @@ static void patch_skia(void) {
   }
 }
 
+struct probe_ctx {
+  const uint8_t *base;
+  size_t fsz;
+  const Elf64_Ehdr *eh;
+  const uint8_t *eb;
+  size_t efsz;
+  uintptr_t eva;
+  const ObjIdentity *id;
+  int have_id;
+  int warm_cache;
+  int res;
+};
+
+static int elf_va_to_off(const uint8_t *base, size_t fsz, const Elf64_Ehdr *eh,
+                         uintptr_t va, size_t need_len, size_t *off_out) {
+  for (int i = 0; i < eh->e_phnum; i++) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
+    if (ph->p_type != PT_LOAD || ph->p_offset + ph->p_filesz > fsz) continue;
+    if (va >= ph->p_vaddr && va + need_len <= ph->p_vaddr + ph->p_filesz) {
+      *off_out = (size_t)(ph->p_offset + (va - ph->p_vaddr));
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Locate SkFontationsScalerContext vtable + generateMetrics RVA on disk via DT_RELA
+// (R_X86_64_RELATIVE entries). Returns 1 if found, 0 if absent/not matched.
+static int find_vtable_in_elf_rela(const uint8_t *base, size_t fsz, const Elf64_Ehdr *eh,
+                                   uintptr_t gi_rva, uintptr_t eva, size_t efsz,
+                                   uint64_t *gm_rva_out, uint64_t *vtbl_rva_out) {
+  uintptr_t rela_va = 0;
+  size_t rela_sz = 0;
+  for (int i = 0; i < eh->e_phnum; i++) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
+    if (ph->p_type != PT_DYNAMIC || ph->p_offset + ph->p_filesz > fsz) continue;
+    const Elf64_Dyn *dyn = (const Elf64_Dyn *)(base + ph->p_offset);
+    size_t ndyn = (size_t)(ph->p_filesz / sizeof(Elf64_Dyn));
+    for (size_t j = 0; j < ndyn && dyn[j].d_tag != DT_NULL; j++) {
+      if (dyn[j].d_tag == DT_RELA)   rela_va = (uintptr_t)dyn[j].d_un.d_ptr;
+      if (dyn[j].d_tag == DT_RELASZ) rela_sz = (size_t)dyn[j].d_un.d_val;
+    }
+    break;
+  }
+  if (!rela_va || rela_sz < 7 * sizeof(Elf64_Rela)) return 0;
+  size_t rela_off = 0;
+  if (!elf_va_to_off(base, fsz, eh, rela_va, rela_sz, &rela_off)) return 0;
+  const Elf64_Rela *relas = (const Elf64_Rela *)(base + rela_off);
+  size_t n = rela_sz / sizeof(Elf64_Rela);
+  for (size_t i = 3; i + 3 < n; i++) {
+    if ((uintptr_t)relas[i].r_addend != gi_rva) continue;
+    if (ELF64_R_TYPE(relas[i].r_info) != R_X86_64_RELATIVE) continue;
+    uintptr_t vtbl = (uintptr_t)relas[i].r_offset - 24;
+    int ok = 1;
+    for (size_t k = 0; k < 7; k++) {
+      const Elf64_Rela *r = &relas[i - 3 + k];
+      if (ELF64_R_TYPE(r->r_info) != R_X86_64_RELATIVE ||
+          (uintptr_t)r->r_offset != vtbl + k * 8 ||
+          (uintptr_t)r->r_addend < eva || (uintptr_t)r->r_addend >= eva + efsz) {
+        ok = 0;
+        break;
+      }
+    }
+    if (ok) {
+      *gm_rva_out = (uint64_t)relas[i - 1].r_addend;
+      *vtbl_rva_out = (uint64_t)vtbl;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int accept_probe_topdown(const uint8_t *caller, size_t foff, int hop, void *user) {
-  (void)foff;
-  int *res_out = (int *)user;
-  *res_out = safe_prologue_len(caller) ? hop : -5;
+  struct probe_ctx *pc = (struct probe_ctx *)user;
+  if (!safe_prologue_len(caller)) {
+    pc->res = -5;
+    return 1;
+  }
+  uintptr_t gi_rva = pc->eva + foff;
+  uint64_t gm_rva = 0, vtbl_rva = 0;
+  if (find_vtable_in_elf_rela(pc->base, pc->fsz, pc->eh, gi_rva, pc->eva, pc->efsz,
+                              &gm_rva, &vtbl_rva)) {
+    if (gm_rva < pc->eva || gm_rva + 220 > pc->eva + pc->efsz) {
+      pc->res = -5;
+      return 1;
+    }
+    const uint8_t *gm = pc->eb + (size_t)(gm_rva - pc->eva);
+    size_t bref = 0, ncoords = 0, nc_base = 0;
+    int nc_layout = NC_LAYOUT_ENUM_V1;
+    if (!safe_prologue_len(gm) ||
+        !detect_ctx_offsets_into(gm, (uintptr_t)pc->eb, (uintptr_t)(pc->eb + pc->efsz),
+                                 &bref, &ncoords, &nc_layout, &nc_base)) {
+      pc->res = -5;
+      return 1;
+    }
+    if (pc->warm_cache && pc->have_id) {
+      write_shim_cache_vals(pc->id, (uint64_t)pc->efsz, (uint8_t)hop,
+                            gm_rva, (uint64_t)gi_rva, vtbl_rva,
+                            bref, ncoords, nc_layout, nc_base);
+    }
+  }
+  pc->res = hop;
   return 1;
 }
 
@@ -2575,7 +2689,8 @@ SHIM_EXPORT int fontlab_probe_elf(const char *path) {
 
   // Fast path: verify cached RVAs directly on the mapped ELF (zero full-binary scan).
   ObjIdentity id;
-  if (extract_identity_elf(base, fsz, eh, path, &id)) {
+  int have_id = extract_identity_elf(base, fsz, eh, path, &id);
+  if (have_id) {
     ShimCacheEntry ent;
     if (read_shim_cache(&id, (uint64_t)efsz, &ent) &&
         ent.gi_rva >= eva && ent.gi_rva + 128 <= eva + efsz &&
@@ -2603,16 +2718,23 @@ SHIM_EXPORT int fontlab_probe_elf(const char *path) {
   }
   if (lcd_hits != 1) { res = -2; goto out; }
 
+  const char *warm_env = getenv("FONTLAB_WARM_CACHE");
+  struct probe_ctx pctx = {
+    .base = base, .fsz = fsz, .eh = eh, .eb = eb, .efsz = efsz, .eva = eva,
+    .id = &id, .have_id = have_id,
+    .warm_cache = (warm_env && warm_env[0] == '1' && warm_env[1] == '\0'),
+    .res = 0,
+  };
+
   // 2a. Fast top-down AVX2/SSE2 pattern scan + downward callee verification (~5-12ms).
-  int td_res = 0;
-  if (scan_gen_img_topdown(eb, efsz, eva, lcd_va, accept_probe_topdown, &td_res)) {
-    res = td_res;
+  if (scan_gen_img_topdown(eb, efsz, eva, lcd_va, accept_probe_topdown, &pctx)) {
+    res = pctx.res;
     goto out;
   }
 
   // 2b. Fallback: bottom-up LEA + 1..3 hop caller BFS (shared with install_skia_hooks).
-  int bu_rc = scan_gen_img_bottomup(eb, efsz, eva, lcd_va, accept_probe_topdown, &td_res);
-  res = (bu_rc == 1) ? td_res : (bu_rc == -3 ? -3 : -4);
+  int bu_rc = scan_gen_img_bottomup(eb, efsz, eva, lcd_va, accept_probe_topdown, &pctx);
+  res = (bu_rc == 1) ? pctx.res : (bu_rc == -3 ? -3 : -4);
 out:
   munmap((void *)base, fsz);
   return res;

@@ -101,8 +101,11 @@ static void *batch_worker(void *arg) {
     return NULL;
 }
 
-int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int32_t *out, int32_t max_n) {
+int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int32_t warm, int32_t *out, int32_t max_n) {
     if (!so_path || !paths_nl || !out || max_n <= 0) return 0;
+    const char *prev_warm = getenv("FONTLAB_WARM_CACHE");
+    char *saved_warm = prev_warm ? strdup(prev_warm) : NULL;
+    if (warm) setenv("FONTLAB_WARM_CACHE", "1", 1);
     struct stat st;
     if (stat(so_path, &st) != 0) {
         for (int32_t i = 0; i < max_n; i++) out[i] = -100;
@@ -170,6 +173,11 @@ int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int3
     free(threads);
     free(items);
     free(copy);
+    if (warm) {
+        if (saved_warm) setenv("FONTLAB_WARM_CACHE", saved_warm, 1);
+        else unsetenv("FONTLAB_WARM_CACHE");
+    }
+    free(saved_warm);
     return n;
 }
 

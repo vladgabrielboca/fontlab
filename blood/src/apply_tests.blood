@@ -123,7 +123,7 @@ test "uninstall removes outputs and purge removes stores" {
         touch_file(cache_marker.clone())?
         touch_file(config_marker.clone())?
 
-        let removed = fontlab.apply.uninstall(p, false)?
+        let removed = fontlab.apply.uninstall(p, false)
         assert removed.contains(render.clone())
         assert removed.contains(web.clone())
         assert removed.contains(p.installed_fonts())
@@ -134,7 +134,7 @@ test "uninstall removes outputs and purge removes stores" {
         assert fontlab.fsutil.file_exists(cache_marker)
         assert fontlab.fsutil.file_exists(config_marker)
 
-        let purged = fontlab.apply.uninstall(p, true)?
+        let purged = fontlab.apply.uninstall(p, true)
         assert purged.contains(p.sources())
         assert purged.contains(p.cache_dir())
         assert purged.contains(p.config_dir())

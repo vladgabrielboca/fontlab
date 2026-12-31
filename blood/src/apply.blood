@@ -26,7 +26,7 @@ pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } {
     let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
 }
 
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } fails { ApplyError } {
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys } fails { ApplyError } {
     let report = Report { changed: [], notices: [] }
     let shim_rebuilt = false
     let shim_no_cc = false
@@ -73,7 +73,11 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
 
     _on_progress("fontconfig")
-    let (render, web) = fontlab.fontconfig.confs(p, eff, sets)
+    let ft_props = fontlab.desktop.freetype_properties(p, eff)
+    let ft_darken = fontlab.fontconfig.freetype_darkening_on_props(eff, ft_props)
+    let curve = fontlab.chromium_conf.darkening_curve_from(eff, ft_props)
+    let gs_all: Option<Map<str, str>> = if !p.is_test_home { fontlab.desktop.gsettings_all() } else { .None }
+    let (render, web) = fontlab.fontconfig.confs_with_ft(p, eff, sets, ft_darken)
     let conf_changed = false
     let wrote_render = fontlab.fsutil.write_if_changed(p.render_conf(), render) catch {
         std.sys.IoError { kind, path } => fail ApplyError { message: "fontconfig: ${kind} (${path})" }
@@ -106,7 +110,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
             report.notices.push(fontlab.desktop.SHELL_NOTICE.clone())
         }
     }
-    if fontlab.fontconfig.freetype_darkening_on(p, eff) {
+    if ft_darken {
         let non_slight: Vec<str> = []
         for k in ["hinting", "mono_hinting"] {
             let v = eff.get(k) ?? ""
@@ -118,7 +122,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
             report.notices.push("FreeType autofitter stem darkening only applies at slight hinting (${std.text.join(non_slight, ", ")})")
         }
     }
-    if fontlab.chromium_conf.darkening_curve(p, eff).is_some() {
+    if curve.is_some() {
         let ch = eff.get("chromium_hinting") ?? "slight"
         if ch != "slight" {
             report.notices.push("chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting=${ch})")
@@ -133,7 +137,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     _on_progress("chromium")
     let had_session_env = fontlab.chromium_conf.session_env_enabled(p)
     let had_qml_env = fontlab.chromium_conf.session_qml_env_enabled(p)
-    let chromium_changed = fontlab.chromium_conf.apply(p, eff, has_shim) catch {
+    let chromium_changed = fontlab.chromium_conf.apply_with(p, eff, has_shim, ft_darken, curve, gs_all) catch {
         std.sys.IoError { .. } => false
     }
     if chromium_changed {
@@ -148,7 +152,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
 
     _on_progress("gsettings")
     if !p.is_test_home {
-        let gsettings_changed = fontlab.desktop.apply_gsettings(eff) catch {
+        let gsettings_changed = fontlab.desktop.apply_gsettings_from(eff, gs_all) catch {
             fontlab.desktop.DesktopError { .. } => false
         }
         if gsettings_changed {
@@ -175,13 +179,11 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     report
 }
 
-pub fn uninstall(p: fontlab.paths.Paths, purge: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ApplyError } {
+pub fn uninstall(p: fontlab.paths.Paths, purge: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let removed: Vec<str> = []
     let had_env_d = fontlab.fsutil.file_exists(p.environment_d_conf())
     let had_uwsm = fontlab.chromium_conf.uwsm_env_enabled(p)
-    let _ = fontlab.chromium_conf.remove_all(p) catch {
-        std.sys.IoError { .. } => false
-    }
+    let _ = fontlab.chromium_conf.remove_all(p)
     if had_env_d {
         removed.push(p.environment_d_conf())
     }

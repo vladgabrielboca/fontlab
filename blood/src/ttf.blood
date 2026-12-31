@@ -2391,7 +2391,14 @@ priv struct Phantom {
     p1_x: f64
 }
 
-priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {
+priv struct InstancedFont {
+    font: FontFile
+    glyphs: Vec<Glyph>
+    metrics: Vec<Metric>
+    drop_hints: bool
+}
+
+priv fn instantiate_core(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> InstancedFont fails { TtfError } {
     let font = parse_sfnt(variable)?
     let fvar_table = match find_table(font, TAG_FVAR) {
         .Some(t) => t,
@@ -2611,7 +2618,50 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
     if drop_hints {
         strip_glyph_hints(mut mut_glyphs)
     }
-    finalize_sfnt(variable, font, mut_glyphs, new_metrics, drop_hints)?
+    InstancedFont {
+        font: font,
+        glyphs: mut_glyphs,
+        metrics: new_metrics,
+        drop_hints: drop_hints,
+    }
+}
+
+priv fn apply_identity_tables(mut tables: Vec<OutTable>, base_bytes: [u8]) fails { TtfError } {
+    let base_font = parse_sfnt(base_bytes)?
+    let base_name = match find_table(base_font, TAG_NAME) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no name table" },
+    }
+    let name_bytes = copy_range(base_bytes, base_name.offset, base_name.length)?
+    set_out(mut tables, TAG_NAME, move name_bytes)
+    let base_os2 = match find_table(base_font, TAG_OS2) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no OS/2 table" },
+    }
+    need(base_bytes, base_os2.offset, 64)?
+    let weight = read_u16(base_bytes, base_os2.offset + 4)?
+    let vend = read_u32(base_bytes, base_os2.offset + 58)?
+    let selection = read_u16(base_bytes, base_os2.offset + 62)?
+    let .Some(oi) = find_out(tables, TAG_OS2) else {
+        fail TtfError { message: "instance has no OS/2 table" }
+    }
+    if tables[oi].data.len() < 64 {
+        fail TtfError { message: "instance OS/2 table too short" }
+    }
+    tables[oi].data.put_u16_be(4, weight)
+    tables[oi].data.put_u32_be(58, vend)
+    tables[oi].data.put_u16_be(62, selection)
+    let base_head = match find_table(base_font, TAG_HEAD) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no head table" },
+    }
+    need(base_bytes, base_head.offset, 46)?
+    let mac_style = read_u16(base_bytes, base_head.offset + 44)?
+    if find_out(tables, TAG_HEAD) is .Some(hi) {
+        if tables[hi].data.len() >= 46 {
+            tables[hi].data.put_u16_be(44, mac_style)
+        }
+    }
 }
 
 priv fn finalize_sfnt(
@@ -2620,6 +2670,7 @@ priv fn finalize_sfnt(
     glyphs: [Glyph],
     metrics: [Metric],
     drop_hints: bool,
+    identity_base: Option<[u8]>,
 ) -> Vec<u8> fails { TtfError } {
     let num_glyphs = glyphs.len()
     let (glyf_bytes, loca_u32) = encode_glyphs(glyphs)?
@@ -2693,58 +2744,98 @@ priv fn finalize_sfnt(
     if drop_hints {
         drop_hinting_tables(mut tables)
     }
+    if identity_base is .Some(base_bytes) {
+        apply_identity_tables(mut tables, base_bytes)?
+    }
     remove_variation_tables(mut tables)
     write_sfnt(font.version, mut tables)?
 }
 
-priv fn take_identity(inst_bytes: [u8], base_bytes: [u8]) -> Vec<u8> fails { TtfError } {
-    let inst_font = parse_sfnt(inst_bytes)?
-    let base_font = parse_sfnt(base_bytes)?
-    let tables = clone_tables(inst_bytes, inst_font)?
-    let base_name = match find_table(base_font, TAG_NAME) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "base font has no name table" },
-    }
-    let name_bytes = copy_range(base_bytes, base_name.offset, base_name.length)?
-    set_out(mut tables, TAG_NAME, move name_bytes)
-    let base_os2 = match find_table(base_font, TAG_OS2) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "base font has no OS/2 table" },
-    }
-    let inst_os2 = match find_table(inst_font, TAG_OS2) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "instance has no OS/2 table" },
-    }
-    need(base_bytes, base_os2.offset, 64)?
-    if inst_os2.length < 64 {
-        fail TtfError { message: "instance OS/2 table too short" }
-    }
-    let weight = read_u16(base_bytes, base_os2.offset + 4)?
-    let vend = read_u32(base_bytes, base_os2.offset + 58)?
-    let selection = read_u16(base_bytes, base_os2.offset + 62)?
-    if find_out(tables, TAG_OS2) is .Some(oi) {
-        tables[oi].data.put_u16_be(4, weight)
-        tables[oi].data.put_u32_be(58, vend)
-        tables[oi].data.put_u16_be(62, selection)
-    }
-    let base_head = match find_table(base_font, TAG_HEAD) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "base font has no head table" },
-    }
-    need(base_bytes, base_head.offset, 46)?
-    let mac_style = read_u16(base_bytes, base_head.offset + 44)?
-    if find_out(tables, TAG_HEAD) is .Some(hi) {
-        if tables[hi].data.len() >= 46 {
-            tables[hi].data.put_u16_be(44, mac_style)
-        }
-    }
-    remove_variation_tables(mut tables)
-    write_sfnt(inst_font.version, mut tables)?
+priv struct CompRec {
+    bgid: u64
+    children: Vec<u16>
 }
 
-priv fn graft_font(base_bytes: [u8], donor_bytes: [u8]) -> Vec<u8> fails { TtfError } {
+priv fn flat_counts_fast(
+    bgid: u64,
+    pts: [u16],
+    contours: [u16],
+    comp_idx: [i32],
+    comps: [CompRec],
+    depth: u64,
+) -> (u64, u64, u64) {
+    if bgid >= pts.len() || depth > 16 {
+        return (0, 0, 0)
+    }
+    let ci = comp_idx[bgid]
+    if ci < 0 {
+        return (pts[bgid].to_u64(), contours[bgid].to_u64(), 0)
+    }
+    let rec = comps[ci.to_u64()]
+    let tp: u64 = 0
+    let tc: u64 = 0
+    let md: u64 = 0
+    for i in 0..rec.children.len() {
+        let (cp, cc, cd) = flat_counts_fast(rec.children[i].to_u64(), pts, contours, comp_idx, comps, depth + 1)
+        tp += cp
+        tc += cc
+        let d = cd + 1
+        if d > md { md = d }
+    }
+    (tp, tc, md)
+}
+
+priv fn set_maxp_exact(
+    mut tables: Vec<OutTable>,
+    pts: [u16],
+    contours: [u16],
+    comp_idx: [i32],
+    comps: [CompRec],
+) {
+    if find_out(tables, TAG_MAXP) is .Some(mi) {
+        if tables[mi].data.len() >= 32 {
+            let version = read_u32(tables[mi].data, 0) catch { TtfError { .. } => 0 }
+            if version >= 0x00010000 {
+                let max_points: u64 = 0
+                let max_contours: u64 = 0
+                let max_comp_points: u64 = 0
+                let max_comp_contours: u64 = 0
+                let max_comp_elements: u64 = 0
+                let max_comp_depth: u64 = 0
+                for bgid in 0..pts.len() {
+                    let ci = comp_idx[bgid]
+                    if ci < 0 {
+                        let p = pts[bgid].to_u64()
+                        let c = contours[bgid].to_u64()
+                        if p > max_points { max_points = p }
+                        if c > max_contours { max_contours = c }
+                    } else {
+                        let rec = comps[ci.to_u64()]
+                        let (cp, cc, cd) = flat_counts_fast(bgid, pts, contours, comp_idx, comps, 0)
+                        if cp > max_comp_points { max_comp_points = cp }
+                        if cc > max_comp_contours { max_comp_contours = cc }
+                        if rec.children.len() > max_comp_elements { max_comp_elements = rec.children.len() }
+                        let depth = if cd == 0 { 1 } else { cd }
+                        if depth > max_comp_depth { max_comp_depth = depth }
+                    }
+                }
+                tables[mi].data.put_u16_be(6, max_points.to_u16())
+                tables[mi].data.put_u16_be(8, max_contours.to_u16())
+                tables[mi].data.put_u16_be(10, max_comp_points.to_u16())
+                tables[mi].data.put_u16_be(12, max_comp_contours.to_u16())
+                tables[mi].data.put_u16_be(28, max_comp_elements.to_u16())
+                tables[mi].data.put_u16_be(30, max_comp_depth.to_u16())
+            }
+        }
+    }
+}
+
+priv fn graft_font_direct(
+    base_bytes: [u8],
+    var_bytes: [u8],
+    move inst: InstancedFont,
+) -> Vec<u8> fails { TtfError } {
     let base_font = parse_sfnt(base_bytes)?
-    let donor_font = parse_sfnt(donor_bytes)?
     let base_head = match find_table(base_font, TAG_HEAD) {
         .Some(t) => t,
         .None => fail TtfError { message: "base font has no head table" },
@@ -2773,98 +2864,243 @@ priv fn graft_font(base_bytes: [u8], donor_bytes: [u8]) -> Vec<u8> fails { TtfEr
         .Some(t) => t,
         .None => fail TtfError { message: "base font has no post table" },
     }
+    let donor_post = match find_table(inst.font, TAG_POST) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no post table" },
+    }
     let (base_loc_format, _) = parse_head_info(base_bytes, base_head)?
     let base_num_glyphs = parse_maxp_num_glyphs(base_bytes, base_maxp)?
     let base_num_hmetrics = parse_hhea_num_hmetrics(base_bytes, base_hhea)?
     let base_loca_u = parse_loca(base_bytes, base_loca, base_num_glyphs, base_loc_format)?
-    let base_metrics = parse_hmtx(base_bytes, base_hmtx, base_num_glyphs, base_num_hmetrics)?
-    let base_glyphs = decode_glyphs(base_bytes, base_glyf, base_loca_u, base_num_glyphs)?
+    let out_metrics = parse_hmtx(base_bytes, base_hmtx, base_num_glyphs, base_num_hmetrics)?
     let base_names = parse_post_names(base_bytes, base_post, base_num_glyphs)?
-
-    let donor_head = match find_table(donor_font, TAG_HEAD) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no head table" },
-    }
-    let donor_maxp = match find_table(donor_font, TAG_MAXP) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no maxp table" },
-    }
-    let donor_hhea = match find_table(donor_font, TAG_HHEA) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no hhea table" },
-    }
-    let donor_loca = match find_table(donor_font, TAG_LOCA) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no loca table" },
-    }
-    let donor_glyf = match find_table(donor_font, TAG_GLYF) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no glyf table" },
-    }
-    let donor_hmtx = match find_table(donor_font, TAG_HMTX) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no hmtx table" },
-    }
-    let donor_post = match find_table(donor_font, TAG_POST) {
-        .Some(t) => t,
-        .None => fail TtfError { message: "donor has no post table" },
-    }
-    let (donor_loc_format, _) = parse_head_info(donor_bytes, donor_head)?
-    let donor_num_glyphs = parse_maxp_num_glyphs(donor_bytes, donor_maxp)?
-    let donor_num_hmetrics = parse_hhea_num_hmetrics(donor_bytes, donor_hhea)?
-    let donor_loca_u = parse_loca(donor_bytes, donor_loca, donor_num_glyphs, donor_loc_format)?
-    let donor_metrics = parse_hmtx(donor_bytes, donor_hmtx, donor_num_glyphs, donor_num_hmetrics)?
-    let donor_glyphs = decode_glyphs(donor_bytes, donor_glyf, donor_loca_u, donor_num_glyphs)?
-    let donor_names = parse_post_names(donor_bytes, donor_post, donor_num_glyphs)?
+    let donor_num_glyphs = inst.glyphs.len()
+    let donor_names = parse_post_names(var_bytes, donor_post, donor_num_glyphs)?
 
     let base_map: Map<str, u16> = Map.new()
     for gid in 0..base_num_glyphs {
         base_map.insert(base_names[gid].clone(), gid.to_u16())
     }
-    let out_glyphs = base_glyphs
-    let out_metrics = base_metrics
+
+    // Map base gid -> donor gid (-1 if untouched from base).
+    let donor_for_base: Vec<i32> = Vec.filled(base_num_glyphs, -1)
+    let donor_glyphs = inst.glyphs
+    strip_glyph_hints(mut donor_glyphs)
     for dgid in 0..donor_num_glyphs {
         let dname = donor_names[dgid]
-        let bgid_opt = base_map.lookup_str(dname)
-        if bgid_opt is .Some(bgid16) {
+        if base_map.lookup_str(dname) is .Some(bgid16) {
             let bgid = bgid16.to_u64()
-            let g = clone_glyph(donor_glyphs[dgid])
-            let mut_ok = true
-            if g.kind == 2 {
-                for ci in 0..g.components.len() {
-                    let cgid = g.components[ci].glyph_index.to_u64()
+            let ok = true
+            if donor_glyphs[dgid].kind == 2 {
+                let ncomp = donor_glyphs[dgid].components.len()
+                for ci in 0..ncomp {
+                    let cgid = donor_glyphs[dgid].components[ci].glyph_index.to_u64()
                     if cgid >= donor_names.len() {
-                        mut_ok = false
+                        ok = false
                         break
                     }
                     let cname = donor_names[cgid]
                     if base_map.lookup_str(cname) is .Some(mapped) {
-                        g.components[ci].glyph_index = mapped
+                        donor_glyphs[dgid].components[ci].glyph_index = mapped
                     } else {
-                        mut_ok = false
+                        ok = false
                         break
                     }
                 }
             }
-            if mut_ok {
-                out_glyphs[bgid] = g
-                out_metrics[bgid] = donor_metrics[dgid]
+            if ok {
+                donor_for_base[bgid] = dgid.to_i32()
+                out_metrics[bgid] = inst.metrics[dgid]
             }
         }
     }
-    strip_glyph_hints(mut out_glyphs)
-    update_all_bboxes(mut out_glyphs)
-    finalize_sfnt(base_bytes, base_font, out_glyphs, out_metrics, true)?
+
+    // Stream output glyf directly: raw-copy untouched simple glyphs (zero decode/encode!).
+    let glyf_bytes: Vec<u8> = Vec.with_capacity(base_glyf.length)
+    let loca_u32: Vec<u32> = Vec.with_capacity(base_num_glyphs + 1)
+    let glyph_pts: Vec<u16> = Vec.filled(base_num_glyphs, 0)
+    let glyph_contours: Vec<u16> = Vec.filled(base_num_glyphs, 0)
+    let comp_idx: Vec<i32> = Vec.filled(base_num_glyphs, -1)
+    let comps: Vec<CompRec> = []
+    let goff = base_glyf.offset
+    let xmin: i32 = 0
+    let ymin: i32 = 0
+    let xmax: i32 = 0
+    let ymax: i32 = 0
+    let have_glyph = false
+    let max_adv: u32 = 0
+    let min_lsb: i32 = 32767
+    let min_rsb: i32 = 32767
+    let max_extent: i32 = -32768
+    let have_lsb = false
+    let have_rsb = false
+
+    for bgid in 0..base_num_glyphs {
+        if glyf_bytes.len() > 0xFFFFFFFF {
+            fail TtfError { message: "glyf table too large" }
+        }
+        loca_u32.push(glyf_bytes.len().to_u32())
+        let m = out_metrics[bgid]
+        if m.adv.to_u32() > max_adv { max_adv = m.adv.to_u32() }
+        let lsb = m.lsb.to_i32()
+        if !have_lsb || lsb < min_lsb {
+            min_lsb = lsb
+            have_lsb = true
+        }
+        let non_empty = false
+        let gx0: i32 = 0
+        let gy0: i32 = 0
+        let gx1: i32 = 0
+        let gy1: i32 = 0
+        let dgid_i = donor_for_base[bgid]
+        if dgid_i >= 0 {
+            let g = donor_glyphs[dgid_i.to_u64()]
+            if g.kind == 1 {
+                encode_simple_glyph(mut glyf_bytes, g)?
+                glyph_pts[bgid] = g.xs.len().to_u16()
+                glyph_contours[bgid] = g.end_pts.len().to_u16()
+                non_empty = true
+                gx0 = g.x_min
+                gy0 = g.y_min
+                gx1 = g.x_max
+                gy1 = g.y_max
+            } else if g.kind == 2 {
+                encode_composite_glyph(mut glyf_bytes, g)?
+                let ch: Vec<u16> = Vec.with_capacity(g.components.len())
+                for ci in 0..g.components.len() {
+                    ch.push(g.components[ci].glyph_index)
+                }
+                comp_idx[bgid] = comps.len().to_i32()
+                comps.push(CompRec { bgid: bgid, children: ch })
+                non_empty = true
+                gx0 = g.x_min
+                gy0 = g.y_min
+                gx1 = g.x_max
+                gy1 = g.y_max
+            }
+        } else {
+            let a = base_loca_u[bgid]
+            let b = base_loca_u[bgid + 1]
+            if a < b {
+                let gstart = goff + a
+                let gend = goff + b
+                need(base_bytes, gstart, gend - gstart)?
+                let nc = read_i16(base_bytes, gstart)?.to_i32()
+                if nc > 0 {
+                    // Untouched simple glyph: raw-copy bytes, stripping bytecode instructions if any.
+                    non_empty = true
+                    gx0 = read_i16(base_bytes, gstart + 2)?.to_i32()
+                    gy0 = read_i16(base_bytes, gstart + 4)?.to_i32()
+                    gx1 = read_i16(base_bytes, gstart + 6)?.to_i32()
+                    gy1 = read_i16(base_bytes, gstart + 8)?.to_i32()
+                    let ilen_off = gstart + 10 + nc.to_u64() * 2
+                    let last_pt = read_u16(base_bytes, ilen_off - 2)?.to_u64()
+                    glyph_pts[bgid] = (last_pt + 1).to_u16()
+                    glyph_contours[bgid] = nc.to_u16()
+                    let ilen = read_u16(base_bytes, ilen_off)?.to_u64()
+                    if ilen == 0 {
+                        glyf_bytes.push_bytes(base_bytes[gstart..gend])
+                    } else {
+                        let after_instr = ilen_off + 2 + ilen
+                        if after_instr > gend {
+                            fail TtfError { message: "truncated glyph instructions" }
+                        }
+                        glyf_bytes.push_bytes(base_bytes[gstart..ilen_off])
+                        glyf_bytes.push_u16_be(0)
+                        glyf_bytes.push_bytes(base_bytes[after_instr..gend])
+                    }
+                } else if nc < 0 {
+                    // Untouched composite glyph: decode, strip instructions, re-encode.
+                    let g = decode_glyph(base_bytes, gstart, gend)?
+                    g.instructions.clear()
+                    let ch: Vec<u16> = Vec.with_capacity(g.components.len())
+                    for ci in 0..g.components.len() {
+                        g.components[ci].flags &= 0xFEFF
+                        ch.push(g.components[ci].glyph_index)
+                    }
+                    comp_idx[bgid] = comps.len().to_i32()
+                    comps.push(CompRec { bgid: bgid, children: ch })
+                    encode_composite_glyph(mut glyf_bytes, g)?
+                    non_empty = true
+                    gx0 = g.x_min
+                    gy0 = g.y_min
+                    gx1 = g.x_max
+                    gy1 = g.y_max
+                }
+            }
+        }
+        let rem = glyf_bytes.len() % 4
+        if rem != 0 {
+            let pad = 4 - rem
+            for _ in 0..pad {
+                glyf_bytes.push_byte(0)
+            }
+        }
+        if non_empty {
+            if !have_glyph {
+                xmin = gx0
+                ymin = gy0
+                xmax = gx1
+                ymax = gy1
+                have_glyph = true
+            } else {
+                if gx0 < xmin { xmin = gx0 }
+                if gy0 < ymin { ymin = gy0 }
+                if gx1 > xmax { xmax = gx1 }
+                if gy1 > ymax { ymax = gy1 }
+            }
+            let w = gx1 - gx0
+            let rsb = m.adv.to_i32() - lsb - w
+            let extent = lsb + w
+            if !have_rsb {
+                min_rsb = rsb
+                max_extent = extent
+                have_rsb = true
+            } else {
+                if rsb < min_rsb { min_rsb = rsb }
+                if extent > max_extent { max_extent = extent }
+            }
+        }
+    }
+    if glyf_bytes.len() > 0xFFFFFFFF {
+        fail TtfError { message: "glyf table too large" }
+    }
+    loca_u32.push(glyf_bytes.len().to_u32())
+    if !have_lsb { min_lsb = 0 }
+    if !have_rsb {
+        min_rsb = 0
+        max_extent = 0
+    }
+
+    let loca_bytes = put_loca_long(loca_u32)
+    let hmtx_bytes = encode_hmtx(out_metrics)
+    let tables = clone_tables(base_bytes, base_font)?
+    set_out(mut tables, TAG_GLYF, move glyf_bytes)
+    set_out(mut tables, TAG_LOCA, move loca_bytes)
+    set_out(mut tables, TAG_HMTX, move hmtx_bytes)
+    set_maxp_exact(mut tables, glyph_pts, glyph_contours, comp_idx, comps)
+    update_head_fields(mut tables, xmin, ymin, xmax, ymax)
+    update_hhea_fields(
+        mut tables,
+        base_num_glyphs,
+        max_adv.to_u16(),
+        min_lsb.to_i16(),
+        min_rsb.to_i16(),
+        max_extent.to_i16(),
+    )
+    drop_hinting_tables(mut tables)
+    remove_variation_tables(mut tables)
+    write_sfnt(base_font.version, mut tables)?
 }
 
 pub fn at_weight(base_bytes: [u8], variable_bytes: [u8], method: str, axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {
     if method == "instance" {
-        let inst = instantiate_font(variable_bytes, axes, wght)?
-        return take_identity(inst, base_bytes)?
+        let inst = instantiate_core(variable_bytes, axes, wght)?
+        return finalize_sfnt(variable_bytes, inst.font, inst.glyphs, inst.metrics, inst.drop_hints, .Some(base_bytes))?
     }
     if method == "graft" {
-        let donor = instantiate_font(variable_bytes, axes, wght)?
-        return graft_font(base_bytes, donor)?
+        let inst = instantiate_core(variable_bytes, axes, wght)?
+        return graft_font_direct(base_bytes, variable_bytes, move inst)?
     }
     fail TtfError { message: "unknown method '$method'" }
 }

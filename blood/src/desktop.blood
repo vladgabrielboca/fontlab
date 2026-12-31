@@ -266,8 +266,8 @@ pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs,
     .Some(out)
 }
 
-pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } {
-    let .Some(cur_all) = gsettings_all() else {
+pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>>) -> bool needs { std.sys.Process } fails { DesktopError } {
+    let .Some(cur_all) = cur_all_opt else {
         return false
     }
     let values = gsettings_values(st)
@@ -294,6 +294,10 @@ pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.F
         }
     }
     changed
+}
+
+pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } {
+    apply_gsettings_from(st, gsettings_all())?
 }
 
 pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {

@@ -299,21 +299,37 @@ priv fn Screen.refresh_ctx(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys 
     s.blockers = blockers
 }
 
-priv fn Screen.current_rows(s: Screen) -> Vec<Entry> {
+priv fn Screen.row_count(s: Screen) -> u64 {
     match s.tab {
-        0 => s.settings_rows.clone()
-        1 => s.package_rows.clone()
-        _ => s.app_rows.clone()
+        0 => s.settings_rows.len()
+        1 => s.package_rows.len()
+        _ => s.app_rows.len()
+    }
+}
+
+priv fn Screen.row_at(s: Screen, idx: u64) -> Option<Entry> {
+    match s.tab {
+        0 => s.settings_rows.get_cloned(idx)
+        1 => s.package_rows.get_cloned(idx)
+        _ => s.app_rows.get_cloned(idx)
+    }
+}
+
+priv fn Screen.row_is_heading(s: Screen, idx: u64) -> bool {
+    let opt = match s.tab {
+        0 => s.settings_rows.get_view(idx)
+        1 => s.package_rows.get_view(idx)
+        _ => s.app_rows.get_view(idx)
+    }
+    match opt {
+        .Some(e) => entry_is_heading(e)
+        .None => false
     }
 }
 
 priv fn Screen.selected_entry(s: Screen) -> Option<Entry> {
-    let rows = s.current_rows()
     let cur = s.cursors[s.tab]
-    if cur >= rows.len() {
-        return .None
-    }
-    rows.get_cloned(cur)
+    s.row_at(cur)
 }
 
 priv fn Screen.lock_reason(s: Screen, setting: fontlab.settings.Setting) -> Option<str> {
@@ -469,8 +485,8 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
     let state = fontlab.state.load(p)?
     let settings_list = fontlab.settings.all()
     let packages_list = fontlab.packages.all()
-    let settings_rows = build_settings_rows(settings_list.clone())
-    let package_rows = build_package_rows(packages_list.clone())
+    let settings_rows = build_settings_rows(settings_list)
+    let package_rows = build_package_rows(packages_list)
     let has_shell_restart = fontlab.desktop.shell_restart_available()
     let gk = "tab switch tab  p preview  c compare  s save  o open  "
     if has_shell_restart {
@@ -539,7 +555,7 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
                     .Some(setting) => {
                         text = setting.help.clone()
                         extra = "Affects: ${setting.affects}."
-                        warn = s.lock_reason(setting.clone())
+                        warn = s.lock_reason(setting)
                     }
                     .None => ()
                 }
@@ -559,7 +575,7 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
                 }
             }
             .App(app) => {
-                if fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path.clone(), .Some(s.excluded.clone())) {
+                if fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone())) {
                     text = "Excluded from the Chromium shim. Restart the app for changes to take effect."
                 } else {
                     text = "Active under the Chromium shim. Press Enter or Space to exclude this app."
@@ -608,7 +624,7 @@ priv fn Screen.draw_setting_line(s: Screen, setting: fontlab.settings.Setting, s
     let col: u64 = 0
     pad_col(mut line, mut col, max_w, 2)
     let cursor = if selected { "▸ " } else { "  " }
-    let locked = s.lock_reason(setting.clone())
+    let locked = s.lock_reason(setting)
     let label_style = if selected {
         "1;36"
     } else if locked.is_some() {
@@ -686,7 +702,7 @@ priv fn Screen.draw_app_line(s: Screen, app: AppInfo, selected: bool, max_w: u64
     let label_style = if selected { "1;36" } else { "" }
     put_seg(mut line, mut col, max_w, "$cursor${app.name}", label_style)
     pad_col(mut line, mut col, max_w, VALUE_COL)
-    let excluded = fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path.clone(), .Some(s.excluded.clone()))
+    let excluded = fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone()))
     if excluded {
         put_seg(mut line, mut col, max_w, "✗ excluded", "33")
         if app.custom {
@@ -815,8 +831,8 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
     let footer_top = if h > FOOTER_ROWS { h - FOOTER_ROWS } else { 0 }
     let list_h_raw = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
     let list_h = if list_h_raw < 3 { 3 } else { list_h_raw }
-    let rows = s.current_rows()
-    if rows.is_empty() && s.tab == 2 {
+    let row_n = s.row_count()
+    if row_n == 0 && s.tab == 2 {
         let line = ""
         let col: u64 = 0
         pad_col(mut line, mut col, max_w, 2)
@@ -840,13 +856,9 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
         while i3 < list_h {
             let row_idx = top_now + i3
             let line = ""
-            if row_idx < rows.len() {
-                match rows.get_cloned(row_idx) {
-                    .Some(entry) => {
-                        let selected = row_idx == cur
-                        line = s.draw_entry_line(entry, selected, max_w)
-                    }
-                    .None => ()
+            if row_idx < row_n {
+                if s.row_at(row_idx) is .Some(entry) {
+                    line = s.draw_entry_line(entry, row_idx == cur, max_w)
                 }
             }
             let screen_row = LIST_START + i3
@@ -985,8 +997,8 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
 
 priv fn Screen.draw(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
     // Update top using the same formula, then render using stored top.
-    let rows = s.current_rows()
-    if !rows.is_empty() {
+    let row_n = s.row_count()
+    if row_n > 0 {
         let (rh, _) = fontlab.posix.term_size()
         let h = frame_height(rh)
         let footer_top = if h > FOOTER_ROWS { h - FOOTER_ROWS } else { 0 }
@@ -1000,14 +1012,9 @@ priv fn Screen.draw(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sy
         if cur >= mut_top + list_h {
             mut_top = cur - list_h + 1
         }
-        if mut_top > 0 && mut_top <= rows.len() && cur >= mut_top {
-            match rows.get_view(mut_top - 1) {
-                .Some(prev) => {
-                    if entry_is_heading(prev) && cur - mut_top + 1 < list_h {
-                        mut_top -= 1
-                    }
-                }
-                .None => ()
+        if mut_top > 0 && mut_top <= row_n && cur >= mut_top {
+            if s.row_is_heading(mut_top - 1) && cur - mut_top + 1 < list_h {
+                mut_top -= 1
             }
         }
         s.tops[s.tab] = mut_top
@@ -1040,17 +1047,10 @@ priv fn overlay_row(mut overlay: str, row: u64, col: u64, content: str) {
     overlay.push("$RESET")
 }
 
-priv fn Screen.pick_overlay(s: Screen, title: str, choices: Vec<str>, sel: u64, top: u64) -> str needs { fontlab.posix.Sys } {
-    let max_content = char_len(title)
-    for c in choices {
-        let cl = char_len(c) + 1
-        if cl > max_content {
-            max_content = cl
-        }
-    }
-    let wanted_h = choices.len() + 2
+priv fn draw_box_overlay(title: str, lines: [str], content_w: u64, sel: i64, top: u64) -> str needs { fontlab.posix.Sys } {
+    let wanted_h = lines.len() + 2
     let (rh_h, cw_h) = fontlab.posix.term_size()
-    let (box_w, box_h, row0, col0) = popup_box_dims(cw_h, rh_h, max_content, wanted_h)
+    let (box_w, box_h, row0, col0) = popup_box_dims(cw_h, rh_h, content_w, wanted_h)
     let inner = if box_w >= 2 { box_w - 2 } else { 0 }
     let overlay = ""
     let title_clipped = clip_chars(title, if inner > 4 { inner - 4 } else { 1 })
@@ -1059,12 +1059,11 @@ priv fn Screen.pick_overlay(s: Screen, title: str, choices: Vec<str>, sel: u64, 
     let top_content = "┌─ ${ansi("1;36", title_clipped)} ${repeat_str("─", rem)}┐"
     overlay_row(mut overlay, row0, col0, top_content)
     let visible = if box_h > 2 { box_h - 2 } else { 0 }
-    let i: u64 = 0
-    while i < visible {
+    for i in 0..visible {
         let idx = top + i
-        let content = if idx < choices.len() {
-            let raw = pad_clip(" ${choices[idx]}", inner)
-            if idx == sel {
+        let content = if idx < lines.len() {
+            let raw = pad_clip(" ${lines[idx]}", inner)
+            if sel >= 0 && idx == sel.to_u64() {
                 "│${ansi("36;7", raw)}│"
             } else {
                 "│${raw}│"
@@ -1073,10 +1072,8 @@ priv fn Screen.pick_overlay(s: Screen, title: str, choices: Vec<str>, sel: u64, 
             "│${pad_clip("", inner)}│"
         }
         overlay_row(mut overlay, row0 + 1 + i, col0, content)
-        i += 1
     }
-    let bottom = "└${repeat_str("─", inner)}┘"
-    overlay_row(mut overlay, row0 + 1 + visible, col0, bottom)
+    overlay_row(mut overlay, row0 + 1 + visible, col0, "└${repeat_str("─", inner)}┘")
     overlay
 }
 
@@ -1086,93 +1083,46 @@ priv fn Screen.pick(mut s: Screen, title: str, choices: Vec<str>, current: Optio
     }
     let sel: u64 = 0
     if current is .Some(wanted) {
-        let i: u64 = 0
-        while i < choices.len() {
+        for i in 0..choices.len() {
             if choices[i] == wanted {
                 sel = i
                 break
             }
-            i += 1
         }
+    }
+    let max_content = char_len(title)
+    for c in choices {
+        let cl = char_len(c) + 1
+        if cl > max_content { max_content = cl }
     }
     let top: u64 = 0
     loop {
         let (rh, cw) = fontlab.posix.term_size()
-        let h = frame_height(rh)
-        let w = frame_width(cw)
-        let max_content = char_len(title)
-        for c in choices {
-            let cl = char_len(c) + 1
-            if cl > max_content {
-                max_content = cl
-            }
-        }
         let (_, box_h, _, _) = popup_box_dims(cw, rh, max_content, choices.len() + 2)
         let visible = if box_h > 2 { box_h - 2 } else { 0 }
         if visible > 0 {
             if sel >= visible {
                 let min_top = sel - visible + 1
-                if top < min_top {
-                    top = min_top
-                }
+                if top < min_top { top = min_top }
             } else {
                 top = 0
             }
-            if top > sel {
-                top = sel
-            }
+            if top > sel { top = sel }
         }
-        let _ = h
-        let _ = w
         s.draw()
-        let overlay = s.pick_overlay(title, choices.clone(), sel, top)
-        write_raw(overlay)
+        write_raw(draw_box_overlay(title, choices, max_content, sel.to_i64(), top))
         let k = read_key_blocking()
-        if k == fontlab.posix.KEY_RESIZE {
-            continue
-        }
+        if k == fontlab.posix.KEY_RESIZE { continue }
         if k == fontlab.posix.KEY_UP || k == 107 {
-            if sel > 0 {
-                sel -= 1
-            }
+            if sel > 0 { sel -= 1 }
         } else if k == fontlab.posix.KEY_DOWN || k == 106 {
-            if sel + 1 < choices.len() {
-                sel += 1
-            }
+            if sel + 1 < choices.len() { sel += 1 }
         } else if k == 10 || k == 13 {
             return .Some(choices[sel].clone())
         } else if k == 27 || k == 113 {
             return .None
         }
     }
-}
-
-priv fn Screen.confirm_overlay(s: Screen, title: str, lines: Vec<str>, wrap_w: u64) -> str needs { fontlab.posix.Sys } {
-    let inner_enough = if wrap_w > 16 { wrap_w + 2 } else { 18 }
-    let wanted_h = lines.len() + 2
-    let (rh_h, cw_h) = fontlab.posix.term_size()
-    let (box_w, box_h, row0, col0) = popup_box_dims(cw_h, rh_h, inner_enough - 2, wanted_h)
-    let inner = if box_w >= 2 { box_w - 2 } else { 0 }
-    let overlay = ""
-    let title_clipped = clip_chars(title, if inner > 4 { inner - 4 } else { 1 })
-    let tlen = char_len(title_clipped)
-    let rem = if inner > 3 + tlen { inner - 3 - tlen } else { 0 }
-    let top_content = "┌─ ${ansi("1;36", title_clipped)} ${repeat_str("─", rem)}┐"
-    overlay_row(mut overlay, row0, col0, top_content)
-    let visible = if box_h > 2 { box_h - 2 } else { 0 }
-    let i: u64 = 0
-    while i < visible {
-        let content = if i < lines.len() {
-            "│${pad_clip(" ${lines[i]}", inner)}│"
-        } else {
-            "│${pad_clip("", inner)}│"
-        }
-        overlay_row(mut overlay, row0 + 1 + i, col0, content)
-        i += 1
-    }
-    let bottom = "└${repeat_str("─", inner)}┘"
-    overlay_row(mut overlay, row0 + 1 + visible, col0, bottom)
-    overlay
 }
 
 priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
@@ -1188,20 +1138,14 @@ priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std
     let lines = wrap_text(text, wrap)
     lines.push("")
     lines.push("y: yes    n: no")
+    let box_content = if wrap > 16 { wrap } else { 16 }
     loop {
         s.draw()
-        let overlay = s.confirm_overlay(title, lines.clone(), wrap)
-        write_raw(overlay)
+        write_raw(draw_box_overlay(title, lines, box_content, -1, 0))
         let k = read_key_blocking()
-        if k == fontlab.posix.KEY_RESIZE {
-            continue
-        }
-        if k == 121 || k == 89 {
-            return true
-        }
-        if k == 110 || k == 78 || k == 27 || k == 113 {
-            return false
-        }
+        if k == fontlab.posix.KEY_RESIZE { continue }
+        if k == 121 || k == 89 { return true }
+        if k == 110 || k == 78 || k == 27 || k == 113 { return false }
     }
 }
 
@@ -1273,11 +1217,11 @@ priv fn Screen.set_value(mut s: Screen, key: str, value: str) needs { std.sys.Fs
 }
 
 priv fn Screen.step(mut s: Screen, setting: fontlab.settings.Setting, delta: i64) needs { std.sys.Fs, std.sys.Clock } {
-    if s.lock_reason(setting.clone()) is .Some(reason) {
+    if s.lock_reason(setting) is .Some(reason) {
         s.message = "${setting.label} is locked: $reason"
         return
     }
-    let usable = s.ctx.choices(setting.clone())
+    let usable = s.ctx.choices(setting)
     if usable.is_empty() {
         return
     }
@@ -1305,8 +1249,7 @@ priv fn Screen.step(mut s: Screen, setting: fontlab.settings.Setting, delta: i64
 }
 
 priv fn Screen.move_cursor(mut s: Screen, delta: i64) {
-    let rows = s.current_rows()
-    let n = rows.len()
+    let n = s.row_count()
     if n == 0 {
         return
     }
@@ -1318,14 +1261,9 @@ priv fn Screen.move_cursor(mut s: Screen, delta: i64) {
             break
         }
         mut_i = nxt
-        match rows.get_view(mut_i.to_u64()) {
-            .Some(entry) => {
-                if !entry_is_heading(entry) {
-                    s.cursors[s.tab] = mut_i.to_u64()
-                    return
-                }
-            }
-            .None => ()
+        if !s.row_is_heading(mut_i.to_u64()) {
+            s.cursors[s.tab] = mut_i.to_u64()
+            return
         }
     }
 }
@@ -1372,7 +1310,7 @@ priv fn Screen.refresh_after_apply(mut s: Screen) needs { std.sys.Env, std.sys.F
     s.busy = false
 }
 
-priv fn Screen.install_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.install_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
     if fontlab.packages.blocker(s.p, pkg.id) is .Some(reason) {
         s.message = reason
         return
@@ -1396,7 +1334,7 @@ priv fn Screen.install_package(mut s: Screen, pkg: fontlab.packages.PackageInfo)
     s.busy = false
 }
 
-priv fn Screen.remove_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.remove_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
     if !fontlab.packages.is_installed(s.p, pkg.id) {
         return
     }
@@ -1415,7 +1353,7 @@ priv fn Screen.remove_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) 
     s.busy = false
 }
 
-priv fn Screen.toggle_app(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.toggle_app(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys } {
     if app.custom {
         let done = fontlab.chromium_inspect.remove_excluded(s.p, app.key) catch {
             fontlab.chromium_inspect.ExcludeError { message } => {
@@ -1433,7 +1371,7 @@ priv fn Screen.toggle_app(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontl
         s.message = "removed '${app.name}' (restart app to apply)"
         return
     }
-    let now_excluded = fontlab.chromium_inspect.toggle_excluded(s.p, app.name, app.path.clone()) catch {
+    let now_excluded = fontlab.chromium_inspect.toggle_excluded(s.p, app.name, app.path) catch {
         fontlab.chromium_inspect.ExcludeError { message } => {
             s.message = message
             return
@@ -1454,7 +1392,7 @@ priv fn Screen.add_custom_app(mut s: Screen) needs { std.sys.Fs, fontlab.posix.S
     if entry.is_empty() {
         return
     }
-    let added = fontlab.chromium_inspect.add_excluded(s.p, entry.clone()) catch {
+    let added = fontlab.chromium_inspect.add_excluded(s.p, entry) catch {
         fontlab.chromium_inspect.ExcludeError { message } => {
             s.message = message
             return
@@ -1474,8 +1412,8 @@ priv fn Screen.add_custom_app(mut s: Screen) needs { std.sys.Fs, fontlab.posix.S
     }
 }
 
-priv fn Screen.remove_app_exclusion(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
-    if app.custom || fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path.clone(), .Some(s.excluded.clone())) {
+priv fn Screen.remove_app_exclusion(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys } {
+    if app.custom || fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone())) {
         s.toggle_app(app)
     } else {
         s.message = "'${app.name}' is not excluded"
@@ -1509,7 +1447,7 @@ priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fon
         return
     }
     let name = picked ?? ""
-    let loaded = fontlab.state.load_preset(s.p, name.clone()) catch {
+    let loaded = fontlab.state.load_preset(s.p, name) catch {
         fontlab.state.StateError { message } => {
             s.message = message
             return
@@ -1527,7 +1465,7 @@ priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fon
     s.message = "loaded preset '$name'"
 }
 
-priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
     s.preview_on = !s.preview_on
     if s.preview_on {
         let err = s.preview.show(s.p.clone(), s.state.clone(), "current settings", .None)
@@ -1558,7 +1496,7 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
         s.toggle_preview()
     }
     s.status = "opening preset '$name' for comparison"
-    let preset_st = fontlab.state.load_preset(s.p, name.clone()) catch {
+    let preset_st = fontlab.state.load_preset(s.p, name) catch {
         fontlab.state.StateError { message } => {
             s.error = .Some(message)
             s.status = "failed"
@@ -1727,12 +1665,12 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
             match entry {
                 .Setting(idx) => match s.settings.get_cloned(idx) {
                     .Some(setting) => {
-                        if s.lock_reason(setting.clone()) is .Some(reason) {
+                        if s.lock_reason(setting) is .Some(reason) {
                             s.message = "${setting.label} is locked: $reason"
                         } else {
                             let current = s.state.get(setting.key) ?? setting.default.clone()
-                            let choices = s.ctx.choices(setting.clone())
-                            let picked = s.pick(setting.label.clone(), choices, .Some(current))
+                            let choices = s.ctx.choices(setting)
+                            let picked = s.pick(setting.label, choices, .Some(current))
                             if picked is .Some(value) {
                                 s.set_value(setting.key, value)
                             }
@@ -1745,7 +1683,7 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
                         if !fontlab.packages.is_installed(s.p, pkg.id) {
                             s.install_package(pkg)
                         } else {
-                            let picked = s.pick(pkg.name.clone(), ["Reinstall or update", "Remove"], .None)
+                            let picked = s.pick(pkg.name, ["Reinstall or update", "Remove"], .None)
                             if picked is .Some(how) {
                                 if how == "Remove" {
                                     s.remove_package(pkg)

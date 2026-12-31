@@ -367,7 +367,7 @@ pub fn probe_apps(p: fontlab.paths.Paths, binaries: [str]) -> Vec<ProbeResult> n
         }
         return out
     }
-    let rcs = fontlab.posix.probe_shim_batch(so, binaries)
+    let rcs = fontlab.posix.probe_shim_batch(so, binaries, !p.is_test_home)
     let out: Vec<ProbeResult> = Vec.with_capacity(rcs.len())
     for rc in rcs {
         out.push(probe_rc_result(rc))
@@ -796,6 +796,7 @@ priv fn untracked_chromium_procs(tracked_exes: [str], proc_root: str) -> Vec<Unt
     }
     let uid = fontlab.posix.getuid()
     let found: Vec<UntrackedProc> = []
+    let dir_cache: Map<str, bool> = Map.new()
     let entries = std.sys.Fs.list(proc_root) catch { std.sys.IoError { .. } => return [] }
     for entry in entries {
         let pname = entry.name
@@ -824,8 +825,16 @@ priv fn untracked_chromium_procs(tracked_exes: [str], proc_root: str) -> Vec<Unt
         if already {
             continue
         }
-        let d = parent_or_empty(exe).clone()
-        if !chromium_dir(d) {
+        let d = parent_or_empty(exe)
+        let is_chr = match dir_cache.lookup(d) {
+            .Some(v) => v,
+            .None => {
+                let v = chromium_dir(d)
+                dir_cache.insert(d.clone(), v)
+                v
+            }
+        }
+        if !is_chr {
             continue
         }
         let cmdline = std.sys.Fs.read(std.path.join(entry_path, "cmdline")) catch { std.sys.IoError { .. } => continue }

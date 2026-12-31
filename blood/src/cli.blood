@@ -105,7 +105,7 @@ priv fn print_report(report: fontlab.apply.Report) needs { std.sys.Stdio } {
     }
 }
 
-priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.apply.ApplyError } {
+priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.apply.ApplyError } {
     let report = fontlab.apply.apply(p, st, system, { _msg => () })?
     print_report(report)
 }
@@ -126,7 +126,7 @@ priv fn wants_help(args: [str]) -> bool {
 
 // --- commands ---------------------------------------------------------------
 
-priv fn cmd_status(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, fontlab.posix.Sys } fails { fontlab.state.StateError } {
+priv fn cmd_status(p: fontlab.paths.Paths) -> () needs { std.sys.Fs, std.sys.Stdio, fontlab.posix.Sys } fails { fontlab.state.StateError } {
     let st = fontlab.state.load(p)?
     let ctx = fontlab.availability.detect(p)
     let excluded = fontlab.chromium_inspect.load_excluded(p)
@@ -194,7 +194,7 @@ priv fn cmd_get(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Fs, s
     }
 }
 
-priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     let pairs: Vec<str> = []
     for a in args {
@@ -228,7 +228,7 @@ priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, 
     apply_state(p, st, system)?
 }
 
-priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     for a in args {
         if a == "--system" {
@@ -241,7 +241,7 @@ priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env
     apply_state(p, st, system)?
 }
 
-priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     let pos: Vec<str> = []
     for a in args {
@@ -291,7 +291,7 @@ priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
     }
 }
 
-priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.packages.PackageError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.packages.PackageError, fontlab.apply.ApplyError, UsageError } {
     let pos: Vec<str> = []
     for a in args {
         if a.starts_with("-") {
@@ -350,7 +350,7 @@ priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env
     apply_state(p, st, false)?
 }
 
-priv fn cmd_exclude(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.chromium_inspect.ExcludeError, std.sys.IoError, UsageError } {
+priv fn cmd_exclude(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { fontlab.state.StateError, std.sys.IoError, UsageError } {
     let pos: Vec<str> = []
     for a in args {
         if a.starts_with("-") {
@@ -606,7 +606,7 @@ priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.E
     }
 }
 
-priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UsageError } {
     let purge = false
     for a in args {
         if a == "--purge" {
@@ -615,7 +615,7 @@ priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys
             fail UsageError { message: "unrecognized arguments: $a" }
         }
     }
-    let removed = fontlab.apply.uninstall(p, purge)?
+    let removed = fontlab.apply.uninstall(p, purge)
     for path in removed {
         println("removed $path")
     }
@@ -691,13 +691,10 @@ priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
 priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, fontlab.posix.Sys } fails {
     UsageError,
     fontlab.state.StateError,
-    fontlab.desktop.DesktopError,
     fontlab.packages.PackageError,
     fontlab.apply.ApplyError,
-    fontlab.chromium_inspect.ExcludeError,
     fontlab.update.UpdateError,
     std.sys.IoError,
-    std.Malformed,
 } {
     match cmd {
         "status" => {
@@ -764,19 +761,11 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
             errln("fontlab: $message")
             1
         }
-        fontlab.desktop.DesktopError { message } => {
-            errln("fontlab: $message")
-            1
-        }
         fontlab.packages.PackageError { message } => {
             errln("fontlab: $message")
             1
         }
         fontlab.apply.ApplyError { message } => {
-            errln("fontlab: $message")
-            1
-        }
-        fontlab.chromium_inspect.ExcludeError { message } => {
             errln("fontlab: $message")
             1
         }
@@ -786,10 +775,6 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
         }
         std.sys.IoError { kind, .. } => {
             errln("fontlab: ${kind.message()}")
-            1
-        }
-        std.Malformed { .. } => {
-            errln("fontlab: invalid UTF-8")
             1
         }
     }

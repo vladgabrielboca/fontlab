@@ -435,14 +435,14 @@ test "chromium_conf apply and remove_all" {
         assert fontlab.chromium_conf.apply(p, full_st, true)?
         assert fontlab.fsutil.file_exists(p.chromium_text_conf())
         assert fontlab.fsutil.file_exists(p.chromium_fonts_conf())
-        assert fontlab.chromium_conf.remove_all(p)?
+        assert fontlab.chromium_conf.remove_all(p)
         assert !fontlab.fsutil.file_exists(p.chromium_text_conf())
         assert !fontlab.fsutil.file_exists(p.chromium_fonts_conf())
         assert !fontlab.fsutil.file_exists(p.environment_d_conf())
         assert (fontlab.fsutil.read_text_lossy(p.session_env_conf()) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
         assert !fontlab.chromium_conf.session_env_enabled(p)
         assert !fontlab.chromium_conf.session_qml_env_enabled(p)
-        assert !fontlab.chromium_conf.remove_all(p)?
+        assert !fontlab.chromium_conf.remove_all(p)
     }
 }
 

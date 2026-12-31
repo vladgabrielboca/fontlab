@@ -220,30 +220,30 @@ priv fn run_fc_cache(font_dir: str, env: Map<str, str>) needs { std.sys.Process 
     }
 }
 
-pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } {
+pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } {
     let ctx = fontlab.availability.detect(p)
     let has_shim = ctx.shim
-    let eff_result = ctx.effective(st.clone())
+    let eff_result = ctx.effective(st)
     let eff = eff_result.0
     let d = std.path.join(p.preview_dir(), "compare")
     let font_dir = std.path.join(d, "fonts")
     fontlab.fsutil.remove_tree_ignore(font_dir)
     std.sys.Fs.make_dir_all(font_dir)?
 
-    let planned = fontlab.fonts.plan(p, eff.clone())
+    let planned = fontlab.fonts.plan(p, eff)
     let sets: Vec<fontlab.fonts.FontSet> = []
     for fs in move planned {
         if !fs.is_empty() {
             sets.push(fs)
         }
     }
-    let realized = fontlab.fonts.realize(p, sets.clone(), { _msg => () })?
+    let realized = fontlab.fonts.realize(p, sets, { _msg => () })?
     let realized_entries = realized.into_entries()
     for pair in move realized_entries {
         let family = pair.0
         let files = pair.1
         let fam_dir = std.path.join(font_dir, family)
-        std.sys.Fs.make_dir_all(fam_dir.clone())?
+        std.sys.Fs.make_dir_all(fam_dir)?
         for f in files {
             let name = "${fontlab.fsutil.basename(f)}"
             let dst = std.path.join(fam_dir, name)
@@ -251,17 +251,17 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
         }
     }
 
-    let (render, web) = fontlab.fontconfig.confs(p, eff.clone(), sets)
+    let (render, web) = fontlab.fontconfig.confs(p, eff, sets)
     let ours: Map<str, str> = Map.new()
     let render_name = "${fontlab.fsutil.basename(p.render_conf())}"
     let web_name = "${fontlab.fsutil.basename(p.web_conf())}"
     let render_dst = std.path.join(d, "render.conf")
-    let _ = fontlab.fsutil.write_if_changed(render_dst.clone(), render)?
+    let _ = fontlab.fsutil.write_if_changed(render_dst, render)?
     ours.insert(render_name.clone(), render_dst)
     match web {
         .Some(w) => {
             let web_dst = std.path.join(d, "web.conf")
-            let _ = fontlab.fsutil.write_if_changed(web_dst.clone(), w)?
+            let _ = fontlab.fsutil.write_if_changed(web_dst, w)?
             ours.insert(web_name.clone(), web_dst)
         }
         .None => ()
@@ -277,7 +277,7 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
     own_names.sort()
     let combined: Map<str, str> = Map.new()
     for n in move own_names {
-        let path = std.path.join(p.fontconfig_dir(), n.clone())
+        let path = std.path.join(p.fontconfig_dir(), n)
         combined.insert(n, path)
     }
     let our_entries = ours.into_entries()
@@ -288,7 +288,7 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
     let all_keys = combined.keys()
     all_keys.sort()
     for k in move all_keys {
-        let path = combined.get(k.clone()) ?? ""
+        let path = combined.get(k) ?? ""
         user.push(path)
     }
 
@@ -299,7 +299,7 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
         let cleaned = strip_confd_includes(raw)
         if cleaned != raw {
             let sanitized = std.path.join(d, "user-fonts.conf")
-            let _ = fontlab.fsutil.write_if_changed(sanitized.clone(), cleaned)?
+            let _ = fontlab.fsutil.write_if_changed(sanitized, cleaned)?
             user.push(sanitized)
         } else {
             user.push(user_fonts_conf)
@@ -307,20 +307,20 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
     }
 
     let rules = ""
-    rules.push(fontlab.chromium_conf.grayscale_rule(p, eff.clone()))
-    rules.push(fontlab.chromium_conf.hint_rule(p, eff.clone()))
-    rules.push(fontlab.chromium_conf.system_ui_rule(p, eff.clone()))
+    rules.push(fontlab.chromium_conf.grayscale_rule(p, eff))
+    rules.push(fontlab.chromium_conf.hint_rule(p, eff))
+    rules.push(fontlab.chromium_conf.system_ui_rule(p, eff))
     let conf = std.path.join(d, "fonts.conf")
-    let private_conf = fontlab.chromium_conf.private_fonts_conf(p, rules, user, font_dir.clone())
-    let _ = fontlab.fsutil.write_if_changed(conf.clone(), private_conf)?
+    let private_conf = fontlab.chromium_conf.private_fonts_conf(p, rules, user, font_dir)
+    let _ = fontlab.fsutil.write_if_changed(conf, private_conf)?
 
     let env = current_env()
-    env.insert("FONTCONFIG_FILE", conf.clone())
+    env.insert("FONTCONFIG_FILE", conf)
     run_fc_cache(font_dir, env)
 
     let keyfile = std.path.join(d, "xdg/glib-2.0/settings/keyfile")
     let keyfile_parent = std.path.parent(keyfile) catch { NotFound => d.clone() }
-    std.sys.Fs.make_dir_all(keyfile_parent.clone())?
+    std.sys.Fs.make_dir_all(keyfile_parent)?
     let hint = eff.get("chromium_hinting") ?? "slight"
     let key_text = "[org/gnome/desktop/interface]\nfont-antialiasing='grayscale'\nfont-hinting='${hint}'\nfont-rendering='manual'\n"
     std.sys.Fs.write(keyfile, std.bytes.of_str(key_text))?
@@ -331,14 +331,14 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
     let _ = env.remove("LD_PRELOAD")
     let _ = env.remove("FONTLAB_TEXT_CONF")
     let text_opt: Option<str> = if has_shim {
-        fontlab.chromium_conf.text_conf(p, eff.clone())
+        fontlab.chromium_conf.text_conf(p, eff)
     } else {
         .None
     }
     if text_opt is .Some(text) {
         if !text.is_empty() {
             let text_path = std.path.join(d, "chromium-text.conf")
-            std.sys.Fs.write(text_path.clone(), std.bytes.of_str(text))?
+            std.sys.Fs.write(text_path, std.bytes.of_str(text))?
             env.insert("FONTLAB_TEXT_CONF", text_path)
             env.insert("LD_PRELOAD", p.shim())
         }
@@ -409,17 +409,17 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
         }
     }
     let d = p.preview_dir()
-    std.sys.Fs.make_dir_all(d.clone()) catch {
+    std.sys.Fs.make_dir_all(d) catch {
         std.sys.IoError { kind, path } => return .Some("failed to create preview directory: ${kind} (${path})")
     }
     let html_path = std.path.join(d, "${h.name}.html")
     let html_text = page(st, label)
-    std.sys.Fs.write(html_path.clone(), std.bytes.of_str(html_text)) catch {
+    std.sys.Fs.write(html_path, std.bytes.of_str(html_text)) catch {
         std.sys.IoError { kind, path } => return .Some("failed to write preview page: ${kind} (${path})")
     }
     h.stop()
     let profile = preview_profile(p, h.name)
-    let cmd = std.sys.command(browser_path.clone())
+    let cmd = std.sys.command(browser_path)
     std.sys.arg(mut cmd, "--user-data-dir=${profile}")
     std.sys.arg(mut cmd, "--no-first-run")
     std.sys.arg(mut cmd, "--no-default-browser-check")
@@ -446,11 +446,11 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
 }
 
 pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
-    let env = fontlab.preview.compare_setup(p, st.clone()) catch {
+    let env = fontlab.preview.compare_setup(p, st) catch {
         fontlab.fonts.FontError { message } => return .Some(message),
         std.sys.IoError { kind, path } => return .Some("compare setup failed: ${kind} (${path})")
     }
-    h.show(p, st.clone(), label, .Some(env))
+    h.show(p, st, label, .Some(env))
 }
 
 pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
