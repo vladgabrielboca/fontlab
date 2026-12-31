@@ -85,7 +85,7 @@ test "report summary formats changed steps" {
 }
 
 test "apply runs orchestration in temp home and is idempotent" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -106,7 +106,7 @@ test "apply runs orchestration in temp home and is idempotent" {
 }
 
 test "uninstall removes outputs and purge removes stores" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-uninstall-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -166,7 +166,7 @@ test "preview page renders template, rows, backgrounds and escaping" {
 }
 
 test "preview compare_setup writes isolated config and env" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-compare-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -207,7 +207,7 @@ priv fn path_of_user_fc(p: fontlab.paths.Paths) -> str {
 }
 
 test "preview handle checks proc and stops spawned child" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let h0 = fontlab.preview.new_handle("preview")
         assert !h0.is_running()
         let own_pid = std.sys.Process.pid().to_i32()
@@ -252,7 +252,7 @@ test "update status notice formats short shas" {
 }
 
 test "update check cache ahead and pull fast-forward with real git repos" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-update-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let base = tmp.path()
@@ -340,7 +340,7 @@ test "update check cache ahead and pull fast-forward with real git repos" {
 }
 
 test "update refuses non-git checkout" {
-    provide { std.sys.Host, fontlab.posix.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-update-plain-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let base = tmp.path()

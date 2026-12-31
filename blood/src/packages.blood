@@ -101,21 +101,10 @@ pub fn pkg_root(p: fontlab.paths.Paths, pkg_id: str) -> str {
 
 pub fn manifest(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } {
     let path = std.path.join(pkg_root(p, pkg_id), "manifest.json")
-    if !fontlab.fsutil.file_exists(path) {
-        return .None
-    }
-    let raw = std.sys.Fs.read(path) catch {
+    let text = fontlab.fsutil.read_text_lossy(path) catch {
         std.sys.IoError { .. } => return .None
     }
-    let raw_bytes = std.bytes.Bytes.from_vec(move raw)
-    let cur = std.json.Cursor.new(raw_bytes.view_of())
-    let ver_cur = cur.field("version") catch {
-        std.json.Bad { .. } => return .None
-    }
-    let version = ver_cur.as_str() catch {
-        std.json.Bad { .. } => return .None
-    }
-    .Some(version)
+    fontlab.fsutil.json_find_str(text, "version")
 }
 
 pub fn is_installed(p: fontlab.paths.Paths, pkg_id: str) -> bool needs { std.sys.Fs } {

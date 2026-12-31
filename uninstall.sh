@@ -4,7 +4,11 @@
 # /etc/environment is left as it is; set freetype_darkening=off and qt_no_synth_bold=off first to reset it.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
-./bin/fontlab uninstall "$@"
+if [ -x "./blood/fontlab" ]; then
+  ./blood/fontlab uninstall "$@"
+else
+  ./bin/fontlab uninstall "$@"
+fi
 case "${XDG_DATA_HOME-}" in
   /*) DATA_HOME="$XDG_DATA_HOME" ;;
   *)  DATA_HOME="$HOME/.local/share" ;;

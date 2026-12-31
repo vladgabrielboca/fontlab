@@ -44,6 +44,8 @@
 #include <immintrin.h>
 #endif
 
+#define SHIM_EXPORT __attribute__((visibility("default")))
+
 static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
 static int (*real_execve)(const char *, char *const[], char *const[]);
 static int (*real_execv)(const char *, char *const[]);
@@ -186,14 +188,81 @@ static int config_path(char *out, size_t cap, const char *rel) {
   return -1;
 }
 
+static int read_small_file(const char *path, char *buf, size_t cap) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t total = 0;
+  while (total + 1 < cap) {
+    ssize_t r = read(fd, buf + total, cap - 1 - total);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (r == 0) break;
+    total += (size_t)r;
+  }
+  close(fd);
+  buf[total] = 0;
+  return (int)total;
+}
+
 static int parse_nonneg_double(const char *s, double *out) {
-  if (!s || !*s || (*s < '0' || *s > '9')) return 0;
-  char *end = NULL;
-  double v = strtod(s, &end);
-  if (!end || end == s || (*end != '\0' && *end != '\r' && *end != '\n')) return 0;
-  if (!(v >= 0.0 && v <= 10.0)) return 0;
+  if (!s || *s < '0' || *s > '9') return 0;
+  double val = 0.0;
+  while (*s >= '0' && *s <= '9') {
+    val = val * 10.0 + (double)(*s - '0');
+    if (val > 10.0) return 0;
+    s++;
+  }
+  if (*s == '.') {
+    s++;
+    double scale = 0.1;
+    if (*s < '0' || *s > '9') return 0;
+    while (*s >= '0' && *s <= '9') {
+      val += (double)(*s - '0') * scale;
+      scale *= 0.1;
+      s++;
+    }
+  }
+  if (*s != '\0' && *s != '\r' && *s != '\n') return 0;
+  if (!(val >= 0.0 && val <= 10.0)) return 0;
+  *out = val;
+  return 1;
+}
+
+static int parse_nonneg_int(const char *s, int *out) {
+  if (!s || *s < '0' || *s > '9') return 0;
+  int v = 0;
+  while (*s >= '0' && *s <= '9') {
+    if (v > 100000) return 0;
+    v = v * 10 + (*s - '0');
+    s++;
+  }
+  if (*s != '\0') return 0;
   *out = v;
   return 1;
+}
+
+static int parse_darken_params(const char *s, int q[8]) {
+  for (int i = 0; i < 8; i++) {
+    if (*s < '0' || *s > '9') return 0;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+      if (v > 100000) return 0;
+      v = v * 10 + (*s - '0');
+      s++;
+    }
+    q[i] = v;
+    if (i < 7) {
+      if (*s != ',') return 0;
+      s++;
+    }
+  }
+  if (*s != '\0') return 0;
+  return q[0] >= 0 && q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6] &&
+         q[1] >= 0 && q[1] <= 500 && q[3] >= 0 && q[3] <= 500 &&
+         q[5] >= 0 && q[5] <= 500 && q[7] >= 0 && q[7] <= 500;
 }
 
 static void load_conf(void) {
@@ -202,19 +271,21 @@ static void load_conf(void) {
   ft_darken = 0;
   ui_weight_cfg = 0;
   ui_var_font_path[0] = 0;
-  char path[512], line[640], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
+  char path[512], buf[4096], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
   const char *own = getenv("FONTLAB_TEXT_CONF");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
   else {
     int n = config_path(path, sizeof path, "chromium-text.conf");
     if (n <= 0 || (size_t)n >= sizeof path) return;
   }
-  FILE *f = fopen(path, "r");
-  if (!f) return;
+  if (read_small_file(path, buf, sizeof buf) <= 0) return;
   double dv;
-  while (fgets(line, sizeof line, f)) {
-    size_t k = strcspn(line, "\r\n");
-    line[k] = 0;
+  char *p = buf;
+  while (*p) {
+    char *line = p;
+    size_t k = strcspn(p, "\r\n");
+    p += k;
+    while (*p == '\r' || *p == '\n') *p++ = 0;
     int q[8];
     if (!strncmp(line, "CONTRAST=", 9)) {
       if (parse_nonneg_double(line + 9, &dv)) copy_field(c, sizeof c, line + 9);
@@ -237,31 +308,25 @@ static void load_conf(void) {
         memcpy(ui_var_font_path, v, vlen + 1);
       }
     } else if (!strncmp(line, "DARKEN_PARAMS=", 14)) {
-      char extra_ch = 0;
-      if (sscanf(line + 14, "%d,%d,%d,%d,%d,%d,%d,%d%c",
-                 q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7, &extra_ch) == 8 &&
-          q[0] >= 0 && q[0] <= q[2] && q[2] <= q[4] && q[4] <= q[6] &&
-          q[1] >= 0 && q[1] <= 500 && q[3] >= 0 && q[3] <= 500 &&
-          q[5] >= 0 && q[5] <= 500 && q[7] >= 0 && q[7] <= 500) {
+      if (parse_darken_params(line + 14, q)) {
         memcpy(darken_params, q, sizeof q);
         ft_darken = 1;
       }
     }
   }
-  fclose(f);
   if (*c && *g) {
     snprintf(extra[0], sizeof extra[0], "--text-contrast=%s", c);
     snprintf(extra[1], sizeof extra[1], "--text-gamma=%s", g);
     have_extra = 1;
   }
-  if (*ft && atoi(ft) > 0) use_ft = 1;
+  int iv = 0;
+  if (*ft && parse_nonneg_int(ft, &iv) && iv > 0) use_ft = 1;
   if (*d && parse_nonneg_double(d, &dv) && dv > 0.0) {
     use_ft = 1;
     ft_darken = 1;
   }
-  if (*uw) {
-    int w = atoi(uw);
-    if (w > 400 && w <= 900) ui_weight_cfg = w;
+  if (*uw && parse_nonneg_int(uw, &iv)) {
+    if (iv > 400 && iv <= 900) ui_weight_cfg = iv;
   } else if (*u && parse_nonneg_double(u, &dv) && dv > 0.0) {
     ui_weight_cfg = 500;
   }
@@ -927,7 +992,7 @@ static VarFace *apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx, int *o
   if (!e->has_mm) return &e->primary;
   if (!pFT_Set_Var_Blend_Coords || e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return NULL;
   int16_t coords[MAX_VAR_AXES];
-  memset(coords, 0, sizeof coords);
+  memset(coords, 0, (size_t)e->naxis * sizeof(int16_t));
   int n = read_norm_coords(ctx, coords);
   if (n < 0) return NULL;
   int lifted = 0;
@@ -1065,7 +1130,7 @@ static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *g
   FT_Int32 lflags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL;
   if (fe->is_icon) {
     lflags |= FT_LOAD_NO_HINTING;
-  } else if (ft_darken) {
+  } else if (ft_darken || fe->ui_static_embolden) {
     // FreeType's autofitter only applies stem darkening in LIGHT mode. Chromium forces
     // hint=0 on HiDPI (device_scale_factor > 1) and text-rendering: geometricPrecision,
     // and hint=2 (bytecode) never darkens TrueType; always use LIGHT when darkening is on.
@@ -2244,38 +2309,21 @@ static int accept_runtime_topdown(const uint8_t *caller, size_t foff, int hop, v
   return 0;
 }
 
-static void install_skia_hooks(const struct skia_scan *s) {
-  uintptr_t exec_start = s->exec_start, exec_end = s->exec_end;
-  uintptr_t lcd_table_addr = (uintptr_t)s->hit;
-  if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) || exec_end <= exec_start + 16) return;
-  const uint8_t *b = (const uint8_t *)exec_start;
-  size_t len = exec_end - exec_start;
-
-  // Fast path: top-down AVX2/SSE2 pattern scan + downward callee verification (~5-12ms).
-  if (scan_gen_img_topdown(b, len, exec_start, lcd_table_addr, accept_runtime_topdown, (void *)s))
-    return;
-
-  // Fallback: bottom-up LEA + 1..3 hop caller BFS.
+// Shared bottom-up SSE2 caller BFS (1..3 hops from LCD_STOCK LEA) used as fallback by
+// both install_skia_hooks() and fontlab_probe_elf().
+// Returns 1 if accept() returned 1, 0 if not found, or -3 if LCD LEA was not unique.
+static int scan_gen_img_bottomup(const uint8_t *eb, size_t efsz, uintptr_t eva,
+                                 uintptr_t lcd_va, topdown_accept_fn accept, void *user) {
   int fn_hits = 0;
-  uint8_t *fn = scan_lea_lcd(b, len, exec_start, lcd_table_addr, &fn_hits);
-  if (fn_hits != 1 || !fn) {
-    if (shim_debug)
-      fprintf(stderr, "[fontlab-shim] skip pid=%d: LCD LEA enclosing functions=%d\n", (int)getpid(), fn_hits);
-    return;
-  }
+  uint8_t *fn0 = scan_lea_lcd(eb, efsz, eva, lcd_va, &fn_hits);
+  if (fn_hits != 1 || !fn0) return -3;
 
-  // Startup discovery: BFS up to 3 hops of callers (both jmp tail-calls and direct calls)
-  // from the function reading LCD_STOCK. Depending on Clang inlining depth across Chromium,
-  // Electron, and CEF builds:
-  //   hop 1: Brave (pack4xHToMask inlined into generateImageFromPath)
-  //   hop 2: Vesktop / Spotify CEF (pack4xHToMask -> generateImageFromPath -> Fontations)
-  //   hop 3: T3 Code / Antigravity Electron (pack4xHToMask -> static -> member -> Fontations)
-  // Each hop scans .text once with SSE2 and hooks the vtable before glyph #0.
+  uintptr_t eb_start = (uintptr_t)eb;
   uintptr_t seen[64], cur[24], next[24];
   int nseen = 0, ncur = 0;
-  uintptr_t fn_va = (uintptr_t)fn;
-  seen[nseen++] = fn_va;
-  cur[ncur++] = fn_va;
+  uintptr_t fn0_va = eva + ((uintptr_t)fn0 - eb_start);
+  seen[nseen++] = fn0_va;
+  cur[ncur++] = fn0_va;
 
   const __m128i vfe = _mm_set1_epi8((char)0xfe);
   const __m128i ve8 = _mm_set1_epi8((char)0xe8);
@@ -2289,87 +2337,82 @@ static void install_skia_hooks(const struct skia_scan *s) {
       cur_align |= (cur[k] & 15u);
     }
     size_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-      __m128i v = _mm_loadu_si128((const __m128i *)(b + i));
+    for (; i + 16 <= efsz; i += 16) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(eb + i));
       unsigned mask = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, vfe), ve8));
       while (mask) {
         unsigned bit = (unsigned)__builtin_ctz(mask);
         mask &= mask - 1;
         size_t pos = i + bit;
-        if (pos + 5 > len) break;
+        if (pos + 5 > efsz) break;
         int32_t disp;
-        memcpy(&disp, b + pos + 1, 4);
-        uintptr_t target = exec_start + pos + 5 + (intptr_t)disp;
+        memcpy(&disp, eb + pos + 1, 4);
+        uintptr_t target = eva + pos + 5 + (intptr_t)disp;
         if (target < min_cur || target > max_cur || (cur_align == 0 && (target & 15u))) continue;
         int matched = 0;
-        for (int k = 0; k < ncur; k++) {
-          if (cur[k] == target) { matched = 1; break; }
-        }
+        for (int k = 0; k < ncur; k++) if (cur[k] == target) { matched = 1; break; }
         if (!matched) continue;
-        uint8_t *caller = find_enclosing_prologue(exec_start, exec_start + pos);
+        uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + pos);
         if (!caller) continue;
-        uintptr_t cva = (uintptr_t)caller;
+        size_t foff = (size_t)(caller - eb);
+        uintptr_t cva = eva + foff;
         int dup = 0;
-        for (int k = 0; k < nseen; k++) {
-          if (seen[k] == cva) { dup = 1; break; }
-        }
+        for (int k = 0; k < nseen; k++) if (seen[k] == cva) { dup = 1; break; }
         if (dup) continue;
         if (nseen < 64) seen[nseen++] = cva;
-        if (looks_like_fontations_gen_image(caller)) {
-          uintptr_t vt = find_vtable_for_gen_image(s, cva);
-          if (vt && hook_fontations_vtable(vt, exec_start, exec_end)) {
-            const uintptr_t *vtp = (const uintptr_t *)vt;
-            write_shim_cache(&s->id, (uint64_t)(exec_end - exec_start), (uint8_t)hop,
-                             (uint64_t)(vtp[2] - s->dlpi_addr),
-                             (uint64_t)(vtp[3] - s->dlpi_addr),
-                             (uint64_t)(vt - s->dlpi_addr));
-            return;
-          }
-        }
-        // Only expand functions reached by call (tail-callers are leaf overrides, not wrappers).
-        if (b[pos] == 0xe8 && nnext < 24) next[nnext++] = cva;
+        if (foff + 128 <= efsz && looks_like_fontations_gen_image(caller) &&
+            accept(caller, foff, hop, user))
+          return 1;
+        if (eb[pos] == 0xe8 && nnext < 24) next[nnext++] = cva;
       }
     }
-    for (; i + 5 <= len; i++) {
-      uint8_t op = b[i];
+    for (; i + 5 <= efsz; i++) {
+      uint8_t op = eb[i];
       if (op != 0xe8 && op != 0xe9) continue;
       int32_t disp;
-      memcpy(&disp, b + i + 1, 4);
-      uintptr_t target = exec_start + i + 5 + (intptr_t)disp;
+      memcpy(&disp, eb + i + 1, 4);
+      uintptr_t target = eva + i + 5 + (intptr_t)disp;
       if (target < min_cur || target > max_cur || (cur_align == 0 && (target & 15u))) continue;
       int matched = 0;
-      for (int k = 0; k < ncur; k++) {
-        if (cur[k] == target) { matched = 1; break; }
-      }
+      for (int k = 0; k < ncur; k++) if (cur[k] == target) { matched = 1; break; }
       if (!matched) continue;
-      uint8_t *caller = find_enclosing_prologue(exec_start, exec_start + i);
+      uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + i);
       if (!caller) continue;
-      uintptr_t cva = (uintptr_t)caller;
+      size_t foff = (size_t)(caller - eb);
+      uintptr_t cva = eva + foff;
       int dup = 0;
-      for (int k = 0; k < nseen; k++) {
-        if (seen[k] == cva) { dup = 1; break; }
-      }
+      for (int k = 0; k < nseen; k++) if (seen[k] == cva) { dup = 1; break; }
       if (dup) continue;
       if (nseen < 64) seen[nseen++] = cva;
-      if (looks_like_fontations_gen_image(caller)) {
-        uintptr_t vt = find_vtable_for_gen_image(s, cva);
-        if (vt && hook_fontations_vtable(vt, exec_start, exec_end)) {
-          const uintptr_t *vtp = (const uintptr_t *)vt;
-          write_shim_cache(&s->id, (uint64_t)(exec_end - exec_start), (uint8_t)hop,
-                           (uint64_t)(vtp[2] - s->dlpi_addr),
-                           (uint64_t)(vtp[3] - s->dlpi_addr),
-                           (uint64_t)(vt - s->dlpi_addr));
-          return;
-        }
-      }
+      if (foff + 128 <= efsz && looks_like_fontations_gen_image(caller) &&
+          accept(caller, foff, hop, user))
+        return 1;
       if (op == 0xe8 && nnext < 24) next[nnext++] = cva;
     }
     memcpy(cur, next, (size_t)nnext * sizeof cur[0]);
     ncur = nnext;
   }
+  return 0;
+}
 
-  if (shim_debug)
-    fprintf(stderr, "[fontlab-shim] skip pid=%d: SkFontationsScalerContext::generateImage not matched at startup\n", (int)getpid());
+static void install_skia_hooks(const struct skia_scan *s) {
+  uintptr_t exec_start = s->exec_start, exec_end = s->exec_end;
+  uintptr_t lcd_table_addr = (uintptr_t)s->hit;
+  if (__atomic_load_n(&fontations_vtbl, __ATOMIC_ACQUIRE) || exec_end <= exec_start + 16) return;
+  const uint8_t *b = (const uint8_t *)exec_start;
+  size_t len = exec_end - exec_start;
+
+  // Fast path: top-down AVX2/SSE2 pattern scan + downward callee verification (~5-12ms).
+  if (scan_gen_img_topdown(b, len, exec_start, lcd_table_addr, accept_runtime_topdown, (void *)s))
+    return;
+
+  // Fallback: bottom-up LEA + 1..3 hop caller BFS.
+  int rc = scan_gen_img_bottomup(b, len, exec_start, lcd_table_addr, accept_runtime_topdown, (void *)s);
+  if (rc != 1 && shim_debug) {
+    fprintf(stderr, "[fontlab-shim] skip pid=%d: %s\n", (int)getpid(),
+            rc == -3 ? "LCD LEA enclosing functions != 1"
+                     : "SkFontationsScalerContext::generateImage not matched at startup");
+  }
 }
 
 static int skia_object(const char *name) {
@@ -2495,7 +2538,7 @@ static int accept_probe_topdown(const uint8_t *caller, size_t foff, int hop, voi
 // install_skia_hooks(). Returns hop count (1..3) on match, or negative error code:
 //   -1: unreadable / not x86-64 ELF   -2: LCD_STOCK not unique
 //   -3: LEA to LCD_STOCK not unique   -4: SkFontationsScalerContext::generateImage not found
-int fontlab_probe_elf(const char *path) {
+SHIM_EXPORT int fontlab_probe_elf(const char *path) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) return -1;
   struct stat st;
@@ -2529,7 +2572,6 @@ int fontlab_probe_elf(const char *path) {
   if (efsz <= 16) goto out;
 
   const uint8_t *eb = base + efo;
-  uintptr_t eb_start = (uintptr_t)eb;
 
   // Fast path: verify cached RVAs directly on the mapped ELF (zero full-binary scan).
   ObjIdentity id;
@@ -2568,95 +2610,16 @@ int fontlab_probe_elf(const char *path) {
     goto out;
   }
 
-  // 2b. Fallback: unique enclosing function referencing lcd_va via RIP-relative LEA (SSE2).
-  int fn0_hits = 0;
-  uint8_t *fn0_ptr = scan_lea_lcd(eb, efsz, eva, lcd_va, &fn0_hits);
-  if (fn0_hits != 1 || !fn0_ptr) { res = -3; goto out; }
-
-  // 3. 1-3 hop BFS matching install_skia_hooks() (SSE2).
-  uintptr_t seen[64], cur[24], next[24];
-  int nseen = 0, ncur = 0;
-  uintptr_t fn0_va = eva + ((uintptr_t)fn0_ptr - eb_start);
-  seen[nseen++] = fn0_va;
-  cur[ncur++] = fn0_va;
-  res = -4;
-  const __m128i vfe = _mm_set1_epi8((char)0xfe);
-  const __m128i ve8 = _mm_set1_epi8((char)0xe8);
-  for (int hop = 1; hop <= 3 && ncur > 0; hop++) {
-    int nnext = 0;
-    uintptr_t min_cur = UINTPTR_MAX, max_cur = 0, cur_align = 0;
-    for (int k = 0; k < ncur; k++) {
-      if (cur[k] < min_cur) min_cur = cur[k];
-      if (cur[k] > max_cur) max_cur = cur[k];
-      cur_align |= (cur[k] & 15u);
-    }
-    size_t i = 0;
-    for (; i + 16 <= efsz; i += 16) {
-      __m128i v = _mm_loadu_si128((const __m128i *)(eb + i));
-      unsigned mask = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, vfe), ve8));
-      while (mask) {
-        unsigned bit = (unsigned)__builtin_ctz(mask);
-        mask &= mask - 1;
-        size_t pos = i + bit;
-        if (pos + 5 > efsz) break;
-        int32_t disp;
-        memcpy(&disp, eb + pos + 1, 4);
-        uintptr_t target = eva + pos + 5 + (intptr_t)disp;
-        if (target < min_cur || target > max_cur || (cur_align == 0 && (target & 15u))) continue;
-        int matched = 0;
-        for (int k = 0; k < ncur; k++)
-          if (cur[k] == target) { matched = 1; break; }
-        if (!matched) continue;
-        uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + pos);
-        if (!caller) continue;
-        uintptr_t cva = eva + ((uintptr_t)caller - eb_start);
-        int dup = 0;
-        for (int k = 0; k < nseen; k++)
-          if (seen[k] == cva) { dup = 1; break; }
-        if (dup) continue;
-        if (nseen < 64) seen[nseen++] = cva;
-        if ((size_t)(caller - eb) + 128 <= efsz && looks_like_fontations_gen_image(caller)) {
-          res = safe_prologue_len(caller) ? hop : -5;
-          goto out;
-        }
-        if (eb[pos] == 0xe8 && nnext < 24) next[nnext++] = cva;
-      }
-    }
-    for (; i + 5 <= efsz; i++) {
-      uint8_t op = eb[i];
-      if (op != 0xe8 && op != 0xe9) continue;
-      int32_t disp;
-      memcpy(&disp, eb + i + 1, 4);
-      uintptr_t target = eva + i + 5 + (intptr_t)disp;
-      if (target < min_cur || target > max_cur || (cur_align == 0 && (target & 15u))) continue;
-      int matched = 0;
-      for (int k = 0; k < ncur; k++)
-        if (cur[k] == target) { matched = 1; break; }
-      if (!matched) continue;
-      uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + i);
-      if (!caller) continue;
-      uintptr_t cva = eva + ((uintptr_t)caller - eb_start);
-      int dup = 0;
-      for (int k = 0; k < nseen; k++)
-        if (seen[k] == cva) { dup = 1; break; }
-      if (dup) continue;
-      if (nseen < 64) seen[nseen++] = cva;
-      if ((size_t)(caller - eb) + 128 <= efsz && looks_like_fontations_gen_image(caller)) {
-        res = safe_prologue_len(caller) ? hop : -5;
-        goto out;
-      }
-      if (op == 0xe8 && nnext < 24) next[nnext++] = cva;
-    }
-    memcpy(cur, next, (size_t)nnext * sizeof cur[0]);
-    ncur = nnext;
-  }
+  // 2b. Fallback: bottom-up LEA + 1..3 hop caller BFS (shared with install_skia_hooks).
+  int bu_rc = scan_gen_img_bottomup(eb, efsz, eva, lcd_va, accept_probe_topdown, &td_res);
+  res = (bu_rc == 1) ? td_res : (bu_rc == -3 ? -3 : -4);
 out:
   munmap((void *)base, fsz);
   return res;
 }
 #else
 static void patch_skia(void) {}
-int fontlab_probe_elf(const char *path) { (void)path; return -1; }
+SHIM_EXPORT int fontlab_probe_elf(const char *path) { (void)path; return -1; }
 #endif
 
 // The login session preloads this .so into every process (~/.config/uwsm/env and
@@ -2760,26 +2723,25 @@ static void strip_ld_preload(void) {
 // Check ~/.config/fontlab/chromium-exclude (one executable basename or full path per line,
 // # comments and blank lines ignored). Only called for Chromium-family processes.
 static int is_excluded(const char *exe_path, const char *exe_base) {
-  char path[512], line[512];
+  char path[512], buf[4096];
   int n = config_path(path, sizeof path, "chromium-exclude");
   if (n <= 0 || (size_t)n >= sizeof path) return 0;
-  FILE *f = fopen(path, "r");
-  if (!f) return 0;
-  int hit = 0;
-  while (fgets(line, sizeof line, f)) {
-    char *s = line;
+  if (read_small_file(path, buf, sizeof buf) <= 0) return 0;
+  char *p = buf;
+  while (*p) {
+    char *s = p;
+    size_t k = strcspn(p, "\r\n");
+    p += k;
+    while (*p == '\r' || *p == '\n') *p++ = 0;
     while (*s == ' ' || *s == '\t') s++;
-    size_t k = strcspn(s, "\r\n");
-    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
-    s[k] = 0;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    s[len] = 0;
     if (!*s || *s == '#') continue;
-    if (strchr(s, '/') ? !strcmp(s, exe_path) : !strcmp(s, exe_base)) {
-      hit = 1;
-      break;
-    }
+    if (strchr(s, '/') ? !strcmp(s, exe_path) : !strcmp(s, exe_base))
+      return 1;
   }
-  fclose(f);
-  return hit;
+  return 0;
 }
 
 // glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
@@ -2868,7 +2830,7 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
 // Chromium reads its switches from main()'s argv, so the shim hands main() a longer one.
 // ld.so runs shim_init() before the executable's _start calls this, so the config is loaded.
 // Only the browser process itself (no --type=) of a BROWSER_EXES binary, and only once.
-int __libc_start_main(main_fn main, int argc, char **argv, void (*init)(void), void (*fini)(void),
+SHIM_EXPORT int __libc_start_main(main_fn main, int argc, char **argv, void (*init)(void), void (*fini)(void),
                       void (*rtld_fini)(void), void *stack_end) {
   if (!real_start) real_start = (start_fn)dlsym(RTLD_NEXT, "__libc_start_main");
   if (!real_start) _exit(127);
@@ -2912,7 +2874,7 @@ static size_t put_str(uint8_t *o, const char *s) {
   return 4 + pad4((size_t)n);
 }
 
-ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
+SHIM_EXPORT ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
   if (!is_chromium || !have_extra || !m || m->msg_iovlen != 1 || m->msg_iov[0].iov_len < 32)
     return REAL(sendmsg)(fd, m, flags);
   const uint8_t *b = m->msg_iov[0].iov_base;
@@ -3011,7 +2973,7 @@ static int chromium_execve(const char *path, char *const argv[], char *const env
   return REAL(execve)(path, child_argv(argv, a), child_env(envp, e));
 }
 
-int execve(const char *path, char *const argv[], char *const envp[]) {
+SHIM_EXPORT int execve(const char *path, char *const argv[], char *const envp[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(execve)(path, argv, envp);
   return chromium_execve(path, argv, envp);
 }
@@ -3024,7 +2986,7 @@ static int chromium_execv(const char *path, char *const argv[]) {
   return REAL(execv)(path, child_argv(argv, a));
 }
 
-int execv(const char *path, char *const argv[]) {
+SHIM_EXPORT int execv(const char *path, char *const argv[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(execv)(path, argv);
   return chromium_execv(path, argv);
 }
@@ -3037,7 +2999,7 @@ static int chromium_execvp(const char *file, char *const argv[]) {
   return REAL(execvp)(file, child_argv(argv, a));
 }
 
-int execvp(const char *file, char *const argv[]) {
+SHIM_EXPORT int execvp(const char *file, char *const argv[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(execvp)(file, argv);
   return chromium_execvp(file, argv);
 }
@@ -3048,7 +3010,7 @@ static int chromium_execvpe(const char *file, char *const argv[], char *const en
   return REAL(execvpe)(file, child_argv(argv, a), child_env(envp, e));
 }
 
-int execvpe(const char *file, char *const argv[], char *const envp[]) {
+SHIM_EXPORT int execvpe(const char *file, char *const argv[], char *const envp[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(execvpe)(file, argv, envp);
   return chromium_execvpe(file, argv, envp);
 }
@@ -3060,7 +3022,7 @@ static int chromium_posix_spawn(pid_t *pid, const char *path, const posix_spawn_
   return REAL(posix_spawn)(pid, path, fa, at, child_argv(argv, a), child_env(envp, e));
 }
 
-int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+SHIM_EXPORT int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                 const posix_spawnattr_t *at, char *const argv[], char *const envp[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(posix_spawn)(pid, path, fa, at, argv, envp);
   return chromium_posix_spawn(pid, path, fa, at, argv, envp);
@@ -3073,7 +3035,7 @@ static int chromium_posix_spawnp(pid_t *pid, const char *file, const posix_spawn
   return REAL(posix_spawnp)(pid, file, fa, at, child_argv(argv, a), child_env(envp, e));
 }
 
-int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
+SHIM_EXPORT int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
                  const posix_spawnattr_t *at, char *const argv[], char *const envp[]) {
   if (FAST_EXEC_PASSTHROUGH()) return REAL(posix_spawnp)(pid, file, fa, at, argv, envp);
   return chromium_posix_spawnp(pid, file, fa, at, argv, envp);

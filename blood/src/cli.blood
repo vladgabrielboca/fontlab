@@ -105,7 +105,7 @@ priv fn print_report(report: fontlab.apply.Report) needs { std.sys.Stdio } {
     }
 }
 
-priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.apply.ApplyError } {
+priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.apply.ApplyError } {
     let report = fontlab.apply.apply(p, st, system, { _msg => () })?
     print_report(report)
 }
@@ -194,7 +194,7 @@ priv fn cmd_get(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Fs, s
     }
 }
 
-priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     let pairs: Vec<str> = []
     for a in args {
@@ -228,7 +228,7 @@ priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, 
     apply_state(p, st, system)?
 }
 
-priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     for a in args {
         if a == "--system" {
@@ -241,7 +241,7 @@ priv fn cmd_apply(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env
     apply_state(p, st, system)?
 }
 
-priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.apply.ApplyError, UsageError } {
     let system = false
     let pos: Vec<str> = []
     for a in args {
@@ -291,7 +291,7 @@ priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
     }
 }
 
-priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.packages.PackageError, fontlab.apply.ApplyError, UsageError } {
+priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, fontlab.packages.PackageError, fontlab.apply.ApplyError, UsageError } {
     let pos: Vec<str> = []
     for a in args {
         if a.starts_with("-") {
@@ -493,14 +493,26 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
         let excluded = fontlab.chromium_inspect.load_excluded(p)
         let apps = fontlab.chromium_inspect.discover_apps(p, .None)
         if !apps.is_empty() {
-            let results: Vec<(str, str, bool, str, bool)> = []
+            let excl_flags: Vec<bool> = Vec.with_capacity(apps.len())
+            let to_probe: Vec<str> = []
             for app in apps {
                 let is_excl = fontlab.chromium_inspect.is_excluded(p, app.label, .Some(app.binary.clone()), .Some(excluded.clone()))
-                if is_excl {
+                excl_flags.push(is_excl)
+                if !is_excl {
+                    to_probe.push(app.binary.clone())
+                }
+            }
+            let probed = fontlab.chromium_inspect.probe_apps(p, to_probe)
+            let results: Vec<(str, str, bool, str, bool)> = []
+            let pi: u64 = 0
+            for i in 0..apps.len() {
+                let app = apps[i]
+                if excl_flags[i] {
                     results.push((app.label.clone(), app.binary.clone(), true, "excluded", true))
                 } else {
-                    let pr = fontlab.chromium_inspect.probe_app(p, app.binary, .None)
-                    results.push((app.label.clone(), app.binary.clone(), pr.ok, pr.detail, false))
+                    let pr = probed[pi]
+                    pi += 1
+                    results.push((app.label.clone(), app.binary.clone(), pr.ok, pr.detail.clone(), false))
                 }
             }
             let active_count: u64 = 0
@@ -554,7 +566,7 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     doctor_line(!fontlab.desktop.environment_pending(p, st), "/etc/environment matches the state")
 }
 
-priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, UsageError } {
+priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, UsageError } {
     let compare: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
@@ -615,7 +627,7 @@ priv fn cmd_clean_cache(p: fontlab.paths.Paths) -> () needs { std.sys.Fs, std.sy
     println("removed $count cached builds")
 }
 
-priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.update.UpdateError, fontlab.state.StateError, fontlab.apply.ApplyError, std.sys.IoError, UsageError } {
+priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.update.UpdateError, fontlab.state.StateError, fontlab.apply.ApplyError, std.sys.IoError, UsageError } {
     let check = false
     let system = false
     for a in args {
@@ -647,6 +659,7 @@ priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
         for commit in res.commits {
             println("  $commit")
         }
+        let _ = fontlab.update.rebuild_self(p, { msg => println(msg) })?
         let self_p = std.sys.Process.self_path()?
         let cmd = std.sys.command(self_p)
         std.sys.arg(mut cmd, "apply")
@@ -675,7 +688,7 @@ priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
     }
 }
 
-priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, fontlab.posix.Sys } fails {
+priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, fontlab.posix.Sys } fails {
     UsageError,
     fontlab.state.StateError,
     fontlab.desktop.DesktopError,
@@ -724,7 +737,7 @@ priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs {
     }
 }
 
-pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, fontlab.posix.Sys } {
+pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
     let start: u64 = 0
     if args.len() > 0 && looks_like_program(args[0]) {
         start = 1

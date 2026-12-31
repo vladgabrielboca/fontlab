@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ int32_t fontlab_arch_is_x86_64(void) {
  */
 typedef int (*probe_fn_t)(const char *);
 
+static pthread_mutex_t probe_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *cached_dl = NULL;
 static probe_fn_t cached_fn = NULL;
 static uint64_t cached_ino = 0;
@@ -55,6 +57,8 @@ int32_t fontlab_probe_shim(const char *so_path, const char *elf_path) {
     struct stat st;
     if (stat(so_path, &st) != 0) return -100;
     int64_t mns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    probe_fn_t fn = NULL;
+    pthread_mutex_lock(&probe_lock);
     if (!cached_dl || cached_ino != (uint64_t)st.st_ino || cached_mtime_ns != mns) {
         if (cached_dl) {
             dlclose(cached_dl);
@@ -62,18 +66,111 @@ int32_t fontlab_probe_shim(const char *so_path, const char *elf_path) {
             cached_fn = NULL;
         }
         void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) return -100;
-        probe_fn_t fn = (probe_fn_t)dlsym(h, "fontlab_probe_elf");
-        if (!fn) {
+        if (!h) {
+            pthread_mutex_unlock(&probe_lock);
+            return -100;
+        }
+        probe_fn_t sym = (probe_fn_t)dlsym(h, "fontlab_probe_elf");
+        if (!sym) {
             dlclose(h);
+            pthread_mutex_unlock(&probe_lock);
             return -101;
         }
         cached_dl = h;
-        cached_fn = fn;
+        cached_fn = sym;
         cached_ino = (uint64_t)st.st_ino;
         cached_mtime_ns = mns;
     }
-    return (int32_t)cached_fn(elf_path);
+    fn = cached_fn;
+    pthread_mutex_unlock(&probe_lock);
+    return (int32_t)fn(elf_path);
+}
+
+/* Probe multiple ELF binaries in parallel using pthreads (one newline-separated list).
+ * Writes each result (int32_t) into out[0..count-1].
+ */
+struct batch_item {
+    probe_fn_t fn;
+    const char *path;
+    int32_t result;
+};
+
+static void *batch_worker(void *arg) {
+    struct batch_item *it = (struct batch_item *)arg;
+    it->result = (int32_t)it->fn(it->path);
+    return NULL;
+}
+
+int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int32_t *out, int32_t max_n) {
+    if (!so_path || !paths_nl || !out || max_n <= 0) return 0;
+    struct stat st;
+    if (stat(so_path, &st) != 0) {
+        for (int32_t i = 0; i < max_n; i++) out[i] = -100;
+        return max_n;
+    }
+    int64_t mns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    probe_fn_t fn = NULL;
+    pthread_mutex_lock(&probe_lock);
+    if (!cached_dl || cached_ino != (uint64_t)st.st_ino || cached_mtime_ns != mns) {
+        if (cached_dl) { dlclose(cached_dl); cached_dl = NULL; cached_fn = NULL; }
+        void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            pthread_mutex_unlock(&probe_lock);
+            for (int32_t i = 0; i < max_n; i++) out[i] = -100;
+            return max_n;
+        }
+        probe_fn_t sym = (probe_fn_t)dlsym(h, "fontlab_probe_elf");
+        if (!sym) {
+            dlclose(h);
+            pthread_mutex_unlock(&probe_lock);
+            for (int32_t i = 0; i < max_n; i++) out[i] = -101;
+            return max_n;
+        }
+        cached_dl = h;
+        cached_fn = sym;
+        cached_ino = (uint64_t)st.st_ino;
+        cached_mtime_ns = mns;
+    }
+    fn = cached_fn;
+    pthread_mutex_unlock(&probe_lock);
+
+    char *copy = strdup(paths_nl);
+    if (!copy) return 0;
+    int32_t n = 0;
+    struct batch_item *items = calloc((size_t)max_n, sizeof *items);
+    pthread_t *threads = calloc((size_t)max_n, sizeof *threads);
+    int *started = calloc((size_t)max_n, sizeof *started);
+    if (!items || !threads || !started) {
+        free(copy); free(items); free(threads); free(started);
+        return 0;
+    }
+    char *p = copy;
+    while (*p && n < max_n) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        items[n].fn = fn;
+        items[n].path = p;
+        items[n].result = -1;
+        n++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (n > 1 && pthread_create(&threads[i], NULL, batch_worker, &items[i]) == 0) {
+            started[i] = 1;
+        } else {
+            items[i].result = (int32_t)fn(items[i].path);
+        }
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (started[i]) pthread_join(threads[i], NULL);
+        out[i] = items[i].result;
+    }
+    free(started);
+    free(threads);
+    free(items);
+    free(copy);
+    return n;
 }
 
 int32_t fontlab_killpg(int32_t pid, int32_t sig) {

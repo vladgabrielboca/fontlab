@@ -308,7 +308,7 @@ test "fonts plan stock and weighted sets" {
 }
 
 test "fonts install stock, idempotent, restores files and removes orphans" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-install-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -414,7 +414,7 @@ test "fonts prune_builds keeps newest cache entries and drops tmp" {
 }
 
 test "fonts realize uses cached build without rebuilding" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-realize-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())

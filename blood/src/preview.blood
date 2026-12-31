@@ -220,7 +220,7 @@ priv fn run_fc_cache(font_dir: str, env: Map<str, str>) needs { std.sys.Process 
     }
 }
 
-pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } {
+pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } {
     let ctx = fontlab.availability.detect(p)
     let has_shim = ctx.shim
     let eff_result = ctx.effective(st.clone())
@@ -384,7 +384,7 @@ priv fn preview_profile(p: fontlab.paths.Paths, name: str) -> str {
     }
 }
 
-pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str, env_override: Option<Map<str, str>>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } {
+pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str, env_override: Option<Map<str, str>>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
     let browser_path = match fontlab.chromium_conf.browser() {
         .Some(b) => b,
         .None => {
@@ -445,7 +445,7 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
     .None
 }
 
-pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
+pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
     let env = fontlab.preview.compare_setup(p, st.clone()) catch {
         fontlab.fonts.FontError { message } => return .Some(message),
         std.sys.IoError { kind, path } => return .Some("compare setup failed: ${kind} (${path})")
@@ -453,16 +453,17 @@ pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: M
     h.show(p, st.clone(), label, .Some(env))
 }
 
-pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, fontlab.posix.Sys } {
+pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
     if !h.is_running() {
         h.pid = .None
         return
     }
     if h.pid is .Some(pid) {
         let _ = fontlab.posix.killpg(pid, 15)
-        let spins: u64 = 0
-        while h.is_running() && spins < 2_000_000 {
-            spins += 1
+        let checks: u64 = 0
+        while h.is_running() && checks < 100 {
+            std.time.sleep(std.time.millis(20))
+            checks += 1
         }
         if h.is_running() {
             let _ = fontlab.posix.killpg(pid, 9)

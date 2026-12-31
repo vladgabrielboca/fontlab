@@ -225,309 +225,55 @@ priv fn find_tag_end(text: str, from: u64) -> u64 {
 }
 
 priv fn xml_entity_len(s: str, at: u64) -> u64 {
-    if at >= s.len() || s.byte(at) != '&' {
-        return 0
-    }
-    if starts_at(s, at, "&amp;") {
-        return 5
-    }
-    if starts_at(s, at, "&lt;") {
-        return 4
-    }
-    if starts_at(s, at, "&gt;") {
-        return 4
-    }
-    if starts_at(s, at, "&quot;") {
-        return 6
-    }
-    if starts_at(s, at, "&apos;") {
-        return 6
-    }
+    if at >= s.len() || s.byte(at) != '&' { return 0 }
+    if starts_at(s, at, "&amp;") { return 5 }
+    if starts_at(s, at, "&lt;") || starts_at(s, at, "&gt;") { return 4 }
+    if starts_at(s, at, "&quot;") || starts_at(s, at, "&apos;") { return 6 }
     if starts_at(s, at, "&#") {
         let i = at + 2
-        let hex = false
-        if i < s.len() && s.byte(i) == 'x' {
-            hex = true
-            i += 1
-        }
-        let digits_start = i
+        let hex = i < s.len() && s.byte(i) == 'x'
+        if hex { i += 1 }
+        let start = i
         while i < s.len() {
             let b = s.byte(i)
-            let ok = if hex {
-                (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-            } else {
-                b >= '0' && b <= '9'
-            }
-            if !ok {
-                break
-            }
+            let ok = (b >= '0' && b <= '9') || (hex && ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')))
+            if !ok { break }
             i += 1
         }
-        if i > digits_start && i < s.len() && s.byte(i) == ';' {
-            return i + 1 - at
-        }
+        if i > start && i < s.len() && s.byte(i) == ';' { return i + 1 - at }
     }
     0
 }
 
-priv fn xml_attrs_valid(rest: str) -> bool {
-    let i = 0
-    let n = rest.len()
-    while i < n {
-        if !is_xml_space(rest.byte(i)) {
-            return false
-        }
-        while i < n && is_xml_space(rest.byte(i)) {
-            i += 1
-        }
-        if i >= n {
-            break
-        }
-        let start = i
-        while i < n {
-            let b = rest.byte(i)
-            if is_xml_space(b) || b == '=' {
-                break
-            }
-            i += 1
-        }
-        if i == start {
-            return false
-        }
-        let aname = rest[start..i]
-        if !is_xml_name(aname) {
-            return false
-        }
-        while i < n && is_xml_space(rest.byte(i)) {
-            i += 1
-        }
-        if i >= n || rest.byte(i) != '=' {
-            return false
-        }
-        i += 1
-        while i < n && is_xml_space(rest.byte(i)) {
-            i += 1
-        }
-        if i >= n {
-            return false
-        }
-        let q = rest.byte(i)
-        if q != '"' && q != '\'' {
-            return false
-        }
-        i += 1
-        while i < n && rest.byte(i) != q {
-            let b = rest.byte(i)
-            if b == '<' {
-                return false
-            }
-            if b == '&' {
-                let elen = xml_entity_len(rest, i)
-                if elen == 0 {
-                    return false
-                }
-                i += elen
-                continue
-            }
-            i += 1
-        }
-        if i >= n {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-priv fn is_well_formed_xml(text: str) -> bool {
-    let stack: Vec<str> = []
-    let root_count: u64 = 0
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) != '<' {
-            if text.byte(i) == '&' {
-                let elen = xml_entity_len(text, i)
-                if elen == 0 {
-                    return false
-                }
-                i += elen
-                continue
-            }
-            i += 1
-            continue
-        }
-        if starts_at(text, i, "<!--") {
-            let end = text.find_from("-->", i + 4) catch { NotFound => return false }
-            i = end + 3
-            continue
-        }
-        if starts_at(text, i, "<![CDATA[") {
-            let end = text.find_from("]]>", i + 9) catch { NotFound => return false }
-            i = end + 3
-            continue
-        }
-        if starts_at(text, i, "<?") {
-            let end = text.find_from("?>", i + 2) catch { NotFound => return false }
-            i = end + 2
-            continue
-        }
-        if starts_at(text, i, "<!") {
-            let end = find_tag_end(text, i + 2)
-            if end == 0 {
-                return false
-            }
-            i = end
-            continue
-        }
-        let end = find_tag_end(text, i + 1)
-        if end == 0 {
-            return false
-        }
-        let body = text[(i + 1)..(end - 1)]
-        let trimmed = body.trim()
-        if trimmed.is_empty() {
-            return false
-        }
-        if trimmed.byte(0) == '/' {
-            let name = trimmed[1..trimmed.len()].trim()
-            if !is_xml_name(name) {
-                return false
-            }
-            if stack.is_empty() {
-                return false
-            }
-            let last = stack.pop() catch { NotFound => return false }
-            if last != name {
-                return false
-            }
-        } else {
-            let self_close = trimmed.byte(trimmed.len() - 1) == '/'
-            let core = if self_close {
-                trimmed[0..(trimmed.len() - 1)].trim()
-            } else {
-                trimmed.clone()
-            }
-            let name_len = tag_name_end(core)
-            if name_len == 0 {
-                return false
-            }
-            let name = core[0..name_len]
-            if !is_xml_name(name) {
-                return false
-            }
-            if !xml_attrs_valid(core[name_len..core.len()]) {
-                return false
-            }
-            if stack.is_empty() {
-                root_count += 1
-            }
-            if !self_close {
-                stack.push(name.clone())
-            }
-        }
-        i = end
-    }
-    stack.is_empty() && root_count == 1
-}
-
-priv fn xml_unescape(s: str) -> str {
+priv fn xml_unescape_checked(s: str) -> Option<str> {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
-        if s.byte(i) == '&' {
-            if starts_at(s, i, "&amp;") {
-                out.push_str("&")
-                i += 5
-                continue
-            }
-            if starts_at(s, i, "&lt;") {
-                out.push_str("<")
-                i += 4
-                continue
-            }
-            if starts_at(s, i, "&gt;") {
-                out.push_str(">")
-                i += 4
-                continue
-            }
-            if starts_at(s, i, "&quot;") {
-                out.push_str("\"")
-                i += 6
-                continue
-            }
-            if starts_at(s, i, "&apos;") {
-                out.push_str("'")
-                i += 6
-                continue
-            }
+        let b = s.byte(i)
+        if b == '&' {
+            let elen = xml_entity_len(s, i)
+            if elen == 0 { return .None }
+            if starts_at(s, i, "&amp;") { out.push_byte('&') }
+            else if starts_at(s, i, "&lt;") { out.push_byte('<') }
+            else if starts_at(s, i, "&gt;") { out.push_byte('>') }
+            else if starts_at(s, i, "&quot;") { out.push_byte('"') }
+            else if starts_at(s, i, "&apos;") { out.push_byte('\'') }
+            else { out.push_str(s[i..(i + elen)]) }
+            i += elen
+            continue
         }
-        out.push_byte(s.byte(i))
+        out.push_byte(b)
         i += 1
     }
-    out.into_str_lossy()
+    .Some(out.into_str_lossy())
 }
 
-priv fn xml_attr(tag_body: str, wanted: str) -> Option<str> {
-    let i = 0
-    let n = tag_body.len()
-    while i < n && !is_xml_space(tag_body.byte(i)) {
-        i += 1
-    }
-    while i < n {
-        while i < n && is_xml_space(tag_body.byte(i)) {
-            i += 1
-        }
-        if i >= n {
-            break
-        }
-        let start = i
-        while i < n {
-            let b = tag_body.byte(i)
-            if is_xml_space(b) || b == '=' {
-                break
-            }
-            i += 1
-        }
-        if i == start {
-            i += 1
-            continue
-        }
-        let aname = tag_body[start..i]
-        while i < n && is_xml_space(tag_body.byte(i)) {
-            i += 1
-        }
-        if i >= n || tag_body.byte(i) != '=' {
-            continue
-        }
-        i += 1
-        while i < n && is_xml_space(tag_body.byte(i)) {
-            i += 1
-        }
-        if i >= n {
-            break
-        }
-        let q = tag_body.byte(i)
-        if q != '"' && q != '\'' {
-            continue
-        }
-        i += 1
-        let value_start = i
-        while i < n && tag_body.byte(i) != q {
-            i += 1
-        }
-        let value_end = i
-        if i < n {
-            i += 1
-        }
-        if aname == wanted {
-            return .Some(xml_unescape(tag_body[value_start..value_end]))
-        }
-    }
-    .None
-}
-
+// Single-pass well-formed XML check + <match> sans-serif/system-ui rewrite extractor.
+// Only commits extracted rewrites into `found` if the entire document is well-formed XML.
 priv fn scan_file_rewrites(text: str, mut found: Vec<str>) {
-    let i: u64 = 0
+    let stack: Vec<str> = []
+    let root_count: u64 = 0
+    let file_found: Vec<str> = []
     let in_match = false
     let match_qualifies = false
     let match_edits: Vec<str> = []
@@ -539,69 +285,67 @@ priv fn scan_file_rewrites(text: str, mut found: Vec<str>) {
     let in_string = false
     let string_start: u64 = 0
     let string_role: u64 = 0
+    let i: u64 = 0
 
     while i < text.len() {
-        let lt = text.find_from("<", i) catch { NotFound => break }
-        if starts_at(text, lt, "<!--") {
-            let end = text.find_from("-->", lt + 4) catch { NotFound => break }
+        if text.byte(i) != '<' {
+            if text.byte(i) == '&' {
+                let elen = xml_entity_len(text, i)
+                if elen == 0 { return }
+                i += elen
+                continue
+            }
+            i += 1
+            continue
+        }
+        if starts_at(text, i, "<!--") {
+            let end = text.find_from("-->", i + 4) catch { NotFound => return }
             i = end + 3
             continue
         }
-        if starts_at(text, lt, "<![CDATA[") {
-            let end = text.find_from("]]>", lt + 9) catch { NotFound => break }
+        if starts_at(text, i, "<![CDATA[") {
+            let end = text.find_from("]]>", i + 9) catch { NotFound => return }
             i = end + 3
             continue
         }
-        if starts_at(text, lt, "<?") {
-            let end = text.find_from("?>", lt + 2) catch { NotFound => break }
+        if starts_at(text, i, "<?") {
+            let end = text.find_from("?>", i + 2) catch { NotFound => return }
             i = end + 2
             continue
         }
-        if starts_at(text, lt, "<!") {
-            let end = find_tag_end(text, lt + 2)
-            if end == 0 {
-                break
-            }
+        if starts_at(text, i, "<!") {
+            let end = find_tag_end(text, i + 2)
+            if end == 0 { return }
             i = end
             continue
         }
-        let gt = find_tag_end(text, lt + 1)
-        if gt == 0 {
-            break
-        }
-        let body = text[(lt + 1)..(gt - 1)]
-        let trimmed = body.trim()
-        if trimmed.is_empty() {
-            i = gt
-            continue
-        }
+        let gt = find_tag_end(text, i + 1)
+        if gt == 0 { return }
+        let trimmed = text[(i + 1)..(gt - 1)].trim()
+        if trimmed.is_empty() { return }
+
         if trimmed.byte(0) == '/' {
             let close_name = trimmed[1..trimmed.len()].trim()
+            if !is_xml_name(close_name) || stack.is_empty() { return }
+            let last = stack.pop() catch { NotFound => return }
+            if last != close_name { return }
+
             if in_string && close_name == "string" {
-                let content = xml_unescape(text[string_start..lt])
-                if string_role == 1 {
-                    if content == "sans-serif" || content == "system-ui" {
-                        match_qualifies = true
-                    }
-                } else if string_role == 2 {
-                    if active_edit_applies && content.len() > 0 && edit_candidate.is_none() {
-                        edit_candidate = .Some(content)
-                    }
+                let .Some(content) = xml_unescape_checked(text[string_start..i]) else { return }
+                if string_role == 1 && (content == "sans-serif" || content == "system-ui") {
+                    match_qualifies = true
+                } else if string_role == 2 && active_edit_applies && !content.is_empty() && edit_candidate.is_none() {
+                    edit_candidate = .Some(content)
                 }
                 in_string = false
                 string_role = 0
             }
             if active_kind != 0 {
-                if child_depth > 0 {
-                    child_depth -= 1
-                }
+                if child_depth > 0 { child_depth -= 1 }
                 if child_depth == 0 {
                     if active_kind == 2 && active_edit_applies {
-                        if edit_candidate.is_some() {
-                            let candidate = edit_candidate ?? ""
-                            if candidate.len() > 0 {
-                                match_edits.push(candidate)
-                            }
+                        if edit_candidate is .Some(c) {
+                            if !c.is_empty() { match_edits.push(c) }
                         }
                     }
                     edit_candidate = .None
@@ -612,16 +356,7 @@ priv fn scan_file_rewrites(text: str, mut found: Vec<str>) {
             } else if in_match && close_name == "match" {
                 if match_qualifies {
                     for candidate in match_edits {
-                        let exists = false
-                        for old in found {
-                            if old == candidate {
-                                exists = true
-                                break
-                            }
-                        }
-                        if !exists {
-                            found.push(candidate.clone())
-                        }
+                        file_found.push(candidate.clone())
                     }
                 }
                 match_edits.clear()
@@ -633,65 +368,104 @@ priv fn scan_file_rewrites(text: str, mut found: Vec<str>) {
         }
 
         let self_close = trimmed.byte(trimmed.len() - 1) == '/'
-        let attrs_body = if self_close {
-            trimmed[0..(trimmed.len() - 1)].trim()
-        } else {
-            trimmed.clone()
-        }
-        let name_len = tag_name_end(attrs_body)
-        let open_name = attrs_body[0..name_len]
-
-        if !in_match && active_kind == 0 {
-            if !self_close && open_name == "match" {
-                in_match = true
-                match_qualifies = false
-                match_edits.clear()
+        let core = if self_close { trimmed[0..(trimmed.len() - 1)].trim() } else { trimmed }
+        let name_len = tag_name_end(core)
+        if name_len == 0 { return }
+        let open_name = core[0..name_len]
+        if !is_xml_name(open_name) { return }
+        // Validate attributes and extract name/mode in one pass.
+        let attr_name: Option<str> = .None
+        let attr_mode: Option<str> = .None
+        let rest = core[name_len..core.len()]
+        let ai: u64 = 0
+        let an = rest.len()
+        while ai < an {
+            if !is_xml_space(rest.byte(ai)) { return }
+            while ai < an && is_xml_space(rest.byte(ai)) { ai += 1 }
+            if ai >= an { break }
+            let astart = ai
+            while ai < an && !is_xml_space(rest.byte(ai)) && rest.byte(ai) != '=' { ai += 1 }
+            if ai == astart { return }
+            let aname = rest[astart..ai]
+            if !is_xml_name(aname) { return }
+            while ai < an && is_xml_space(rest.byte(ai)) { ai += 1 }
+            if ai >= an || rest.byte(ai) != '=' { return }
+            ai += 1
+            while ai < an && is_xml_space(rest.byte(ai)) { ai += 1 }
+            if ai >= an { return }
+            let q = rest.byte(ai)
+            if q != '"' && q != '\'' { return }
+            ai += 1
+            let vstart = ai
+            while ai < an && rest.byte(ai) != q {
+                let b = rest.byte(ai)
+                if b == '<' { return }
+                if b == '&' {
+                    let elen = xml_entity_len(rest, ai)
+                    if elen == 0 { return }
+                    ai += elen
+                    continue
+                }
+                ai += 1
             }
-        } else if in_match && active_kind == 0 {
-            if !self_close {
+            if ai >= an { return }
+            let vend = ai
+            ai += 1
+            if aname == "name" {
+                let .Some(v) = xml_unescape_checked(rest[vstart..vend]) else { return }
+                attr_name = .Some(v)
+            } else if aname == "mode" {
+                let .Some(v) = xml_unescape_checked(rest[vstart..vend]) else { return }
+                attr_mode = .Some(v)
+            }
+        }
+
+        if stack.is_empty() { root_count += 1 }
+        if !self_close {
+            stack.push(open_name.clone())
+            if !in_match && active_kind == 0 {
+                if open_name == "match" {
+                    in_match = true
+                    match_qualifies = false
+                    match_edits.clear()
+                }
+            } else if in_match && active_kind == 0 {
                 child_depth = 1
+                edit_candidate = .None
                 if open_name == "test" {
                     active_kind = 1
-                    active_family_test = false
-                    if xml_attr(attrs_body, "name") is .Some(attr_name) {
-                        if attr_name == "family" {
-                            active_family_test = true
-                        }
-                    }
+                    active_family_test = match attr_name { .Some(v) => v == "family", .None => false }
                 } else if open_name == "edit" {
                     active_kind = 2
-                    active_edit_applies = false
-                    if xml_attr(attrs_body, "name") is .Some(attr_name) {
-                        if attr_name == "family" {
-                            if xml_attr(attrs_body, "mode") is .Some(mode) {
-                                if mode.starts_with("assign") {
-                                    active_edit_applies = true
-                                }
-                            }
-                        }
-                    }
+                    let is_fam = match attr_name { .Some(v) => v == "family", .None => false }
+                    let is_assign = match attr_mode { .Some(v) => v.starts_with("assign"), .None => false }
+                    active_edit_applies = is_fam && is_assign
                 } else {
                     active_kind = 3
                 }
-                edit_candidate = .None
-            }
-        } else if in_match && active_kind != 0 {
-            if !self_close {
+            } else if in_match && active_kind != 0 {
                 child_depth += 1
                 if open_name == "string" {
                     in_string = true
                     string_start = gt
-                    if active_kind == 1 && active_family_test {
-                        string_role = 1
+                    string_role = if active_kind == 1 && active_family_test {
+                        1
                     } else if active_kind == 2 && active_edit_applies {
-                        string_role = 2
+                        2
                     } else {
-                        string_role = 0
+                        0
                     }
                 }
             }
         }
         i = gt
+    }
+
+    if !stack.is_empty() || root_count != 1 { return }
+    for candidate in file_found {
+        if !found.contains(candidate) {
+            found.push(candidate.clone())
+        }
     }
 }
 
@@ -711,11 +485,7 @@ pub fn system_sans_rewrites(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.
     let found: Vec<str> = []
     for name in names {
         let path = std.path.join(d, name)
-        let _st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
         let text = fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => continue }
-        if !is_well_formed_xml(text) {
-            continue
-        }
         scan_file_rewrites(text, mut found)
     }
     found

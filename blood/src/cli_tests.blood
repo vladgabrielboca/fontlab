@@ -1,7 +1,7 @@
 namespace fontlab.cli_tests
 
 test "cli help and usage errors" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -60,7 +60,7 @@ test "cli help and usage errors" {
 }
 
 test "cli status, list, get and program prefix" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -109,7 +109,7 @@ test "cli status, list, get and program prefix" {
 }
 
 test "cli set normalizes, validates, persists and applies" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -167,7 +167,7 @@ test "cli set normalizes, validates, persists and applies" {
 }
 
 test "cli preset save, list, load and delete" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
@@ -216,7 +216,7 @@ test "cli preset save, list, load and delete" {
 }
 
 test "cli exclude and clean-cache" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())

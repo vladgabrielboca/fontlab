@@ -458,10 +458,7 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
 // --- initialisation ----------------------------------------------------------
 
 priv fn Screen.load_update_status(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let status_opt: Option<fontlab.update.UpdateStatus> = fontlab.update.check_for_update(s.p, false, .None, .None) catch {
-        fontlab.update.UpdateError { .. } => .None
-    }
-    if status_opt is .Some(st) {
+    if fontlab.update.check_cached_update(s.p, .None, .None) is .Some(st) {
         if st.available && st.branch == fontlab.update.UPSTREAM_BRANCH {
             s.update_status = .Some(st)
         }
@@ -1333,7 +1330,7 @@ priv fn Screen.move_cursor(mut s: Screen, delta: i64) {
     }
 }
 
-priv fn Screen.refresh_after_apply(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.refresh_after_apply(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } {
     s.pending_apply = false
     s.busy = true
     s.error = .None
@@ -1530,7 +1527,7 @@ priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fon
     s.message = "loaded preset '$name'"
 }
 
-priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
     s.preview_on = !s.preview_on
     if s.preview_on {
         let err = s.preview.show(s.p.clone(), s.state.clone(), "current settings", .None)
@@ -1540,7 +1537,7 @@ priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     }
 }
 
-priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } {
     if s.compare.is_running() {
         s.compare.stop()
         s.message = "closed '${s.compare_name}'"
@@ -1628,6 +1625,14 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     }
     s.update_status = .None
     if res.updated {
+        let _ = fontlab.update.rebuild_self(s.p, { _msg => () }) catch {
+            fontlab.update.UpdateError { message } => {
+                s.busy = false
+                s.error = .Some(message)
+                s.status = "failed"
+                return
+            }
+        }
         let n = res.commits.len()
         let suffix = if n == 0 {
             ""
@@ -1676,14 +1681,14 @@ priv fn Screen.sudo_apply(mut s: Screen) needs { std.sys.Fs, std.sys.Process, fo
     s.draw()
 }
 
-priv fn Screen.stop_previews(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys } {
+priv fn Screen.stop_previews(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
     s.preview.stop()
     s.compare.stop()
 }
 
 // --- key handling ------------------------------------------------------------
 
-priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, fontlab.posix.Sys } {
+priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, fontlab.posix.Sys } {
     if k == 9 {
         s.switch_tab(1)
         return true
@@ -1784,8 +1789,11 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
             }
         }
         if s.tab == 2 {
-            s.scan_apps(true)
             s.message = "rescanning apps…"
+            s.draw()
+            s.scan_apps(true)
+            let count = s.discovered_apps.len()
+            s.message = "found $count apps"
         }
         return true
     }
@@ -1856,7 +1864,7 @@ priv fn Screen.switch_tab(mut s: Screen, delta: i64) needs { std.sys.Fs } {
 
 // --- entrypoint --------------------------------------------------------------
 
-pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, fontlab.posix.Sys } {
+pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
     if !fontlab.posix.isatty(0) {
         std.sys.Stdio.eprintln("fontlab: interactive screen needs a terminal")
         return 1
@@ -1875,17 +1883,25 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     defer write_raw("$SHOW_CURSOR$LEAVE_ALT")
     defer s.stop_previews()
     write_raw("$ENTER_ALT$HIDE_CURSOR")
+    let dirty = true
     loop {
-        let now = now_ms()
-        if s.pending_apply && !s.busy && now >= s.apply_due_ms {
+        if s.pending_apply && !s.busy && now_ms() >= s.apply_due_ms {
             s.refresh_after_apply()
+            dirty = true
         }
-        s.draw()
-        let k = fontlab.posix.term_read_key(50)
-        if k != fontlab.posix.KEY_NONE && k != fontlab.posix.KEY_RESIZE {
+        if dirty {
+            s.draw()
+            dirty = false
+        }
+        let timeout: i32 = if s.pending_apply && !s.busy { 50 } else { 250 }
+        let k = fontlab.posix.term_read_key(timeout)
+        if k == fontlab.posix.KEY_RESIZE {
+            dirty = true
+            continue
+        }
+        if k != fontlab.posix.KEY_NONE {
             s.message = ""
-        }
-        if k != fontlab.posix.KEY_NONE && k != fontlab.posix.KEY_RESIZE {
+            dirty = true
             if !s.handle_key(k) {
                 break
             }

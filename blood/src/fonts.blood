@@ -14,7 +14,7 @@ pub struct FontSet {
 }
 
 pub const KEEP_BUILDS: u64 = 32
-pub const BUILDER_VERSION: u64 = 9
+pub const BUILDER_VERSION: u64 = 10
 pub const MARKER: str = ".fontlab-key"
 
 pub fn FontSet.is_empty(fs: FontSet) -> bool { fs.sources.is_empty() && fs.faces.is_empty() }
@@ -98,8 +98,8 @@ priv fn axes_object(axes: Vec<fontlab.packages.AxisPin>) -> str {
     out.into_str_lossy()
 }
 
-priv fn key_sha1(text: str) -> str {
-    let hex = fontlab.fsutil.sha1_hex(std.bytes.of_str(text))
+priv fn key_hash(text: str) -> str {
+    let hex = fontlab.fsutil.sha256_hex(std.bytes.of_str(text))
     hex[0..12].clone()
 }
 
@@ -146,7 +146,7 @@ priv fn plan_key(family_id: str, weight: str, faces: Vec<fontlab.packages.Weight
         out.push_str(input_pairs[i])
     }
     out.push_str("]")
-    key_sha1(out.into_str_lossy())
+    key_hash(out.into_str_lossy())
 }
 
 priv fn instance_key(family_id: str, f: fontlab.packages.WeightFace, weight: str) -> str needs { std.sys.Fs } {
@@ -170,7 +170,7 @@ priv fn instance_key(family_id: str, f: fontlab.packages.WeightFace, weight: str
     out.push_str(", ")
     out.push_str(json_quote(fontlab.packages.fingerprint(f.variable)))
     out.push_str("]")
-    key_sha1(out.into_str_lossy())
+    key_hash(out.into_str_lossy())
 }
 
 pub fn instance_dir(p: fontlab.paths.Paths, family_id: str, f: fontlab.packages.WeightFace, weight: str) -> str needs { std.sys.Fs } {
@@ -271,7 +271,35 @@ priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { FontE
     }
 }
 
-pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { FontError } {
+priv struct BuildJob {
+    inst: str,
+    tmp: str,
+    name: str,
+    method: str,
+    coords: Vec<fontlab.ttf.AxisCoord>,
+    wght: f64,
+    base_bytes: Vec<u8>,
+    var_bytes: Vec<u8>,
+}
+
+priv struct BuildOut {
+    inst: str,
+    tmp: str,
+    name: str,
+    data: Option<Vec<u8>>,
+    err: str,
+}
+
+priv fn run_build_job(job: BuildJob) -> BuildOut {
+    try {
+        let built = fontlab.ttf.at_weight(job.base_bytes, job.var_bytes, job.method, job.coords, job.wght)?
+        BuildOut { inst: job.inst.clone(), tmp: job.tmp.clone(), name: job.name.clone(), data: .Some(built), err: "" }
+    } catch {
+        fontlab.ttf.TtfError { message } => BuildOut { inst: job.inst.clone(), tmp: job.tmp.clone(), name: job.name.clone(), data: .None, err: message }
+    }
+}
+
+pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { FontError } {
     let final: Map<str, Vec<str>> = Map.new()
     let pending: Vec<PendingFace> = []
     let building: Vec<str> = []
@@ -321,37 +349,45 @@ pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) ->
     if !pending.is_empty() {
         let names = std.text.join(building, ", ")
         on_progress("building $names")
+        let jobs: Vec<BuildJob> = Vec.with_capacity(pending.len())
         for pf in pending {
-            let inst = pf.inst.clone()
-            let tmp = pf.tmp.clone()
-            let name = pf.name.clone()
-            fontlab.fsutil.remove_tree_ignore(tmp)
-            std.sys.Fs.make_dir_all(tmp) catch {
-                std.sys.IoError { .. } => fail FontError { message: "could not create $tmp" }
-            }
-            let base_bytes = read_bytes(pf.base)?
-            let var_bytes = read_bytes(pf.variable)?
             let coords: Vec<fontlab.ttf.AxisCoord> = []
             for a in pf.axes {
-                coords.push(fontlab.ttf.AxisCoord {
-                    tag: a.tag.clone(),
-                    value: a.value,
-                })
+                coords.push(fontlab.ttf.AxisCoord { tag: a.tag.clone(), value: a.value })
             }
             let wght = std.num.parse_f64(pf.weight) catch {
                 std.Malformed { .. } => fail FontError { message: "bad weight ${pf.weight}" }
             }
-            let built = fontlab.ttf.at_weight(base_bytes, var_bytes, pf.method, coords, wght) catch {
-                fontlab.ttf.TtfError { .. } => fail FontError { message: "could not build $name" }
+            jobs.push(BuildJob {
+                inst: pf.inst.clone(),
+                tmp: pf.tmp.clone(),
+                name: pf.name.clone(),
+                method: pf.method.clone(),
+                coords: coords,
+                wght: wght,
+                base_bytes: read_bytes(pf.base)?,
+                var_bytes: read_bytes(pf.variable)?,
+            })
+        }
+        let results: Vec<BuildOut> = if jobs.len() > 1 {
+            std.tasks.par_map(jobs, |j| run_build_job(j))
+        } else {
+            [run_build_job(jobs[0])]
+        }
+        for res in move results {
+            let .Some(built) = res.data else {
+                fail FontError { message: "could not build ${res.name}: ${res.err}" }
             }
-            let out_path = std.path.join(tmp, name)
-            write_bytes(out_path, built)?
-            let key_name = fontlab.fsutil.basename(inst)
-            let marker_text = "${key_name}\n"
-            write_bytes(std.path.join(tmp, MARKER), std.bytes.of_str(marker_text))?
-            fontlab.fsutil.remove_tree_ignore(inst)
-            std.sys.Fs.rename(tmp, inst) catch {
-                std.sys.IoError { .. } => fail FontError { message: "could not install $name" }
+            fontlab.fsutil.remove_tree_ignore(res.tmp)
+            std.sys.Fs.make_dir_all(res.tmp) catch {
+                std.sys.IoError { .. } => fail FontError { message: "could not create ${res.tmp}" }
+            }
+            write_bytes(std.path.join(res.tmp, res.name), built)?
+            let key_name = fontlab.fsutil.basename(res.inst)
+            write_bytes(std.path.join(res.tmp, MARKER), std.bytes.of_str("${key_name}\n"))?
+            fontlab.fsutil.remove_tree_ignore(res.inst)
+            std.sys.Fs.rename(res.tmp, res.inst) catch {
+                std.sys.IoError { .. } => fail FontError { message: "could not install ${res.name}" }
             }
         }
         prune_builds(p)
@@ -359,11 +395,9 @@ pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) ->
     final
 }
 
-priv fn mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
-        std.sys.IoError { .. } => return 0
-    }
-    st.modified.ns
+priv struct BuildAge {
+    mtime: i64,
+    path: str,
 }
 
 pub fn prune_builds(p: fontlab.paths.Paths) needs { std.sys.Fs } {
@@ -374,39 +408,29 @@ pub fn prune_builds(p: fontlab.paths.Paths) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(bdir) catch {
         std.sys.IoError { .. } => return
     }
-    let builds: Vec<str> = []
+    let builds: Vec<BuildAge> = []
     for e in entries {
+        if !(e.kind is .Dir) {
+            continue
+        }
         let full = std.path.join(bdir, e.name)
-        if e.kind is .Dir {
-            if e.name.ends_with(".tmp") {
-                fontlab.fsutil.remove_tree_ignore(full)
-            } else {
-                builds.push(full.clone())
-            }
+        if e.name.ends_with(".tmp") {
+            fontlab.fsutil.remove_tree_ignore(full)
+        } else {
+            let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => continue }
+            builds.push(BuildAge { mtime: st.modified.ns, path: full })
         }
     }
-    while builds.len() > KEEP_BUILDS {
-        let oldest_idx: u64 = 0
-        let oldest_mtime = mtime_ns(builds[0])
-        let j: u64 = 1
-        while j < builds.len() {
-            let m = mtime_ns(builds[j])
-            if m < oldest_mtime {
-                oldest_mtime = m
-                oldest_idx = j
-            }
-            j += 1
-        }
-        fontlab.fsutil.remove_tree_ignore(builds[oldest_idx])
-        let rest: Vec<str> = []
-        for k in 0..builds.len() {
-            if k != oldest_idx {
-                rest.push(builds[k].clone())
-            }
-        }
-        builds = rest
+    if builds.len() <= KEEP_BUILDS {
+        return
     }
-    ()
+    builds.sort_by { a, b =>
+        if a.mtime < b.mtime { .Less } else if a.mtime > b.mtime { .Greater } else { .Equal }
+    }
+    let drop_n = builds.len() - KEEP_BUILDS
+    for i in 0..drop_n {
+        fontlab.fsutil.remove_tree_ignore(builds[i].path)
+    }
 }
 
 priv fn installed_key(p: fontlab.paths.Paths, family_id: str) -> Option<str> needs { std.sys.Fs } {
@@ -451,7 +475,7 @@ priv fn matches_installed(p: fontlab.paths.Paths, fs: FontSet) -> bool needs { s
     true
 }
 
-pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Clock } fails { FontError } {
+pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { FontError } {
     let sets = plan(p, st)
     let todo: Vec<FontSet> = []
     for fs in sets {

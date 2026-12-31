@@ -32,13 +32,6 @@ pub struct PullResult {
     pub commits: Vec<str>
 }
 
-@derive(std.Json)
-priv struct CacheEntry {
-    repo: str
-    remote_sha: str
-    checked_at: i64
-}
-
 priv struct GitOut {
     spawned: bool
     ok: bool
@@ -141,35 +134,63 @@ priv fn resolve_repo(p: fontlab.paths.Paths, repo_override: Option<str>) -> str 
 }
 
 priv fn read_cache(p: fontlab.paths.Paths, repo: str, now: i64) -> Option<(str, i64)> needs { std.sys.Fs } {
-    let path = p.update_cache()
-    if !fontlab.fsutil.is_file(path) {
+    let text = fontlab.fsutil.read_text_lossy(p.update_cache()) catch { std.sys.IoError { .. } => return .None }
+    let .Some(c_repo) = fontlab.fsutil.json_find_str(text, "repo") else { return .None }
+    if c_repo != repo {
         return .None
     }
-    let text = fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => return .None }
-    let entry = std.json.decode<CacheEntry>(text) catch { std.json.Bad { .. } => return .None }
-    if entry.repo != repo {
+    let .Some(remote_sha) = fontlab.fsutil.json_find_str(text, "remote_sha") else { return .None }
+    if !is_hex_sha(remote_sha) {
         return .None
     }
-    if !is_hex_sha(entry.remote_sha) {
-        return .None
-    }
-    let age = now - entry.checked_at
+    let .Some(checked_at) = fontlab.fsutil.json_find_i64(text, "checked_at") else { return .None }
+    let age = now - checked_at
     if age < 0 || age >= CHECK_TTL {
         return .None
     }
-    .Some((entry.remote_sha.clone(), entry.checked_at))
+    .Some((remote_sha, checked_at))
 }
 
 priv fn write_cache(p: fontlab.paths.Paths, repo: str, remote_sha: str, now: i64) needs { std.sys.Fs } {
-    let entry = CacheEntry { repo: repo.clone(), remote_sha: remote_sha.clone(), checked_at: now }
-    let payload = std.json.encode(entry)
-    payload.push("\n")
+    let r = fontlab.fsutil.json_escape(repo)
+    let s = fontlab.fsutil.json_escape(remote_sha)
+    let payload = "{\"repo\":\"$r\",\"remote_sha\":\"$s\",\"checked_at\":$now}\n"
     let _ = try {
         let _w = fontlab.fsutil.write_if_changed(p.update_cache(), payload)?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+pub fn check_cached_update(p: fontlab.paths.Paths, repo_override: Option<str>, now_override: Option<i64>) -> Option<UpdateStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = resolve_repo(p, repo_override)
+    let ts = match now_override {
+        .Some(n) => n,
+        .None => std.time.wall_ns() / 1_000_000_000,
+    }
+    if root.is_empty() || !fontlab.fsutil.file_exists(std.path.join(root.clone(), ".git")) {
+        return .None
+    }
+    let .Some(c) = read_cache(p, root.clone(), ts) else {
+        return .None
+    }
+    let head = git_run(root.clone(), ["rev-parse", "HEAD"], 5)
+    let local_sha = head.stdout.trim().clone()
+    if !head.ok || !is_hex_sha(local_sha) {
+        return .None
+    }
+    let br = git_run(root.clone(), ["symbolic-ref", "--short", "-q", "HEAD"], 5)
+    let branch = if br.ok { br.stdout.trim().clone() } else { "" }
+    let available = c.0 != local_sha && !has_commit(root, c.0.clone())
+    .Some(UpdateStatus {
+        available: available,
+        local_sha: local_sha,
+        remote_sha: c.0,
+        branch: branch,
+        checked_at: c.1,
+        from_cache: true,
+    })
 }
 
 pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Option<str>, now_override: Option<i64>) -> Option<UpdateStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError } {
@@ -253,6 +274,55 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
         checked_at: ts,
         from_cache: false,
     })
+}
+
+pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { UpdateError } {
+    if p.repo_dir.is_empty() {
+        return false
+    }
+    let blood_dir = std.path.join(p.repo_dir, "blood")
+    if !fontlab.fsutil.is_file(std.path.join(blood_dir, "package.blood")) {
+        return false
+    }
+    let compiler: Option<str> = match fontlab.fsutil.which("blood") {
+        .Some(c) => .Some(c),
+        .None => {
+            let cand = std.path.join(p.home, ".blood/bin/blood")
+            if fontlab.fsutil.is_file(cand) { .Some(cand) } else { .None }
+        }
+    }
+    let .Some(blood_bin) = compiler else {
+        return false
+    }
+    on_progress("rebuilding fontlab…")
+    let out = std.path.join(blood_dir, "fontlab")
+    let tmp = std.path.join(blood_dir, ".fontlab.tmp.${std.sys.Process.pid()}")
+    defer fontlab.fsutil.remove_file(tmp)
+    let cmd = std.sys.command(blood_bin)
+    cmd.cwd = blood_dir.clone()
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--opt=z")
+    std.sys.arg(mut cmd, "--lto=full")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, tmp.clone())
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail UpdateError { message: "rebuild failed: ${kind.message()}" }
+    }
+    let ok = match res.status {
+        .Code(c) => c == 0,
+        _ => false,
+    }
+    if !ok {
+        let raw = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let lines = raw.trim().lines()
+        let detail = if lines.is_empty() { "blood build failed" } else { lines[lines.len() - 1].clone() }
+        fail UpdateError { message: "rebuild failed: $detail" }
+    }
+    let _ = fontlab.posix.chmod(tmp, 0o755)
+    std.sys.Fs.rename(tmp, out) catch {
+        std.sys.IoError { kind, .. } => fail UpdateError { message: "could not install rebuilt binary: ${kind.message()}" }
+    }
+    true
 }
 
 pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progress: (str) -> ()) -> PullResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError } {

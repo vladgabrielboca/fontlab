@@ -240,12 +240,41 @@ pub fn gsettings_get(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, s
     .None
 }
 
+pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if fontlab.fsutil.which("gsettings").is_none() {
+        return .None
+    }
+    let cmd = std.sys.command("gsettings")
+    std.sys.arg(mut cmd, "list-recursively")
+    std.sys.arg(mut cmd, SCHEMA)
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if !exit_ok(r.status) {
+        return .None
+    }
+    let prefix = "${SCHEMA} "
+    let out: Map<str, str> = Map.new()
+    for line in r.stdout.lines() {
+        if !line.starts_with(prefix) {
+            continue
+        }
+        let rest = line[prefix.len()..line.len()]
+        let sp = rest.find(" ") catch { NotFound => continue }
+        let key = rest[0..sp].clone()
+        let val = strip_single_quotes(rest[(sp + 1)..rest.len()].trim())
+        out.insert(key, val)
+    }
+    .Some(out)
+}
+
 pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } {
+    let .Some(cur_all) = gsettings_all() else {
+        return false
+    }
     let values = gsettings_values(st)
     let changed = false
     for key in values.keys() {
         let value = values.get(key) ?? ""
-        if gsettings_get(key) is .Some(current) {
+        if cur_all.lookup(key) is .Some(current) {
             if current != value {
                 let cmd = std.sys.command("gsettings")
                 std.sys.arg(mut cmd, "set")

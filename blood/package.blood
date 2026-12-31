@@ -10,6 +10,7 @@ Package {
             "fontlab_access_w",
             "fontlab_arch_is_x86_64",
             "fontlab_probe_shim",
+            "fontlab_probe_shim_batch",
             "fontlab_killpg",
             "fontlab_isatty",
             "fontlab_term_enter_raw",

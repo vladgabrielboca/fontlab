@@ -942,12 +942,18 @@ pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool nee
         let bytes = std.sys.Fs.read(built) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: make did not produce $built" } }
         std.sys.Fs.write(tmp, bytes) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not write $tmp" } }
     } else {
-        let argv: Vec<str> = ["cc", "-O2", "-Wall", "-Wextra"]
+        let argv: Vec<str> = ["cc", "-Os", "-Wall", "-Wextra"]
         if fontlab.posix.arch_is_x86_64() {
             argv.push("-fcf-protection=branch")
         }
+        argv.push("-fvisibility=hidden")
+        argv.push("-ffunction-sections")
+        argv.push("-fdata-sections")
+        argv.push("-fno-asynchronous-unwind-tables")
+        argv.push("-fno-ident")
         argv.push("-shared")
         argv.push("-fPIC")
+        argv.push("-Wl,--gc-sections")
         argv.push("-Wl,--as-needed")
         argv.push("-Wl,-Bsymbolic-functions")
         argv.push("-Wl,-z,lazy")
@@ -955,7 +961,6 @@ pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool nee
         argv.push("-o")
         argv.push(tmp.clone())
         argv.push(c_file.clone())
-        argv.push("-ldl")
         let out = run_argv(argv) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not run cc" } }
         if !output_ok(out) {
             fail ShimBuildError { message: build_error_message("shim build failed: ", out) }

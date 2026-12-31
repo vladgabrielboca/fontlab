@@ -26,7 +26,7 @@ pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } {
     let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
 }
 
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { ApplyError } {
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } fails { ApplyError } {
     let report = Report { changed: [], notices: [] }
     let shim_rebuilt = false
     let shim_no_cc = false
@@ -46,7 +46,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
 
     let ctx = fontlab.availability.detect(p)
     let has_shim = ctx.shim
-    let (eff, ctx_notices) = ctx.effective(st.clone())
+    let (eff, ctx_notices) = ctx.effective(st)
     report.notices = ctx_notices
     if shim_rebuilt {
         report.notices.push("Chromium shim rebuilt: restart Chromium/Electron apps to load the new shim")
@@ -55,7 +55,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
 
     _on_progress("fonts")
-    let fonts_install = fontlab.fonts.install(p, eff.clone(), _on_progress) catch {
+    let fonts_install = fontlab.fonts.install(p, eff, _on_progress) catch {
         fontlab.fonts.FontError { message } => fail ApplyError { message: "fonts: ${message}" }
     }
     let fonts_changed = fonts_install.0
@@ -65,16 +65,15 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
     for fs in sets {
         if fs.family.weight_key is .Some(wk) {
-            let wk_owned = wk.clone()
-            let val = eff.get(wk_owned.clone()) ?? "400"
+            let val = eff.get(wk) ?? "400"
             if !fs.sources.is_empty() && val != "400" && fs.faces.is_empty() {
-                report.notices.push("${wk_owned}=${val} could not be built (missing source files for ${fs.family.id}; reinstall with: fontlab fonts install ${fs.family.id})")
+                report.notices.push("${wk}=${val} could not be built (missing source files for ${fs.family.id}; reinstall with: fontlab fonts install ${fs.family.id})")
             }
         }
     }
 
     _on_progress("fontconfig")
-    let (render, web) = fontlab.fontconfig.confs(p, eff.clone(), sets)
+    let (render, web) = fontlab.fontconfig.confs(p, eff, sets)
     let conf_changed = false
     let wrote_render = fontlab.fsutil.write_if_changed(p.render_conf(), render) catch {
         std.sys.IoError { kind, path } => fail ApplyError { message: "fontconfig: ${kind} (${path})" }
@@ -107,10 +106,10 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
             report.notices.push(fontlab.desktop.SHELL_NOTICE.clone())
         }
     }
-    if fontlab.fontconfig.freetype_darkening_on(p, eff.clone()) {
+    if fontlab.fontconfig.freetype_darkening_on(p, eff) {
         let non_slight: Vec<str> = []
         for k in ["hinting", "mono_hinting"] {
-            let v = eff.get(k.clone()) ?? ""
+            let v = eff.get(k) ?? ""
             if v != "slight" {
                 non_slight.push("${k}=${v}")
             }
@@ -119,7 +118,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
             report.notices.push("FreeType autofitter stem darkening only applies at slight hinting (${std.text.join(non_slight, ", ")})")
         }
     }
-    if fontlab.chromium_conf.darkening_curve(p, eff.clone()).is_some() {
+    if fontlab.chromium_conf.darkening_curve(p, eff).is_some() {
         let ch = eff.get("chromium_hinting") ?? "slight"
         if ch != "slight" {
             report.notices.push("chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting=${ch})")
@@ -134,7 +133,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     _on_progress("chromium")
     let had_session_env = fontlab.chromium_conf.session_env_enabled(p)
     let had_qml_env = fontlab.chromium_conf.session_qml_env_enabled(p)
-    let chromium_changed = fontlab.chromium_conf.apply(p, eff.clone(), has_shim) catch {
+    let chromium_changed = fontlab.chromium_conf.apply(p, eff, has_shim) catch {
         std.sys.IoError { .. } => false
     }
     if chromium_changed {
@@ -149,7 +148,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
 
     _on_progress("gsettings")
     if !p.is_test_home {
-        let gsettings_changed = fontlab.desktop.apply_gsettings(eff.clone()) catch {
+        let gsettings_changed = fontlab.desktop.apply_gsettings(eff) catch {
             fontlab.desktop.DesktopError { .. } => false
         }
         if gsettings_changed {
@@ -158,15 +157,15 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
 
     _on_progress("gtk4")
-    let gtk4_changed = fontlab.desktop.apply_gtk4_settings(p, eff.clone()) catch {
+    let gtk4_changed = fontlab.desktop.apply_gtk4_settings(p, eff) catch {
         std.sys.IoError { .. } => false
     }
     if gtk4_changed {
         report.changed.push("gtk4")
     }
 
-    if fontlab.desktop.environment_pending(p, eff.clone()) {
-        if fontlab.desktop.apply_environment(p, eff.clone(), system) {
+    if fontlab.desktop.environment_pending(p, eff) {
+        if fontlab.desktop.apply_environment(p, eff, system) {
             report.changed.push("/etc/environment")
             report.notices.push("/etc/environment changed: log out and back in to see it")
         } else {

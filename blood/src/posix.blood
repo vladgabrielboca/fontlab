@@ -7,6 +7,7 @@ pub shareable extern service Sys {
     fn access_w_c(path: std.ffi.CStr) -> i32 = "fontlab_access_w"
     fn arch_is_x86_64_c() -> i32 = "fontlab_arch_is_x86_64"
     fn probe_shim_c(so_path: std.ffi.CStr, elf_path: std.ffi.CStr) -> i32 = "fontlab_probe_shim"
+    fn probe_shim_batch_c(so_path: std.ffi.CStr, paths_nl: std.ffi.CStr, mut out: [i32], max_n: i32) -> i32 = "fontlab_probe_shim_batch"
     fn killpg_c(pid: i32, sig: i32) -> i32 = "fontlab_killpg"
     fn isatty_c(fd: i32) -> i32 = "fontlab_isatty"
     fn term_enter_raw_c() -> i32 = "fontlab_term_enter_raw"
@@ -65,6 +66,24 @@ pub fn probe_shim(so_path: str, elf_path: str) -> i32 needs { Sys } {
         let elf = std.ffi.CStr.from_str(elf_path) catch { std.Malformed { .. } => return -1 }
         Sys.probe_shim_c(so, elf)
     }
+}
+
+pub fn probe_shim_batch(so_path: str, elf_paths: [str]) -> Vec<i32> needs { Sys } {
+    if elf_paths.is_empty() {
+        return []
+    }
+    let out: Vec<i32> = Vec.filled(elf_paths.len(), -1)
+    let joined = std.bytes.Bytes.new()
+    for i in 0..elf_paths.len() {
+        if i > 0 { joined.push_byte('\n') }
+        joined.push_str(elf_paths[i])
+    }
+    provide { std.mem.Arena } {
+        let so = std.ffi.CStr.from_str(so_path) catch { std.Malformed { .. } => return Vec.filled(elf_paths.len(), -100) }
+        let ps = std.ffi.CStr.from_str(joined.into_str_lossy()) catch { std.Malformed { .. } => return out }
+        let _ = Sys.probe_shim_batch_c(so, ps, mut out, elf_paths.len().to_i32())
+    }
+    out
 }
 
 pub fn killpg(pid: i32, sig: i32) -> bool needs { Sys } {

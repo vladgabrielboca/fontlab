@@ -2544,6 +2544,9 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
             }
             mut_glyphs[gid].xs = new_xs
             mut_glyphs[gid].ys = new_ys
+            if !mut_glyphs[gid].flags.is_empty() {
+                mut_glyphs[gid].flags[0] |= 0x40
+            }
         } else if g.kind == 2 {
             for i in 0..n0 {
                 let c = mut_glyphs[gid].components[i]
@@ -2553,6 +2556,9 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
                     mut_glyphs[gid].components[i].arg1 = nx
                     mut_glyphs[gid].components[i].arg2 = ny
                 }
+            }
+            if !mut_glyphs[gid].components.is_empty() {
+                mut_glyphs[gid].components[0].flags |= 0x0400
             }
         }
     }
@@ -2605,18 +2611,29 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
     if drop_hints {
         strip_glyph_hints(mut mut_glyphs)
     }
-    let (glyf_bytes, loca_u32) = encode_glyphs(mut_glyphs)?
+    finalize_sfnt(variable, font, mut_glyphs, new_metrics, drop_hints)?
+}
+
+priv fn finalize_sfnt(
+    src_bytes: [u8],
+    font: FontFile,
+    glyphs: [Glyph],
+    metrics: [Metric],
+    drop_hints: bool,
+) -> Vec<u8> fails { TtfError } {
+    let num_glyphs = glyphs.len()
+    let (glyf_bytes, loca_u32) = encode_glyphs(glyphs)?
     let loca_bytes = put_loca_long(loca_u32)
-    let hmtx_bytes = encode_hmtx(new_metrics)
-    let tables = clone_tables(variable, font)?
+    let hmtx_bytes = encode_hmtx(metrics)
+    let tables = clone_tables(src_bytes, font)?
     set_out(mut tables, TAG_GLYF, move glyf_bytes)
     set_out(mut tables, TAG_LOCA, move loca_bytes)
     set_out(mut tables, TAG_HMTX, move hmtx_bytes)
-    let mut_xmin: i32 = 0
-    let mut_ymin: i32 = 0
-    let mut_xmax: i32 = 0
-    let mut_ymax: i32 = 0
-    let mut_have_glyph = false
+    let xmin: i32 = 0
+    let ymin: i32 = 0
+    let xmax: i32 = 0
+    let ymax: i32 = 0
+    let have_glyph = false
     let max_adv: u32 = 0
     let min_lsb: i32 = 32767
     let min_rsb: i32 = 32767
@@ -2624,22 +2641,8 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
     let have_lsb = false
     let have_rsb = false
     for gid in 0..num_glyphs {
-        let g = mut_glyphs[gid]
-        let m = new_metrics[gid]
-        if g.kind != 0 {
-            if !mut_have_glyph {
-                mut_xmin = g.x_min
-                mut_ymin = g.y_min
-                mut_xmax = g.x_max
-                mut_ymax = g.y_max
-                mut_have_glyph = true
-            } else {
-                if g.x_min < mut_xmin { mut_xmin = g.x_min }
-                if g.y_min < mut_ymin { mut_ymin = g.y_min }
-                if g.x_max > mut_xmax { mut_xmax = g.x_max }
-                if g.y_max > mut_ymax { mut_ymax = g.y_max }
-            }
-        }
+        let g = glyphs[gid]
+        let m = metrics[gid]
         if m.adv.to_u32() > max_adv { max_adv = m.adv.to_u32() }
         let lsb = m.lsb.to_i32()
         if !have_lsb || lsb < min_lsb {
@@ -2647,15 +2650,28 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
             have_lsb = true
         }
         if g.kind != 0 {
+            if !have_glyph {
+                xmin = g.x_min
+                ymin = g.y_min
+                xmax = g.x_max
+                ymax = g.y_max
+                have_glyph = true
+            } else {
+                if g.x_min < xmin { xmin = g.x_min }
+                if g.y_min < ymin { ymin = g.y_min }
+                if g.x_max > xmax { xmax = g.x_max }
+                if g.y_max > ymax { ymax = g.y_max }
+            }
             let w = g.x_max - g.x_min
             let rsb = m.adv.to_i32() - lsb - w
-            if !have_rsb || rsb < min_rsb {
-                min_rsb = rsb
-                have_rsb = true
-            }
             let extent = lsb + w
-            if !have_rsb || extent > max_extent {
+            if !have_rsb {
+                min_rsb = rsb
                 max_extent = extent
+                have_rsb = true
+            } else {
+                if rsb < min_rsb { min_rsb = rsb }
+                if extent > max_extent { max_extent = extent }
             }
         }
     }
@@ -2664,8 +2680,8 @@ priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec
         min_rsb = 0
         max_extent = 0
     }
-    update_maxp_counts(mut tables, mut_glyphs)
-    update_head_fields(mut tables, mut_xmin, mut_ymin, mut_xmax, mut_ymax)
+    update_maxp_counts(mut tables, glyphs)
+    update_head_fields(mut tables, xmin, ymin, xmax, ymax)
     update_hhea_fields(
         mut tables,
         num_glyphs,
@@ -2838,78 +2854,7 @@ priv fn graft_font(base_bytes: [u8], donor_bytes: [u8]) -> Vec<u8> fails { TtfEr
     }
     strip_glyph_hints(mut out_glyphs)
     update_all_bboxes(mut out_glyphs)
-    let (glyf_bytes, loca_u32) = encode_glyphs(out_glyphs)?
-    let loca_bytes = put_loca_long(loca_u32)
-    let hmtx_bytes = encode_hmtx(out_metrics)
-    let tables = clone_tables(base_bytes, base_font)?
-    set_out(mut tables, TAG_GLYF, move glyf_bytes)
-    set_out(mut tables, TAG_LOCA, move loca_bytes)
-    set_out(mut tables, TAG_HMTX, move hmtx_bytes)
-    let mut_xmin: i32 = 0
-    let mut_ymin: i32 = 0
-    let mut_xmax: i32 = 0
-    let mut_ymax: i32 = 0
-    let mut_have_glyph = false
-    let max_adv: u32 = 0
-    let min_lsb: i32 = 32767
-    let min_rsb: i32 = 32767
-    let max_extent: i32 = -32768
-    let have_lsb = false
-    let have_rsb = false
-    for gid in 0..base_num_glyphs {
-        let g = out_glyphs[gid]
-        let m = out_metrics[gid]
-        if g.kind != 0 {
-            if !mut_have_glyph {
-                mut_xmin = g.x_min
-                mut_ymin = g.y_min
-                mut_xmax = g.x_max
-                mut_ymax = g.y_max
-                mut_have_glyph = true
-            } else {
-                if g.x_min < mut_xmin { mut_xmin = g.x_min }
-                if g.y_min < mut_ymin { mut_ymin = g.y_min }
-                if g.x_max > mut_xmax { mut_xmax = g.x_max }
-                if g.y_max > mut_ymax { mut_ymax = g.y_max }
-            }
-        }
-        if m.adv.to_u32() > max_adv { max_adv = m.adv.to_u32() }
-        let lsb = m.lsb.to_i32()
-        if !have_lsb || lsb < min_lsb {
-            min_lsb = lsb
-            have_lsb = true
-        }
-        if g.kind != 0 {
-            let w = g.x_max - g.x_min
-            let rsb = m.adv.to_i32() - lsb - w
-            if !have_rsb || rsb < min_rsb {
-                min_rsb = rsb
-                have_rsb = true
-            }
-            let extent = lsb + w
-            if !have_rsb || extent > max_extent {
-                max_extent = extent
-            }
-        }
-    }
-    if !have_lsb { min_lsb = 0 }
-    if !have_rsb {
-        min_rsb = 0
-        max_extent = 0
-    }
-    update_maxp_counts(mut tables, out_glyphs)
-    update_head_fields(mut tables, mut_xmin, mut_ymin, mut_xmax, mut_ymax)
-    update_hhea_fields(
-        mut tables,
-        base_num_glyphs,
-        max_adv.to_u16(),
-        min_lsb.to_i16(),
-        min_rsb.to_i16(),
-        max_extent.to_i16(),
-    )
-    drop_hinting_tables(mut tables)
-    remove_variation_tables(mut tables)
-    write_sfnt(base_font.version, mut tables)?
+    finalize_sfnt(base_bytes, base_font, out_glyphs, out_metrics, true)?
 }
 
 pub fn at_weight(base_bytes: [u8], variable_bytes: [u8], method: str, axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {

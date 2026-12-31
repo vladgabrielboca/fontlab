@@ -248,9 +248,84 @@ pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_str_in(digest, .Lower)
 }
 
-pub fn sha1_hex(data: [u8]) -> str {
-    let h = std.crypto.Sha1.new()
-    h.update(data)
-    let digest = h.finish()
-    std.enc.hex_str_in(digest, .Lower)
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn json_field_pos(text: str, key: str) -> Option<u64> {
+    let needle = "\"$key\""
+    let from: u64 = 0
+    while from < text.len() {
+        let idx = text.find_from(needle, from) catch { NotFound => return .None }
+        let i = idx + needle.len()
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1
+        }
+        if i < text.len() && text.byte(i) == ':' {
+            i += 1
+            while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+                i += 1
+            }
+            return .Some(i)
+        }
+        from = idx + 1
+    }
+    .None
+}
+
+pub fn json_find_str(text: str, key: str) -> Option<str> {
+    let .Some(start) = json_field_pos(text, key) else { return .None }
+    if start >= text.len() || text.byte(start) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < text.len() {
+            let nxt = text.byte(i + 1)
+            if nxt == 'n' { out.push_byte('\n') }
+            else if nxt == 'r' { out.push_byte('\r') }
+            else if nxt == 't' { out.push_byte('\t') }
+            else if nxt == '"' { out.push_byte('"') }
+            else if nxt == '\\' { out.push_byte('\\') }
+            else if nxt == '/' { out.push_byte('/') }
+            else { out.push_byte(nxt) }
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some(out.into_str_lossy())
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+pub fn json_find_i64(text: str, key: str) -> Option<i64> {
+    let .Some(start) = json_field_pos(text, key) else { return .None }
+    let i = start
+    if i < text.len() && text.byte(i) == '-' {
+        i += 1
+    }
+    let digits = i
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        i += 1
+    }
+    if i == digits {
+        return .None
+    }
+    let parsed = std.num.parse_i64(text[start..i]) catch { _ => return .None }
+    .Some(parsed)
 }
