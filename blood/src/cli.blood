@@ -439,7 +439,7 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
 
     let ctx = fontlab.availability.detect(p)
     let src_file = if p.chromium_src_dir().is_empty() {
-        "chromium/text-shim.c".clone()
+        "chromium/text-shim.c"
     } else {
         std.path.join(p.chromium_src_dir(), "text-shim.c")
     }
@@ -497,7 +497,7 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
             for app in apps {
                 let is_excl = fontlab.chromium_inspect.is_excluded(p, app.label, .Some(app.binary.clone()), .Some(excluded.clone()))
                 if is_excl {
-                    results.push((app.label.clone(), app.binary.clone(), true, "excluded".clone(), true))
+                    results.push((app.label.clone(), app.binary.clone(), true, "excluded", true))
                 } else {
                     let pr = fontlab.chromium_inspect.probe_app(p, app.binary, .None)
                     results.push((app.label.clone(), app.binary.clone(), pr.ok, pr.detail, false))

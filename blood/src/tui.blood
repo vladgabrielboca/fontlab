@@ -253,7 +253,7 @@ priv fn build_settings_rows(settings: Vec<fontlab.settings.Setting>) -> Vec<Entr
 
 priv fn build_package_rows(packages: Vec<fontlab.packages.PackageInfo>) -> Vec<Entry> {
     let rows: Vec<Entry> = []
-    rows.push(.Heading("Main fonts".clone()))
+    rows.push(.Heading("Main fonts"))
     let idx: u64 = 0
     for p in packages {
         if !p.optional {
@@ -261,7 +261,7 @@ priv fn build_package_rows(packages: Vec<fontlab.packages.PackageInfo>) -> Vec<E
         }
         idx += 1
     }
-    rows.push(.Heading("Optional".clone()))
+    rows.push(.Heading("Optional"))
     idx = 0
     for p in packages {
         if p.optional {
@@ -375,7 +375,7 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
     let matched: Set<str> = Set.new()
     let discovered = s.discovered_apps.clone()
     if !discovered.is_empty() {
-        rows.push(.Heading("Detected apps".clone()))
+        rows.push(.Heading("Detected apps"))
         for app in discovered {
             rows.push(.App(AppInfo {
                 key: app.label.clone(),
@@ -398,7 +398,7 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
         }
     }
     if !custom_entries.is_empty() {
-        rows.push(.Heading("Custom exclusions".clone()))
+        rows.push(.Heading("Custom exclusions"))
         for entry in custom_entries {
             rows.push(.App(AppInfo {
                 key: entry.clone(),
@@ -411,7 +411,7 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
     s.app_rows = rows
     let selectable: Vec<u64> = []
     for i in 0..s.app_rows.len() {
-        let is_app = match s.app_rows.get_cloned(i) {
+        let is_app = match s.app_rows.get_view(i) {
             .Some(e) => entry_is_app(e),
             .None => false
         }
@@ -501,7 +501,7 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
         apps_loaded: false,
         apps_scanning: false,
         message: "",
-        status: "ready".clone(),
+        status: "ready",
         error: .None,
         notices: [],
         busy: false,
@@ -553,7 +553,7 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
                         text = pkg.summary.clone()
                         let got = fontlab.availability.unlocks(pkg.id)
                         if got.is_empty() {
-                            extra = "Works by itself, no setting to change.".clone()
+                            extra = "Works by itself, no setting to change."
                         } else {
                             extra = "Unlocks: ${std.text.join(got, ", ")}."
                         }
@@ -563,31 +563,31 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
             }
             .App(app) => {
                 if fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path.clone(), .Some(s.excluded.clone())) {
-                    text = "Excluded from the Chromium shim. Restart the app for changes to take effect.".clone()
+                    text = "Excluded from the Chromium shim. Restart the app for changes to take effect."
                 } else {
-                    text = "Active under the Chromium shim. Press Enter or Space to exclude this app.".clone()
+                    text = "Active under the Chromium shim. Press Enter or Space to exclude this app."
                 }
                 match app.path {
                     .Some(path) => extra = "Path: $path",
                     .None => extra = "Saved in ${s.p.chromium_exclude()}"
                 }
                 if !s.ctx.shim {
-                    warn = .Some("Chromium shim not installed (./install.sh)".clone())
+                    warn = .Some("Chromium shim not installed (./install.sh)")
                 }
             }
             .Heading(_) => {
-                text = "Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim (saved in chromium-exclude, untouched by presets).".clone()
-                extra = "Press a to add an executable name (e.g. 1password) or full path.".clone()
+                text = "Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim (saved in chromium-exclude, untouched by presets)."
+                extra = "Press a to add an executable name (e.g. 1password) or full path."
                 if !s.ctx.shim {
-                    warn = .Some("Chromium shim not installed (./install.sh)".clone())
+                    warn = .Some("Chromium shim not installed (./install.sh)")
                 }
             }
         }
     } else {
-        text = "Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim (saved in chromium-exclude, untouched by presets).".clone()
-        extra = "Press a to add an executable name (e.g. 1password) or full path.".clone()
+        text = "Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim (saved in chromium-exclude, untouched by presets)."
+        extra = "Press a to add an executable name (e.g. 1password) or full path."
         if !s.ctx.shim {
-            warn = .Some("Chromium shim not installed (./install.sh)".clone())
+            warn = .Some("Chromium shim not installed (./install.sh)")
         }
     }
     let wrapped = wrap_text(text, width)
@@ -625,7 +625,7 @@ priv fn Screen.draw_setting_line(s: Screen, setting: fontlab.settings.Setting, s
     if locked is .Some(_) {
         put_seg(mut line, mut col, max_w, "  $value", "2")
         let note = if value == setting.default {
-            "locked".clone()
+            "locked"
         } else {
             "locked, using ${setting.default}"
         }
@@ -671,9 +671,9 @@ priv fn Screen.draw_package_line(s: Screen, pkg: fontlab.packages.PackageInfo, s
     let label_style = if selected { "1;36" } else { "" }
     put_seg(mut line, mut col, max_w, "$cursor${pkg.name}", label_style)
     pad_col(mut line, mut col, max_w, VALUE_COL)
-    match s.ctx.manifests.get_cloned(pkg.id) {
+    match s.ctx.manifests.get_view(pkg.id) {
         .Some(m) => put_seg(mut line, mut col, max_w, "✓ $m", "32")
-        .None => match s.blockers.get_cloned(pkg.id) {
+        .None => match s.blockers.get_view(pkg.id) {
             .Some(b) => put_seg(mut line, mut col, max_w, "  $b", "2")
             .None => put_seg(mut line, mut col, max_w, "  not installed", "2")
         }
@@ -714,11 +714,11 @@ priv fn Screen.draw_entry_line(s: Screen, entry: Entry, selected: bool, max_w: u
         }
         .Setting(idx) => match s.settings.get_cloned(idx) {
             .Some(setting) => s.draw_setting_line(setting, selected, max_w),
-            .None => "".clone()
+            .None => ""
         },
         .Package(idx) => match s.packages.get_cloned(idx) {
             .Some(pkg) => s.draw_package_line(pkg, selected, max_w),
-            .None => "".clone()
+            .None => ""
         },
         .App(app) => s.draw_app_line(app, selected, max_w),
     }
@@ -729,28 +729,28 @@ priv fn Screen.keys_text(s: Screen) -> str {
     if s.tab == 2 {
         if entry_opt is .Some(entry) {
             match entry {
-                .App(_) => return "↑↓ move  enter/space toggle  a add custom  x remove  r rescan".clone(),
+                .App(_) => return "↑↓ move  enter/space toggle  a add custom  x remove  r rescan",
                 _ => ()
             }
         }
-        return "a add custom  r rescan".clone()
+        return "a add custom  r rescan"
     }
     if entry_opt is .Some(entry) {
         match entry {
-            .Package(idx) => match s.packages.get_cloned(idx) {
+            .Package(idx) => match s.packages.get_view(idx) {
                 .Some(pkg) => {
                     let installed = s.ctx.manifests.contains_str(pkg.id)
                     if installed {
-                        return "↑↓ move  enter update/remove  x remove".clone()
+                        return "↑↓ move  enter update/remove  x remove"
                     }
-                    return "↑↓ move  enter install".clone()
+                    return "↑↓ move  enter install"
                 }
                 .None => ()
             },
-            .Setting(idx) => match s.settings.get_cloned(idx) {
+            .Setting(idx) => match s.settings.get_view(idx) {
                 .Some(setting) => {
                     if s.lock_reason(setting).is_some() {
-                        return "↑↓ move  r default".clone()
+                        return "↑↓ move  r default"
                     }
                 }
                 .None => ()
@@ -758,7 +758,7 @@ priv fn Screen.keys_text(s: Screen) -> str {
             _ => ()
         }
     }
-    "↑↓ move  ←→ change  enter pick  r default".clone()
+    "↑↓ move  ←→ change  enter pick  r default"
 }
 
 priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.Sys } {
@@ -923,7 +923,7 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
             let style = if s.busy { "33" } else { "32" }
             put_seg(mut line, mut col, max_w, "$prefix${s.status}", style)
         }
-        let preview_text = if s.preview_on { "preview: on".clone() } else { "preview: off".clone() }
+        let preview_text = if s.preview_on { "preview: on" } else { "preview: off" }
         if s.compare.is_running() {
             preview_text.push(", vs ${s.compare_name}")
         }
@@ -1004,7 +1004,7 @@ priv fn Screen.draw(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sy
             mut_top = cur - list_h + 1
         }
         if mut_top > 0 && mut_top <= rows.len() && cur >= mut_top {
-            match rows.get_cloned(mut_top - 1) {
+            match rows.get_view(mut_top - 1) {
                 .Some(prev) => {
                     if entry_is_heading(prev) && cur - mut_top + 1 < list_h {
                         mut_top -= 1
@@ -1189,8 +1189,8 @@ priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std
     };
     let wrap = if wrap_w < 10 { 10 } else { wrap_w }
     let lines = wrap_text(text, wrap)
-    lines.push("".clone())
-    lines.push("y: yes    n: no".clone())
+    lines.push("")
+    lines.push("y: yes    n: no")
     loop {
         s.draw()
         let overlay = s.confirm_overlay(title, lines.clone(), wrap)
@@ -1248,7 +1248,7 @@ priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, font
                 text = text[0..text.len() - 1].clone()
             }
         } else if k == 21 {
-            text = "".clone()
+            text = ""
         } else if k >= 32 && k < 127 {
             let ch = std.text.from_scalar(k.to_u32())
             text.push(ch)
@@ -1321,7 +1321,7 @@ priv fn Screen.move_cursor(mut s: Screen, delta: i64) {
             break
         }
         mut_i = nxt
-        match rows.get_cloned(mut_i.to_u64()) {
+        match rows.get_view(mut_i.to_u64()) {
             .Some(entry) => {
                 if !entry_is_heading(entry) {
                     s.cursors[s.tab] = mut_i.to_u64()
@@ -1337,13 +1337,13 @@ priv fn Screen.refresh_after_apply(mut s: Screen) needs { std.sys.Env, std.sys.F
     s.pending_apply = false
     s.busy = true
     s.error = .None
-    s.status = "applying…".clone()
+    s.status = "applying…"
     s.draw()
     let report = fontlab.apply.apply(s.p, s.state.clone(), false, { _msg => () }) catch {
         fontlab.apply.ApplyError { message } => {
             s.busy = false
             s.error = .Some(message)
-            s.status = "failed".clone()
+            s.status = "failed"
             return
         }
     }
@@ -1388,7 +1388,7 @@ priv fn Screen.install_package(mut s: Screen, pkg: fontlab.packages.PackageInfo)
         fontlab.packages.PackageError { message } => {
             s.busy = false
             s.error = .Some(message)
-            s.status = "failed".clone()
+            s.status = "failed"
             return
         }
     }
@@ -1507,7 +1507,7 @@ priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fon
         if names.is_empty() {
             s.message = "no presets yet (s saves one)"
         } else {
-            s.message = "".clone()
+            s.message = ""
         }
         return
     }
@@ -1552,7 +1552,7 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
         if names.is_empty() {
             s.message = "no presets yet (s saves one)"
         } else {
-            s.message = "".clone()
+            s.message = ""
         }
         return
     }
@@ -1564,7 +1564,7 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     let preset_st = fontlab.state.load_preset(s.p, name.clone()) catch {
         fontlab.state.StateError { message } => {
             s.error = .Some(message)
-            s.status = "failed".clone()
+            s.status = "failed"
             return
         }
     }
@@ -1572,7 +1572,7 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     let err = s.compare.compare(s.p.clone(), preset_st, "saved preset '$name'")
     if err is .Some(message) {
         s.error = .Some(message)
-        s.status = "failed".clone()
+        s.status = "failed"
         return
     }
     s.error = .None
@@ -1592,7 +1592,7 @@ priv fn Screen.restart_shell(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std
         fontlab.desktop.DesktopError { message } => {
             s.busy = false
             s.error = .Some(message)
-            s.status = "failed".clone()
+            s.status = "failed"
             return
         }
     }
@@ -1622,7 +1622,7 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
         fontlab.update.UpdateError { message } => {
             s.busy = false
             s.error = .Some(message)
-            s.status = "failed".clone()
+            s.status = "failed"
             return
         }
     }
@@ -1630,9 +1630,9 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     if res.updated {
         let n = res.commits.len()
         let suffix = if n == 0 {
-            "".clone()
+            ""
         } else if n == 1 {
-            " (1 commit)".clone()
+            " (1 commit)"
         } else {
             " ($n commits)"
         };
@@ -1665,13 +1665,13 @@ priv fn Screen.sudo_apply(mut s: Screen) needs { std.sys.Fs, std.sys.Process, fo
         }
     }
     if ok {
-        kept.push("/etc/environment changed: log out and back in to see it".clone())
+        kept.push("/etc/environment changed: log out and back in to see it")
     }
     s.notices = kept
     s.message = if ok {
-        "/etc/environment updated".clone()
+        "/etc/environment updated"
     } else {
-        "sudo failed, nothing changed".clone()
+        "sudo failed, nothing changed"
     }
     s.draw()
 }
@@ -1740,7 +1740,7 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
                         if !fontlab.packages.is_installed(s.p, pkg.id) {
                             s.install_package(pkg)
                         } else {
-                            let picked = s.pick(pkg.name.clone(), ["Reinstall or update".clone(), "Remove".clone()], .None)
+                            let picked = s.pick(pkg.name.clone(), ["Reinstall or update", "Remove"], .None)
                             if picked is .Some(how) {
                                 if how == "Remove" {
                                     s.remove_package(pkg)
@@ -1883,7 +1883,7 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         s.draw()
         let k = fontlab.posix.term_read_key(50)
         if k != fontlab.posix.KEY_NONE && k != fontlab.posix.KEY_RESIZE {
-            s.message = "".clone()
+            s.message = ""
         }
         if k != fontlab.posix.KEY_NONE && k != fontlab.posix.KEY_RESIZE {
             if !s.handle_key(k) {
@@ -1905,7 +1905,7 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
                     let _ = fontlab.posix.term_enter_raw()
                     write_raw("$ENTER_ALT$HIDE_CURSOR")
                     s.reload_message = .None
-                    s.message = "updated; restart fontlab to use the new version".clone()
+                    s.message = "updated; restart fontlab to use the new version"
                 }
                 continue
             }

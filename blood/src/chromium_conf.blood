@@ -148,7 +148,7 @@ pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> nee
         }
         .None => {
             if pkg_id == "inter" {
-                "InterVariable.ttf".clone()
+                "InterVariable.ttf"
             } else {
                 return .None
             }
@@ -944,18 +944,18 @@ pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool nee
     } else {
         let argv: Vec<str> = ["cc", "-O2", "-Wall", "-Wextra"]
         if fontlab.posix.arch_is_x86_64() {
-            argv.push("-fcf-protection=branch".clone())
+            argv.push("-fcf-protection=branch")
         }
-        argv.push("-shared".clone())
-        argv.push("-fPIC".clone())
-        argv.push("-Wl,--as-needed".clone())
-        argv.push("-Wl,-Bsymbolic-functions".clone())
-        argv.push("-Wl,-z,lazy".clone())
-        argv.push("-s".clone())
-        argv.push("-o".clone())
+        argv.push("-shared")
+        argv.push("-fPIC")
+        argv.push("-Wl,--as-needed")
+        argv.push("-Wl,-Bsymbolic-functions")
+        argv.push("-Wl,-z,lazy")
+        argv.push("-s")
+        argv.push("-o")
         argv.push(tmp.clone())
         argv.push(c_file.clone())
-        argv.push("-ldl".clone())
+        argv.push("-ldl")
         let out = run_argv(argv) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not run cc" } }
         if !output_ok(out) {
             fail ShimBuildError { message: build_error_message("shim build failed: ", out) }
