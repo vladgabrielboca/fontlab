@@ -16,10 +16,10 @@ Look at the two Chromium sections:
 
 - **Chromium/Electron/CEF apps (`N/M hookable`)**: static ELF probe (`fontlab_probe_elf()`) on installed binaries. Checks `LCD_STOCK`, unique RIP-relative `LEA`, 1–3 hop BFS to `SkFontationsScalerContext::generateImage`, and patchable prologue.
 - **Running Chromium/Electron/CEF apps**: live runtime telemetry read from `$XDG_RUNTIME_DIR/fontlab/status-*.bin` (`ShimStatus` mapped `MAP_SHARED` in `shim_init()`, updated atomically with zero syscalls inside the renderer sandbox).
-  - `FreeType active — UI: ..., pages: ... [smallvec+0x18]` → working.
-  - `Skia (Fontations) fallback — 0 FreeType, N fallback glyphs (ABI mismatch?)` → hook attached, but `ft_render_glyph_locked()` failed on every glyph (usually a struct layout shift in `BridgeFontRef`, `BridgeNormalizedCoords`, `SkScalerContextRec`, or `SkGlyph`).
+  - `FreeType active — UI: ..., pages: ... [smallvec+0x18] [os-proxy]` → working via the OS-wide `libpango-1.0.so.0` proxy (omit `[os-proxy]` for `LD_PRELOAD` fallback).
+  - `Skia (Fontations) fallback — 0 FreeType, N fallback glyphs (ABI mismatch?)` → hook attached, but `ft_render_glyph_tls()` failed on every glyph (usually a struct layout shift in `BridgeFontRef`, `BridgeNormalizedCoords`, `SkScalerContextRec`, or `SkGlyph`).
   - `Skia (Fontations) — FreeType hook failed to attach` → startup discovery failed (`LCD_STOCK`, BFS, or `detect_ctx_offsets()`).
-  - `older shim mapped — restart app` → `./install.sh` replaced the `.so` on disk while the app was running.
+  - `older shim mapped — restart app` → `./install.sh` or `fontlab apply --system` replaced the `.so` on disk while the app was running.
 
 ## 2. Reproduce in headless Chromium with debug logs
 
@@ -147,8 +147,8 @@ When `FONTLAB_SHIM_DEBUG=1` prints `hooked pid=... vt=... gm=0x... gi=0x...`, or
 
 ## 8. Verification checklist after patching `chromium/text-shim.c`
 
-1. `make -C chromium` — must compile with 0 warnings.
-2. `python3 -m unittest discover -s tests -v` — all tests pass.
-3. Verify web pages (static + variable + `@font-face`) in headless Chromium via CDP (see `.agents/skills/render-benchmark/SKILL.md`), confirming pixel ink increases vs stock and `ShimStatus` reports `ft_glyphs > 0`, `skia_fallback == 0`.
+1. `make -B -C chromium` — builds both `fontlab-text-shim.so` and `libpango-1.0.so.0` with 0 warnings.
+2. `make -C blood test && make -C blood` (and `python3 -m unittest discover -s tests -v`) — all tests pass.
+3. Verify web pages (static + variable + `@font-face`) in headless Chromium via CDP using `LD_LIBRARY_PATH=$PWD/chromium` (with `LD_PRELOAD` unset) to test the `libpango-1.0.so.0` proxy, confirming pixel ink increases vs stock and `ShimStatus` reports `ft_glyphs > 0`, `skia_fallback == 0`.
 4. Verify browser UI (`browser_ui_darkening`) in headless `sway` + `grim` (confirming omnibox/toolbar ink increases with `0` diff on page content).
-5. Run `./install.sh`, restart the browser, and run `fontlab doctor` to confirm `FreeType active` with `0` fallback.
+5. Run `./install.sh --system` (or `./install.sh`), restart the browser, and run `fontlab doctor` to confirm `FreeType active` with `0` fallback.
