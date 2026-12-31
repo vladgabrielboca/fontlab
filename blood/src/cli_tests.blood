@@ -114,6 +114,16 @@ test "cli set normalizes, validates, persists and applies" {
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let p = fontlab.paths.for_home(tmp.path())
 
+        // Without shim installed, Chromium settings are refused.
+        let blocked_code = fontlab.cli.run(p, ["set", "contrast=0.50"])
+        assert blocked_code == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs the Chromium shim")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Create a dummy shim so Chromium settings are unlocked.
+        let _ = fontlab.fsutil.write_if_changed(p.shim(), "shim")?
+
         let set_code = fontlab.cli.run(p, ["set", "contrast=0.50", "gamma=1"])
         assert set_code == 0
         let set_out = std.sys.Stdio.Capture.stdout_text()?
