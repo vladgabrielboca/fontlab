@@ -1,0 +1,1532 @@
+namespace fontlab.ttf_tests
+
+const T_HEAD: u32 = 0x68656164
+const T_HHEA: u32 = 0x68686561
+const T_MAXP: u32 = 0x6d617870
+const T_HMTX: u32 = 0x686d7478
+const T_LOCA: u32 = 0x6c6f6361
+const T_GLYF: u32 = 0x676c7966
+const T_POST: u32 = 0x706f7374
+const T_NAME: u32 = 0x6e616d65
+const T_OS2: u32 = 0x4f532f32
+const T_FVAR: u32 = 0x66766172
+const T_AVAR: u32 = 0x61766172
+const T_GVAR: u32 = 0x67766172
+const T_HVAR: u32 = 0x48564152
+const T_STAT: u32 = 0x53544154
+const T_MVAR: u32 = 0x4d564152
+const T_FPGM: u32 = 0x6670676d
+const T_PREP: u32 = 0x70726570
+const T_CVT: u32 = 0x63767420
+const T_CVAR: u32 = 0x63766172
+const T_HDMX: u32 = 0x68646d78
+const T_LTSH: u32 = 0x4c545348
+const T_VDMX: u32 = 0x56444d58
+const T_GASP: u32 = 0x67617370
+
+priv fn tt_tag(s: str) -> u32 {
+    let a: u32 = if s.len() > 0 { s.byte(0).to_u32() } else { 32 }
+    let b: u32 = if s.len() > 1 { s.byte(1).to_u32() } else { 32 }
+    let c: u32 = if s.len() > 2 { s.byte(2).to_u32() } else { 32 }
+    let d: u32 = if s.len() > 3 { s.byte(3).to_u32() } else { 32 }
+    (a << 24) | (b << 16) | (c << 8) | d
+}
+
+priv struct TestTable {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv fn tt_f2(v: f64) -> i16 {
+    (v * 16384.0 + 0.5).floor().to_i16()
+}
+
+priv fn tt_fixed(v: f64) -> i32 {
+    (v * 65536.0).to_i32()
+}
+
+priv fn tt_bytes(a: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        v.push_byte(a[i])
+    }
+    v
+}
+
+priv fn tt_write_sfnt(mut tables: Vec<TestTable>) -> Vec<u8> {
+    tables.sort_by { a, b => a.tag.cmp(b.tag) }
+    let n = tables.len()
+    let header_size = 12 + n * 16
+    let total = header_size
+    for i in 0..n {
+        let len = tables[i].data.len()
+        total += (len + 3) / 4 * 4
+    }
+    let max_pow: u64 = 1
+    let sel: u64 = 0
+    while max_pow * 2 <= n {
+        max_pow *= 2
+        sel += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_u32_be(0x00010000)
+    out.push_u16_be(n.to_u16())
+    out.push_u16_be((max_pow * 16).to_u16())
+    out.push_u16_be(sel.to_u16())
+    out.push_u16_be((n * 16 - max_pow * 16).to_u16())
+    let cursor = header_size
+    for i in 0..n {
+        let d = tables[i].data
+        out.push_u32_be(tables[i].tag)
+        out.push_u32_be(0)
+        out.push_u32_be(cursor.to_u32())
+        out.push_u32_be(d.len().to_u32())
+        cursor += (d.len() + 3) / 4 * 4
+    }
+    for i in 0..n {
+        let d = tables[i].data
+        out.push_bytes(d)
+        let rem = d.len() % 4
+        if rem != 0 {
+            for _ in 0..(4 - rem) {
+                out.push_byte(0)
+            }
+        }
+    }
+    out
+}
+
+priv fn tt_simple_glyph(xs: [i32], ys: [i32], end_pts: [u16], instr: [u8]) -> Vec<u8> {
+    let n = xs.len()
+    let minx = xs[0]
+    let maxx = xs[0]
+    let miny = ys[0]
+    let maxy = ys[0]
+    for i in 1..n {
+        if xs[i] < minx { minx = xs[i] }
+        if xs[i] > maxx { maxx = xs[i] }
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_be(end_pts.len().to_i16().to_u16())
+    out.push_u16_be(minx.to_i16().to_u16())
+    out.push_u16_be(miny.to_i16().to_u16())
+    out.push_u16_be(maxx.to_i16().to_u16())
+    out.push_u16_be(maxy.to_i16().to_u16())
+    for i in 0..end_pts.len() {
+        out.push_u16_be(end_pts[i])
+    }
+    out.push_u16_be(instr.len().to_u16())
+    out.push_bytes(instr)
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    let xb: Vec<u8> = Vec.new()
+    let yb: Vec<u8> = Vec.new()
+    let px: i32 = 0
+    let py: i32 = 0
+    for i in 0..n {
+        let dx = xs[i] - px
+        let dy = ys[i] - py
+        px = xs[i]
+        py = ys[i]
+        let f: u8 = 1
+        if dx == 0 {
+            f |= 0x10
+        } else if dx >= -255 && dx <= 255 {
+            f |= 0x02
+            if dx > 0 {
+                f |= 0x10
+                xb.push_byte(dx.to_u8())
+            } else {
+                xb.push_byte((-dx).to_u8())
+            }
+        } else {
+            xb.push_u16_be(dx.to_i16().to_u16())
+        }
+        if dy == 0 {
+            f |= 0x20
+        } else if dy >= -255 && dy <= 255 {
+            f |= 0x04
+            if dy > 0 {
+                f |= 0x20
+                yb.push_byte(dy.to_u8())
+            } else {
+                yb.push_byte((-dy).to_u8())
+            }
+        } else {
+            yb.push_u16_be(dy.to_i16().to_u16())
+        }
+        flags.push_byte(f)
+    }
+    out.push_bytes(flags)
+    out.push_bytes(xb)
+    out.push_bytes(yb)
+    out
+}
+
+@derive(Copy)
+priv struct TComp {
+    gid: u16
+    x: i32
+    y: i32
+    words: bool
+}
+
+priv fn tt_composite_glyph(comps: Vec<TComp>, bbox: (i32, i32, i32, i32), instr: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_be((-1i16).to_u16())
+    out.push_u16_be(bbox.0.to_i16().to_u16())
+    out.push_u16_be(bbox.1.to_i16().to_u16())
+    out.push_u16_be(bbox.2.to_i16().to_u16())
+    out.push_u16_be(bbox.3.to_i16().to_u16())
+    let n = comps.len()
+    for i in 0..n {
+        let c = comps[i]
+        let f: u16 = 0x0002
+        if c.words {
+            f |= 0x0001
+        }
+        if i + 1 < n {
+            f |= 0x0020
+        }
+        if i + 1 == n && instr.len() > 0 {
+            f |= 0x0100
+        }
+        out.push_u16_be(f)
+        out.push_u16_be(c.gid)
+        if c.words {
+            out.push_u16_be(c.x.to_i16().to_u16())
+            out.push_u16_be(c.y.to_i16().to_u16())
+        } else {
+            out.push_byte(c.x.to_i8().to_u8())
+            out.push_byte(c.y.to_i8().to_u8())
+        }
+    }
+    if instr.len() > 0 {
+        out.push_u16_be(instr.len().to_u16())
+        out.push_bytes(instr)
+    }
+    out
+}
+
+priv fn tt_loca_short(offsets: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(offsets.len() * 2)
+    for i in 0..offsets.len() {
+        out.push_u16_be((offsets[i] / 2).to_u16())
+    }
+    out
+}
+
+@derive(Copy)
+priv struct TMetric {
+    adv: u16
+    lsb: i16
+}
+
+priv fn tt_hmtx(metrics: [TMetric], num_hmetrics: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..num_hmetrics {
+        out.push_u16_be(metrics[i].adv)
+        out.push_u16_be(metrics[i].lsb.to_u16())
+    }
+    for i in num_hmetrics..metrics.len() {
+        out.push_u16_be(metrics[i].lsb.to_u16())
+    }
+    out
+}
+
+priv fn tt_head(index_format: i16, mac_style: u16) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(54)
+    v.push_u32_be(0x00010000)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0x5F0F3CF5)
+    v.push_u16_be(0)
+    v.push_u16_be(1000)
+    v.push_u64_be(0)
+    v.push_u64_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(mac_style)
+    v.push_u16_be(8)
+    v.push_u16_be(2)
+    v.push_u16_be(index_format.to_u16())
+    v.push_u16_be(0)
+    v
+}
+
+priv fn tt_hhea(num_hmetrics: u16) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(36)
+    v.push_u32_be(0x00010000)
+    v.push_u16_be(800)
+    v.push_u16_be((-200i16).to_u16())
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(1)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(num_hmetrics)
+    v
+}
+
+priv fn tt_maxp(num_glyphs: u16) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32)
+    v.push_u32_be(0x00010000)
+    v.push_u16_be(num_glyphs)
+    v.push_u16_be(99)
+    v.push_u16_be(9)
+    v.push_u16_be(77)
+    v.push_u16_be(7)
+    v.push_u16_be(2)
+    v.push_u16_be(5)
+    v.push_u16_be(6)
+    v.push_u16_be(7)
+    v.push_u16_be(8)
+    v.push_u16_be(9)
+    v.push_u16_be(10)
+    v.push_u16_be(11)
+    v.push_u16_be(12)
+    v
+}
+
+priv fn tt_os2(weight: u16, vend: str, fs_sel: u16) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(96, 0u8)
+    v.put_u16_be(4, weight)
+    let vend_word: u32 = (vend.byte(0).to_u32() << 24)
+        | (vend.byte(1).to_u32() << 16)
+        | (vend.byte(2).to_u32() << 8)
+        | vend.byte(3).to_u32()
+    v.put_u32_be(58, vend_word)
+    v.put_u16_be(62, fs_sel)
+    v
+}
+
+priv fn tt_post2(indices: [u16], extras: [str]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_u32_be(0x00020000)
+    v.push_u32_be(0)
+    v.push_u16_be((-100i16).to_u16())
+    v.push_u16_be(50)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u16_be(indices.len().to_u16())
+    for i in 0..indices.len() {
+        v.push_u16_be(indices[i])
+    }
+    for i in 0..extras.len() {
+        let s = extras[i]
+        v.push_byte(s.len().to_u8())
+        for j in 0..s.len() {
+            v.push_byte(s.byte(j))
+        }
+    }
+    v
+}
+
+priv fn tt_gasp_original() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_u16_be(1)
+    v.push_u16_be(2)
+    v.push_u16_be(8)
+    v.push_u16_be(1)
+    v.push_u16_be(16)
+    v.push_u16_be(2)
+    v
+}
+
+priv fn tt_fvar() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(56)
+    v.push_u16_be(1)
+    v.push_u16_be(0)
+    v.push_u16_be(16)
+    v.push_u16_be(0)
+    v.push_u16_be(2)
+    v.push_u16_be(20)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u32_be(tt_tag("wght"))
+    v.push_u32_be(tt_fixed(100.0).to_u32())
+    v.push_u32_be(tt_fixed(400.0).to_u32())
+    v.push_u32_be(tt_fixed(900.0).to_u32())
+    v.push_u16_be(0)
+    v.push_u16_be(256)
+    v.push_u32_be(tt_tag("opsz"))
+    v.push_u32_be(tt_fixed(10.0).to_u32())
+    v.push_u32_be(tt_fixed(14.0).to_u32())
+    v.push_u32_be(tt_fixed(32.0).to_u32())
+    v.push_u16_be(0)
+    v.push_u16_be(257)
+    v
+}
+
+priv fn tt_push_f2(mut v: Vec<u8>, value: f64) {
+    v.push_u16_be(tt_f2(value).to_u16())
+}
+
+priv fn tt_avar() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_u16_be(1)
+    v.push_u16_be(0)
+    v.push_u16_be(0)
+    v.push_u16_be(2)
+    v.push_u16_be(4)
+    tt_push_f2(mut v, -1.0)
+    tt_push_f2(mut v, -1.0)
+    tt_push_f2(mut v, 0.0)
+    tt_push_f2(mut v, 0.0)
+    tt_push_f2(mut v, 0.5)
+    tt_push_f2(mut v, 0.4)
+    tt_push_f2(mut v, 1.0)
+    tt_push_f2(mut v, 1.0)
+    v.push_u16_be(3)
+    tt_push_f2(mut v, -1.0)
+    tt_push_f2(mut v, -1.0)
+    tt_push_f2(mut v, 0.0)
+    tt_push_f2(mut v, 0.0)
+    tt_push_f2(mut v, 1.0)
+    tt_push_f2(mut v, 1.0)
+    v
+}
+
+priv fn tt_hvar() -> Vec<u8> {
+    let ivs: Vec<u8> = Vec.new()
+    ivs.push_u16_be(1)
+    ivs.push_u32_be(12)
+    ivs.push_u16_be(1)
+    ivs.push_u32_be(28)
+    ivs.push_u16_be(2)
+    ivs.push_u16_be(1)
+    ivs.push_u16_be(0)
+    ivs.push_u16_be(tt_f2(0.4).to_u16())
+    ivs.push_u16_be(16384)
+    ivs.push_u16_be(0)
+    ivs.push_u16_be(0)
+    ivs.push_u16_be(0)
+    ivs.push_u16_be(7)
+    ivs.push_u16_be(0)
+    ivs.push_u16_be(1)
+    ivs.push_u16_be(0)
+    ivs.push_byte(0)
+    ivs.push_byte(50)
+    ivs.push_byte(0)
+    ivs.push_byte(20)
+    ivs.push_byte(0)
+    ivs.push_byte(0)
+    ivs.push_byte(0)
+    let map: Vec<u8> = Vec.new()
+    map.push_byte(0)
+    map.push_byte(0x02)
+    map.push_u16_be(7)
+    for i in 0..7 {
+        map.push_byte(i.to_u8())
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u32_be(20)
+    out.push_u32_be(20 + ivs.len().to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_bytes(ivs)
+    out.push_bytes(map)
+    out
+}
+
+priv fn tt_encode_deltas(values: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..values.len() {
+        let val = values[i]
+        if val == 0 {
+            out.push_byte(0x80)
+        } else if val >= -128 && val <= 127 {
+            out.push_byte(0x00)
+            out.push_byte(val.to_i8().to_u8())
+        } else {
+            out.push_byte(0x40)
+            out.push_u16_be(val.to_i16().to_u16())
+        }
+    }
+    out
+}
+
+priv fn tt_encode_deltas_repeat(val: i32, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let vals: Vec<i32> = Vec.filled(count, val)
+    for i in 0..vals.len() {
+        let v = vals[i]
+        if v == 0 {
+            out.push_byte(0x80)
+        } else if v >= -128 && v <= 127 {
+            out.push_byte(0x00)
+            out.push_byte(v.to_i8().to_u8())
+        } else {
+            out.push_byte(0x40)
+            out.push_u16_be(v.to_i16().to_u16())
+        }
+    }
+    out
+}
+
+priv fn tt_encode_points(indices: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(indices.len().to_u8())
+    let current: u32 = 0
+    for i in 0..indices.len() {
+        let delta = indices[i] - current
+        current = indices[i]
+        if delta <= 255 {
+            out.push_byte(0x00)
+            out.push_byte(delta.to_u8())
+        } else {
+            out.push_byte(0x80)
+            out.push_u16_be(delta.to_u16())
+        }
+    }
+    out
+}
+
+priv struct TTuple {
+    shared_peak: bool
+    shared_index: u16
+    peak: Vec<i16>
+    intermediate: bool
+    start: Vec<i16>
+    end: Vec<i16>
+    private_points: bool
+    point_bytes: Vec<u8>
+    dx: Vec<u8>
+    dy: Vec<u8>
+}
+
+priv fn tt_build_glyph_var(share_points: bool, shared_pts: Vec<u8>, tuples: Vec<TTuple>) -> Vec<u8> {
+    let headers: Vec<u8> = Vec.new()
+    let aux: Vec<u8> = Vec.new()
+    for i in 0..tuples.len() {
+        let t = tuples[i]
+        let data_size = if t.private_points { t.point_bytes.len() } else { 0 }
+            + t.dx.len() + t.dy.len()
+        let flags: u16 = 0
+        if !t.shared_peak {
+            flags |= 0x8000
+        }
+        if t.intermediate {
+            flags |= 0x4000
+        }
+        if t.private_points {
+            flags |= 0x2000
+        }
+        if t.shared_peak {
+            flags |= t.shared_index
+        }
+        headers.push_u16_be(data_size.to_u16())
+        headers.push_u16_be(flags)
+        if !t.shared_peak {
+            for a in 0..t.peak.len() {
+                headers.push_u16_be(t.peak[a].to_u16())
+            }
+        }
+        if t.intermediate {
+            for a in 0..t.start.len() {
+                headers.push_u16_be(t.start[a].to_u16())
+            }
+            for a in 0..t.end.len() {
+                headers.push_u16_be(t.end[a].to_u16())
+            }
+        }
+        if t.private_points {
+            aux.push_bytes(t.point_bytes)
+        }
+        aux.push_bytes(t.dx)
+        aux.push_bytes(t.dy)
+    }
+    let out: Vec<u8> = Vec.new()
+    let count: u16 = tuples.len().to_u16()
+    let tv_count: u16 = if share_points { count | 0x8000 } else { count }
+    out.push_u16_be(tv_count)
+    out.push_u16_be((4 + headers.len()).to_u16())
+    out.push_bytes(headers)
+    if share_points {
+        out.push_bytes(shared_pts)
+    }
+    out.push_bytes(aux)
+    out
+}
+
+priv fn tt_gvar() -> Vec<u8> {
+    let peak0: Vec<i16> = Vec.new()
+    peak0.push(tt_f2(0.4))
+    peak0.push(0)
+    let peak1: Vec<i16> = Vec.new()
+    peak1.push(16384)
+    peak1.push(0)
+    let zero2: Vec<i16> = Vec.new()
+    zero2.push(0)
+    zero2.push(0)
+    let end2: Vec<i16> = Vec.new()
+    end2.push(16384)
+    end2.push(0)
+    let no_bytes: Vec<u8> = Vec.new()
+    let no_i16: Vec<i16> = Vec.new()
+    let t_a1 = TTuple {
+        shared_peak: true,
+        shared_index: 0,
+        peak: no_i16.clone(),
+        intermediate: false,
+        start: no_i16.clone(),
+        end: no_i16.clone(),
+        private_points: false,
+        point_bytes: no_bytes.clone(),
+        dx: tt_encode_deltas([10, 30, 4, 24, -2]),
+        dy: tt_encode_deltas([20, 60, 0, 0, 0]),
+    }
+    let all_pts: Vec<u8> = Vec.new()
+    all_pts.push_byte(0)
+    let t_a2 = TTuple {
+        shared_peak: false,
+        shared_index: 0,
+        peak: peak1.clone(),
+        intermediate: true,
+        start: zero2.clone(),
+        end: end2.clone(),
+        private_points: true,
+        point_bytes: all_pts,
+        dx: tt_encode_deltas_repeat(25, 11),
+        dy: tt_encode_deltas_repeat(-10, 11),
+    }
+    let a_tuples: Vec<TTuple> = Vec.new()
+    a_tuples.push(t_a1)
+    a_tuples.push(t_a2)
+    let a_data = tt_build_glyph_var(true, tt_encode_points([0, 2, 3, 6, 7]), a_tuples)
+    let c_shared: Vec<u8> = Vec.new()
+    c_shared.push_byte(0)
+    let c_t1 = TTuple {
+        shared_peak: true,
+        shared_index: 0,
+        peak: no_i16.clone(),
+        intermediate: false,
+        start: no_i16.clone(),
+        end: no_i16.clone(),
+        private_points: false,
+        point_bytes: no_bytes.clone(),
+        dx: tt_encode_deltas([8, 4, -1, 20, 0, 0]),
+        dy: tt_encode_deltas([-3, 6, 0, 0, 0, 0]),
+    }
+    let c_tuples: Vec<TTuple> = Vec.new()
+    c_tuples.push(c_t1)
+    let c_data = tt_build_glyph_var(true, c_shared, c_tuples)
+    let empty: Vec<u8> = Vec.new()
+    let glyph_vars: Vec<Vec<u8>> = Vec.new()
+    glyph_vars.push(empty.clone())
+    glyph_vars.push(a_data)
+    glyph_vars.push(empty.clone())
+    glyph_vars.push(c_data)
+    glyph_vars.push(empty.clone())
+    glyph_vars.push(empty.clone())
+    glyph_vars.push(empty.clone())
+
+    let glyph_count = glyph_vars.len()
+    let offsets: Vec<u16> = Vec.with_capacity(glyph_count + 1)
+    let data: Vec<u8> = Vec.new()
+    for gid in 0..glyph_count {
+        offsets.push((data.len() / 2).to_u16())
+        data.push_bytes(glyph_vars[gid])
+        if data.len() % 2 != 0 {
+            data.push_byte(0)
+        }
+    }
+    offsets.push((data.len() / 2).to_u16())
+    let shared_offset = 20 + (glyph_count + 1) * 2
+    let shared_bytes: Vec<u8> = Vec.new()
+    shared_bytes.push_u16_be(tt_f2(0.4).to_u16())
+    shared_bytes.push_u16_be(0)
+    let data_array_offset = shared_offset + shared_bytes.len()
+    let out: Vec<u8> = Vec.new()
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(1)
+    out.push_u32_be(shared_offset.to_u32())
+    out.push_u16_be(glyph_count.to_u16())
+    out.push_u16_be(0)
+    out.push_u32_be(data_array_offset.to_u32())
+    for i in 0..offsets.len() {
+        out.push_u16_be(offsets[i])
+    }
+    out.push_bytes(shared_bytes)
+    out.push_bytes(data)
+    out
+}
+
+priv fn tt_make_variable_font(include_hvar: bool, include_cvar: bool, include_lsb_map: bool) -> Vec<u8> {
+    let g0 = tt_simple_glyph([50, 50, 450, 450], [0, 700, 700, 0], [3], [0xB0, 0x02])
+    let g1 = tt_simple_glyph(
+        [50, 100, 150, 0, -20, 200, 100],
+        [0, 50, 100, 0, 0, 0, 0],
+        [2, 6],
+        [0xB0, 0x03],
+    )
+    let g2 = tt_simple_glyph([0, 100, 100, 0], [0, 0, 100, 100], [3], [])
+    let c1 = TComp { gid: 1, x: 10, y: 5, words: false }
+    let c2 = TComp { gid: 2, x: 300, y: 8, words: true }
+    let ccomps: Vec<TComp> = Vec.new()
+    ccomps.push(c1)
+    ccomps.push(c2)
+    let g3 = tt_composite_glyph(ccomps, (-10, 5, 400, 108), [0xB0, 0x01])
+    let g4: Vec<u8> = Vec.new()
+    let cc1 = TComp { gid: 1, x: 5, y: 5, words: false }
+    let cc2 = TComp { gid: 6, x: 20, y: 20, words: false }
+    let chaincomps: Vec<TComp> = Vec.new()
+    chaincomps.push(cc1)
+    chaincomps.push(cc2)
+    let g5 = tt_composite_glyph(chaincomps, (-15, 5, 205, 105), [])
+    let g6 = tt_simple_glyph([0, 10, 10, 0], [0, 0, 10, 10], [3], [])
+    let glyphs: Vec<Vec<u8>> = Vec.new()
+    glyphs.push(g0)
+    glyphs.push(g1)
+    glyphs.push(g2)
+    glyphs.push(g3)
+    glyphs.push(g4)
+    glyphs.push(g5)
+    glyphs.push(g6)
+    let glyf: Vec<u8> = Vec.new()
+    let offsets: Vec<u32> = Vec.new()
+    for i in 0..glyphs.len() {
+        offsets.push(glyf.len().to_u32())
+        glyf.push_bytes(glyphs[i])
+        let rem = glyf.len() % 4
+        if rem != 0 {
+            for _ in 0..(4 - rem) {
+                glyf.push_byte(0)
+            }
+        }
+    }
+    offsets.push(glyf.len().to_u32())
+    let loca = tt_loca_short(offsets)
+    let metrics: Vec<TMetric> = Vec.new()
+    metrics.push(TMetric { adv: 500, lsb: 50 })
+    metrics.push(TMetric { adv: 400, lsb: 20 })
+    metrics.push(TMetric { adv: 450, lsb: 30 })
+    metrics.push(TMetric { adv: 500, lsb: 10 })
+    metrics.push(TMetric { adv: 500, lsb: 0 })
+    metrics.push(TMetric { adv: 500, lsb: 11 })
+    metrics.push(TMetric { adv: 500, lsb: 2 })
+    let hmtx = tt_hmtx(metrics, 5)
+    let tables: Vec<TestTable> = Vec.new()
+    tables.push(TestTable { tag: T_HEAD, data: tt_head(0, 0) })
+    tables.push(TestTable { tag: T_HHEA, data: tt_hhea(5) })
+    tables.push(TestTable { tag: T_MAXP, data: tt_maxp(7) })
+    tables.push(TestTable { tag: T_HMTX, data: hmtx })
+    tables.push(TestTable { tag: T_LOCA, data: loca })
+    tables.push(TestTable { tag: T_GLYF, data: glyf })
+    tables.push(TestTable {
+        tag: T_POST,
+        data: tt_post2(
+            [0, 36, 37, 258, 3, 259, 260],
+            ["icon.heart", "icon.chain", "icon.missing"],
+        ),
+    })
+    tables.push(TestTable { tag: T_NAME, data: std.bytes.of_str("NAME-VAR-DONOR") })
+    tables.push(TestTable { tag: T_OS2, data: tt_os2(400, "VAR1", 0x0040) })
+    tables.push(TestTable { tag: T_FVAR, data: tt_fvar() })
+    tables.push(TestTable { tag: T_AVAR, data: tt_avar() })
+    tables.push(TestTable { tag: T_GVAR, data: tt_gvar() })
+    if include_hvar {
+        let hvar_data = tt_hvar()
+        if include_lsb_map {
+            let adv_off = tt_out_u32(hvar_data, 8)
+            hvar_data.put_u32_be(12, adv_off)
+        }
+        tables.push(TestTable { tag: T_HVAR, data: hvar_data })
+    }
+    if include_cvar {
+        tables.push(TestTable { tag: T_CVAR, data: tt_bytes([1, 2, 3, 4]) })
+    }
+    tables.push(TestTable { tag: T_STAT, data: tt_bytes([1, 2, 3, 4]) })
+    tables.push(TestTable { tag: T_MVAR, data: tt_bytes([5, 6, 7, 8]) })
+    tables.push(TestTable { tag: T_FPGM, data: tt_bytes([0xB0, 0x00, 0x2C]) })
+    tables.push(TestTable { tag: T_PREP, data: tt_bytes([0xB0, 0x01, 0x2D]) })
+    tables.push(TestTable { tag: T_CVT, data: tt_bytes([0, 10, 0, 20]) })
+    tables.push(TestTable { tag: T_GASP, data: tt_gasp_original() })
+    tables.push(TestTable { tag: T_HDMX, data: tt_bytes([1, 2, 3, 4]) })
+    tables.push(TestTable { tag: T_LTSH, data: tt_bytes([1, 2, 3, 4]) })
+    tables.push(TestTable { tag: T_VDMX, data: tt_bytes([1, 2, 3, 4]) })
+    tt_write_sfnt(mut tables)
+}
+
+priv fn tt_make_base_font() -> Vec<u8> {
+    let g0 = tt_simple_glyph([50, 50, 450, 450], [0, 700, 700, 0], [3], [0xB0, 0x0A])
+    let g1 = tt_simple_glyph([100, 200, 300], [100, 300, 100], [2], [0xB0, 0x0B])
+    let g2 = tt_simple_glyph([0, 50, 50, 0], [0, 0, 50, 50], [3], [])
+    let g3 = tt_simple_glyph([0, 50, 100, 50], [50, 0, 50, 100], [3], [0xB0, 0x0C])
+    let g4 = tt_simple_glyph([0, 100, 50], [0, 0, 100], [2], [])
+    let g5: Vec<u8> = Vec.new()
+    let g6 = tt_simple_glyph([10, 40, 40, 10], [10, 10, 40, 40], [3], [0xB0, 0x0D])
+    let glyphs: Vec<Vec<u8>> = Vec.new()
+    glyphs.push(g0)
+    glyphs.push(g1)
+    glyphs.push(g2)
+    glyphs.push(g3)
+    glyphs.push(g4)
+    glyphs.push(g5)
+    glyphs.push(g6)
+    let glyf: Vec<u8> = Vec.new()
+    let offsets: Vec<u32> = Vec.new()
+    for i in 0..glyphs.len() {
+        offsets.push(glyf.len().to_u32())
+        glyf.push_bytes(glyphs[i])
+        let rem = glyf.len() % 4
+        if rem != 0 {
+            for _ in 0..(4 - rem) {
+                glyf.push_byte(0)
+            }
+        }
+    }
+    offsets.push(glyf.len().to_u32())
+    let loca = tt_loca_short(offsets)
+    let metrics: Vec<TMetric> = Vec.new()
+    metrics.push(TMetric { adv: 500, lsb: 50 })
+    metrics.push(TMetric { adv: 600, lsb: 40 })
+    metrics.push(TMetric { adv: 300, lsb: 10 })
+    metrics.push(TMetric { adv: 350, lsb: 20 })
+    metrics.push(TMetric { adv: 320, lsb: 15 })
+    metrics.push(TMetric { adv: 250, lsb: 0 })
+    metrics.push(TMetric { adv: 250, lsb: 7 })
+    let hmtx = tt_hmtx(metrics, 6)
+    let tables: Vec<TestTable> = Vec.new()
+    tables.push(TestTable { tag: T_HEAD, data: tt_head(0, 1) })
+    tables.push(TestTable { tag: T_HHEA, data: tt_hhea(6) })
+    tables.push(TestTable { tag: T_MAXP, data: tt_maxp(7) })
+    tables.push(TestTable { tag: T_HMTX, data: hmtx })
+    tables.push(TestTable { tag: T_LOCA, data: loca })
+    tables.push(TestTable { tag: T_GLYF, data: glyf })
+    tables.push(TestTable {
+        tag: T_POST,
+        data: tt_post2(
+            [0, 258, 37, 259, 36, 3, 260],
+            ["icon.extra", "icon.heart", "icon.chain"],
+        ),
+    })
+    tables.push(TestTable { tag: T_NAME, data: std.bytes.of_str("NAME-BASE-FONT") })
+    tables.push(TestTable { tag: T_OS2, data: tt_os2(600, "BASE", 0x0021) })
+    tables.push(TestTable { tag: T_FPGM, data: tt_bytes([0xB0, 0x10, 0x2C]) })
+    tables.push(TestTable { tag: T_PREP, data: tt_bytes([0xB0, 0x11, 0x2D]) })
+    tables.push(TestTable { tag: T_CVT, data: tt_bytes([0, 30, 0, 40]) })
+    tables.push(TestTable { tag: T_GASP, data: tt_gasp_original() })
+    tables.push(TestTable { tag: T_HDMX, data: tt_bytes([1, 2, 3, 4]) })
+    tables.push(TestTable { tag: T_LTSH, data: tt_bytes([1, 2, 3, 4]) })
+    tables.push(TestTable { tag: T_VDMX, data: tt_bytes([1, 2, 3, 4]) })
+    tt_write_sfnt(mut tables)
+}
+
+priv fn tt_out_u8(data: [u8], at: u64) -> u8 {
+    data[at]
+}
+
+priv fn tt_out_u16(data: [u8], at: u64) -> u16 {
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+priv fn tt_out_i16(data: [u8], at: u64) -> i16 {
+    tt_out_u16(data, at).to_i16()
+}
+
+priv fn tt_out_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}
+
+priv fn tt_out_i32(data: [u8], at: u64) -> i32 {
+    tt_out_u32(data, at).to_i32()
+}
+
+@derive(Copy)
+priv struct OutRec {
+    tag: u32
+    cs: u32
+    off: u64
+    len: u64
+}
+
+priv fn tt_parse_out(data: [u8]) -> Vec<OutRec> {
+    let nt = tt_out_u16(data, 4).to_u64()
+    let recs: Vec<OutRec> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        let at = 12 + i * 16
+        recs.push(OutRec {
+            tag: tt_out_u32(data, at),
+            cs: tt_out_u32(data, at + 4),
+            off: tt_out_u32(data, at + 8).to_u64(),
+            len: tt_out_u32(data, at + 12).to_u64(),
+        })
+    }
+    recs
+}
+
+priv fn tt_find(recs: Vec<OutRec>, tag: u32) -> Option<OutRec> {
+    for i in 0..recs.len() {
+        if recs[i].tag == tag {
+            return .Some(recs[i])
+        }
+    }
+    .None
+}
+
+priv fn tt_has(recs: Vec<OutRec>, tag: u32) -> bool {
+    tt_find(recs, tag) is .Some(_)
+}
+
+priv fn tt_get(recs: Vec<OutRec>, tag: u32) -> OutRec {
+    let r = tt_find(recs, tag)
+    match r {
+        .Some(v) => v
+        .None => OutRec { tag: tag, cs: 0, off: 0, len: 0 }
+    }
+}
+
+priv fn tt_checksum(data: [u8], base: u64, len: u64, zero_head_adj: bool) -> u32 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if zero_head_adj && i == 8 {
+            i += 4
+            continue
+        }
+        let b0: u32 = if i < len { data[base + i].to_u32() } else { 0 }
+        let b1: u32 = if i + 1 < len { data[base + i + 1].to_u32() } else { 0 }
+        let b2: u32 = if i + 2 < len { data[base + i + 2].to_u32() } else { 0 }
+        let b3: u32 = if i + 3 < len { data[base + i + 3].to_u32() } else { 0 }
+        let w = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum += w.to_u64()
+        i += 4
+    }
+    (sum & 0xFFFFFFFF).to_u32()
+}
+
+priv fn tt_verify_sfnt(data: [u8]) {
+    assert tt_out_u32(data, 0) == 0x00010000
+    let nt = tt_out_u16(data, 4).to_u64()
+    assert nt > 0
+    let max_pow: u64 = 1
+    let sel: u64 = 0
+    while max_pow * 2 <= nt {
+        max_pow *= 2
+        sel += 1
+    }
+    assert tt_out_u16(data, 6).to_u64() == max_pow * 16
+    assert tt_out_u16(data, 8).to_u64() == sel
+    assert tt_out_u16(data, 10).to_u64() == nt * 16 - max_pow * 16
+    let recs = tt_parse_out(data)
+    let cursor = 12 + nt * 16
+    let prev_tag: u32 = 0
+    let first: bool = true
+    for i in 0..nt {
+        let r = recs[i]
+        if first {
+            first = false
+        } else {
+            assert r.tag > prev_tag
+        }
+        prev_tag = r.tag
+        assert r.len > 0
+        assert r.off == cursor
+        assert tt_checksum(data, r.off, r.len, r.tag == T_HEAD) == r.cs
+        cursor += (r.len + 3) / 4 * 4
+    }
+    assert cursor == data.len()
+    assert tt_checksum(data, 0, data.len(), false) == 0xB1B0AFBA
+}
+
+priv fn tt_out_loca(data: [u8], recs: Vec<OutRec>) -> Vec<u32> {
+    let head = tt_get(recs, T_HEAD)
+    assert tt_out_i16(data, head.off + 50) == 1
+    let maxp = tt_get(recs, T_MAXP)
+    let ng = tt_out_u16(data, maxp.off + 4).to_u64()
+    let loca = tt_get(recs, T_LOCA)
+    let out: Vec<u32> = Vec.with_capacity(ng + 1)
+    for i in 0..ng + 1 {
+        out.push(tt_out_u32(data, loca.off + i * 4))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct OutMetric {
+    adv: u16
+    lsb: i16
+}
+
+priv fn tt_out_metric(data: [u8], recs: Vec<OutRec>, gid: u64) -> OutMetric {
+    let hmtx = tt_get(recs, T_HMTX)
+    OutMetric {
+        adv: tt_out_u16(data, hmtx.off + gid * 4),
+        lsb: tt_out_i16(data, hmtx.off + gid * 4 + 2),
+    }
+}
+
+priv struct OutSimple {
+    x_min: i32
+    y_min: i32
+    x_max: i32
+    y_max: i32
+    xs: Vec<i32>
+    ys: Vec<i32>
+    end_pts: Vec<u16>
+    instr_len: u64
+}
+
+priv fn tt_out_simple(data: [u8], recs: Vec<OutRec>, gid: u64) -> OutSimple {
+    let loca = tt_out_loca(data, recs)
+    let glyf = tt_get(recs, T_GLYF)
+    let start = loca[gid].to_u64()
+    let end = loca[gid + 1].to_u64()
+    assert start < end
+    let base = glyf.off + start
+    let nc = tt_out_i16(data, base).to_i32()
+    assert nc > 0
+    let x_min = tt_out_i16(data, base + 2).to_i32()
+    let y_min = tt_out_i16(data, base + 4).to_i32()
+    let x_max = tt_out_i16(data, base + 6).to_i32()
+    let y_max = tt_out_i16(data, base + 8).to_i32()
+    let ncont = nc.to_u64()
+    let end_pts: Vec<u16> = Vec.with_capacity(ncont)
+    let mut_pos = base + 10
+    for _ in 0..ncont {
+        end_pts.push(tt_out_u16(data, mut_pos))
+        mut_pos += 2
+    }
+    let npoints = end_pts[ncont - 1].to_u64() + 1
+    let instr_len = tt_out_u16(data, mut_pos).to_u64()
+    let instr_start = mut_pos + 2
+    assert instr_start + instr_len <= glyf.off + end
+    mut_pos = instr_start + instr_len
+    let raw_flags: Vec<u8> = Vec.with_capacity(npoints)
+    while raw_flags.len() < npoints {
+        let raw = tt_out_u8(data, mut_pos)
+        mut_pos += 1
+        let rep: u64 = if raw & 0x08 != 0 {
+            let r = tt_out_u8(data, mut_pos).to_u64() + 1
+            mut_pos += 1
+            r
+        } else {
+            1
+        }
+        for _ in 0..rep {
+            if raw_flags.len() < npoints {
+                raw_flags.push(raw)
+            }
+        }
+    }
+    let xs: Vec<i32> = Vec.with_capacity(npoints)
+    let xc: i32 = 0
+    for i in 0..npoints {
+        let f = raw_flags[i]
+        if f & 0x02 != 0 {
+            let d = tt_out_u8(data, mut_pos).to_i32()
+            mut_pos += 1
+            if f & 0x10 != 0 { xc += d } else { xc -= d }
+        } else if f & 0x10 == 0 {
+            let d = tt_out_i16(data, mut_pos).to_i32()
+            mut_pos += 2
+            xc += d
+        }
+        xs.push(xc)
+    }
+    let ys: Vec<i32> = Vec.with_capacity(npoints)
+    let yc: i32 = 0
+    for i in 0..npoints {
+        let f = raw_flags[i]
+        if f & 0x04 != 0 {
+            let d = tt_out_u8(data, mut_pos).to_i32()
+            mut_pos += 1
+            if f & 0x20 != 0 { yc += d } else { yc -= d }
+        } else if f & 0x20 == 0 {
+            let d = tt_out_i16(data, mut_pos).to_i32()
+            mut_pos += 2
+            yc += d
+        }
+        ys.push(yc)
+    }
+    assert mut_pos <= glyf.off + end
+    OutSimple {
+        x_min: x_min,
+        y_min: y_min,
+        x_max: x_max,
+        y_max: y_max,
+        xs: xs,
+        ys: ys,
+        end_pts: end_pts,
+        instr_len: instr_len,
+    }
+}
+
+priv struct OutComp {
+    x_min: i32
+    y_min: i32
+    x_max: i32
+    y_max: i32
+    gids: Vec<u16>
+    xs: Vec<i32>
+    ys: Vec<i32>
+    flags: Vec<u16>
+    instr_len: u64
+}
+
+priv fn tt_out_comp(data: [u8], recs: Vec<OutRec>, gid: u64) -> OutComp {
+    let loca = tt_out_loca(data, recs)
+    let glyf = tt_get(recs, T_GLYF)
+    let start = loca[gid].to_u64()
+    let end = loca[gid + 1].to_u64()
+    assert start < end
+    let base = glyf.off + start
+    let nc = tt_out_i16(data, base).to_i32()
+    assert nc < 0
+    let x_min = tt_out_i16(data, base + 2).to_i32()
+    let y_min = tt_out_i16(data, base + 4).to_i32()
+    let x_max = tt_out_i16(data, base + 6).to_i32()
+    let y_max = tt_out_i16(data, base + 8).to_i32()
+    let gids: Vec<u16> = Vec.new()
+    let xs: Vec<i32> = Vec.new()
+    let ys: Vec<i32> = Vec.new()
+    let flags_out: Vec<u16> = Vec.new()
+    let mut_pos = base + 10
+    let more: bool = true
+    let have_instr: bool = false
+    while more {
+        let f = tt_out_u16(data, mut_pos)
+        let cg = tt_out_u16(data, mut_pos + 2)
+        mut_pos += 4
+        let xy = f & 0x0002 != 0
+        let words = f & 0x0001 != 0
+        let ax: i32 = 0
+        let ay: i32 = 0
+        if words {
+            if xy {
+                ax = tt_out_i16(data, mut_pos).to_i32()
+                ay = tt_out_i16(data, mut_pos + 2).to_i32()
+            } else {
+                ax = tt_out_u16(data, mut_pos).to_i32()
+                ay = tt_out_u16(data, mut_pos + 2).to_i32()
+            }
+            mut_pos += 4
+        } else {
+            if xy {
+                ax = tt_out_u8(data, mut_pos).to_i8().to_i32()
+                ay = tt_out_u8(data, mut_pos + 1).to_i8().to_i32()
+            } else {
+                ax = tt_out_u8(data, mut_pos).to_i32()
+                ay = tt_out_u8(data, mut_pos + 1).to_i32()
+            }
+            mut_pos += 2
+        }
+        if f & 0x0008 != 0 {
+            mut_pos += 2
+        } else if f & 0x0040 != 0 {
+            mut_pos += 4
+        } else if f & 0x0080 != 0 {
+            mut_pos += 8
+        }
+        gids.push(cg)
+        xs.push(ax)
+        ys.push(ay)
+        flags_out.push(f)
+        if f & 0x0100 != 0 {
+            have_instr = true
+        }
+        if f & 0x0020 == 0 {
+            more = false
+        }
+    }
+    let instr_len: u64 = if have_instr {
+        tt_out_u16(data, mut_pos).to_u64()
+    } else {
+        0
+    }
+    OutComp {
+        x_min: x_min,
+        y_min: y_min,
+        x_max: x_max,
+        y_max: y_max,
+        gids: gids,
+        xs: xs,
+        ys: ys,
+        flags: flags_out,
+        instr_len: instr_len,
+    }
+}
+
+priv fn tt_assert_removed(recs: Vec<OutRec>) {
+    assert !tt_has(recs, T_FVAR)
+    assert !tt_has(recs, T_GVAR)
+    assert !tt_has(recs, T_HVAR)
+    assert !tt_has(recs, T_AVAR)
+    assert !tt_has(recs, T_STAT)
+    assert !tt_has(recs, T_MVAR)
+    assert !tt_has(recs, T_CVAR)
+}
+
+priv fn tt_assert_drop_hinting(recs: Vec<OutRec>) {
+    assert !tt_has(recs, T_FPGM)
+    assert !tt_has(recs, T_PREP)
+    assert !tt_has(recs, T_CVT)
+    assert !tt_has(recs, T_HDMX)
+    assert !tt_has(recs, T_LTSH)
+    assert !tt_has(recs, T_VDMX)
+    assert tt_has(recs, T_GASP)
+}
+
+priv fn tt_assert_variable_instanced(data: [u8], recs: Vec<OutRec>, with_hvar: bool) {
+    tt_assert_removed(recs)
+    let a = tt_out_simple(data, recs, 1)
+    assert a.x_min == -6 && a.y_min == -4 && a.x_max == 234 && a.y_max == 156
+    assert a.xs.len() == 7 && a.ys.len() == 7
+    assert a.xs[0] == 70 && a.ys[0] == 16
+    assert a.xs[1] == 130 && a.ys[1] == 86
+    assert a.xs[2] == 190 && a.ys[2] == 156
+    assert a.xs[3] == 14 && a.ys[3] == -4
+    assert a.xs[4] == -6 && a.ys[4] == -4
+    assert a.xs[5] == 234 && a.ys[5] == -4
+    assert a.xs[6] == 134 && a.ys[6] == -4
+    assert a.end_pts[0] == 2 && a.end_pts[1] == 6
+
+    let b = tt_out_simple(data, recs, 2)
+    assert b.x_min == 0 && b.y_min == 0 && b.x_max == 100 && b.y_max == 100
+    assert b.xs[0] == 0 && b.ys[0] == 0
+
+    let c = tt_out_comp(data, recs, 3)
+    assert c.x_min == 12 && c.y_min == -2 && c.x_max == 404 && c.y_max == 158
+    assert c.gids.len() == 2
+    assert c.gids[0] == 1 && c.xs[0] == 18 && c.ys[0] == 2
+    assert c.gids[1] == 2 && c.xs[1] == 304 && c.ys[1] == 14
+
+    let ma = tt_out_metric(data, recs, 1)
+    let mb = tt_out_metric(data, recs, 2)
+    let mc = tt_out_metric(data, recs, 3)
+    let ms = tt_out_metric(data, recs, 4)
+    let m0 = tt_out_metric(data, recs, 0)
+    assert m0.adv == 500 && m0.lsb == 50
+    if with_hvar {
+        assert ma.adv == 450 && ma.lsb == 26
+        assert mb.adv == 450 && mb.lsb == 30
+        assert mc.adv == 520 && mc.lsb == 33
+    } else {
+        assert ma.adv == 402 && ma.lsb == 26
+        assert mb.adv == 450 && mb.lsb == 30
+        assert mc.adv == 521 && mc.lsb == 33
+    }
+    assert ms.adv == 500 && ms.lsb == 0
+
+    let head = tt_get(recs, T_HEAD)
+    assert tt_out_i16(data, head.off + 50) == 1
+    assert tt_out_i16(data, head.off + 36) == -6
+    assert tt_out_i16(data, head.off + 38) == -4
+    assert tt_out_i16(data, head.off + 40) == 450
+    assert tt_out_i16(data, head.off + 42) == 700
+    let hhea = tt_get(recs, T_HHEA)
+    if with_hvar {
+        assert tt_out_u16(data, hhea.off + 10) == 520
+    } else {
+        assert tt_out_u16(data, hhea.off + 10) == 521
+    }
+    assert tt_out_i16(data, hhea.off + 12) == 0
+    assert tt_out_i16(data, hhea.off + 14) == 50
+    assert tt_out_i16(data, hhea.off + 16) == 450
+    assert tt_out_u16(data, hhea.off + 34) == 7
+
+    let maxp = tt_get(recs, T_MAXP)
+    assert tt_out_u16(data, maxp.off + 4) == 7
+    assert tt_out_u16(data, maxp.off + 6) == 7
+    assert tt_out_u16(data, maxp.off + 8) == 2
+    assert tt_out_u16(data, maxp.off + 10) == 11
+    assert tt_out_u16(data, maxp.off + 12) == 3
+    assert tt_out_u16(data, maxp.off + 28) == 2
+    assert tt_out_u16(data, maxp.off + 30) == 1
+}
+
+test "synthetic variable instancer at non-default with HVAR and avar" {
+    let var_font = tt_make_variable_font(true, false, false)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_variable_instanced(out, recs, true)
+    tt_assert_drop_hinting(recs)
+    let maxp = tt_get(recs, T_MAXP)
+    assert tt_out_u16(out, maxp.off + 14) == 1
+    assert tt_out_u16(out, maxp.off + 16) == 0
+    assert tt_out_u16(out, maxp.off + 18) == 0
+    assert tt_out_u16(out, maxp.off + 20) == 0
+    assert tt_out_u16(out, maxp.off + 22) == 0
+    assert tt_out_u16(out, maxp.off + 24) == 0
+    assert tt_out_u16(out, maxp.off + 26) == 0
+    let gasp = tt_get(recs, T_GASP)
+    assert gasp.len == 8
+    assert tt_out_u16(out, gasp.off) == 1
+    assert tt_out_u16(out, gasp.off + 2) == 1
+    assert tt_out_u16(out, gasp.off + 4) == 0xFFFF
+    assert tt_out_u16(out, gasp.off + 6) == 0x000A
+    let a = tt_out_simple(out, recs, 1)
+    assert a.instr_len == 0
+    let c = tt_out_comp(out, recs, 3)
+    assert c.instr_len == 0
+    assert c.flags[1] & 0x0100 == 0
+
+    let name = tt_get(recs, T_NAME)
+    let name_base = std.bytes.of_str("NAME-BASE-FONT")
+    assert name.len == name_base.len()
+    for i in 0..name_base.len() {
+        assert out[name.off + i] == name_base[i]
+    }
+    let os2 = tt_get(recs, T_OS2)
+    assert tt_out_u16(out, os2.off + 4) == 600
+    assert tt_out_u16(out, os2.off + 62) == 0x0021
+    assert tt_out_u8(out, os2.off + 58) == 'B'
+    assert tt_out_u8(out, os2.off + 59) == 'A'
+    assert tt_out_u8(out, os2.off + 60) == 'S'
+    assert tt_out_u8(out, os2.off + 61) == 'E'
+    let head = tt_get(recs, T_HEAD)
+    assert tt_out_u16(out, head.off + 44) == 1
+}
+
+test "synthetic variable instancer default keeps hinting and removes variations" {
+    let var_font = tt_make_variable_font(true, false, false)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 400.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_removed(recs)
+    assert tt_has(recs, T_FPGM)
+    assert tt_has(recs, T_PREP)
+    assert tt_has(recs, T_CVT)
+    assert tt_has(recs, T_HDMX)
+    assert tt_has(recs, T_LTSH)
+    assert tt_has(recs, T_VDMX)
+    let gasp = tt_get(recs, T_GASP)
+    assert gasp.len == 12
+    let maxp = tt_get(recs, T_MAXP)
+    assert tt_out_u16(out, maxp.off + 14) == 2
+    assert tt_out_u16(out, maxp.off + 16) == 5
+    assert tt_out_u16(out, maxp.off + 18) == 6
+    assert tt_out_u16(out, maxp.off + 20) == 7
+    assert tt_out_u16(out, maxp.off + 22) == 8
+    assert tt_out_u16(out, maxp.off + 24) == 9
+    assert tt_out_u16(out, maxp.off + 26) == 10
+    let a = tt_out_simple(out, recs, 1)
+    assert a.x_min == -20 && a.y_min == 0 && a.x_max == 200 && a.y_max == 100
+    assert a.xs[0] == 50 && a.ys[0] == 0
+    assert a.xs[4] == -20 && a.ys[4] == 0
+    assert a.instr_len == 2
+    let c = tt_out_comp(out, recs, 3)
+    assert c.gids.len() == 2 && c.xs[0] == 10 && c.ys[0] == 5
+    assert c.xs[1] == 300 && c.ys[1] == 8
+    assert c.instr_len == 2
+    assert c.flags[1] & 0x0100 != 0
+    let ma = tt_out_metric(out, recs, 1)
+    let mc = tt_out_metric(out, recs, 3)
+    assert ma.adv == 400 && ma.lsb == 20
+    assert mc.adv == 500 && mc.lsb == 10
+}
+
+test "synthetic variable instancer phantom metric fallback without HVAR" {
+    let var_font = tt_make_variable_font(false, false, false)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_variable_instanced(out, recs, false)
+}
+
+test "synthetic cvar keeps hinting while dropping variation tables" {
+    let var_font = tt_make_variable_font(true, true, false)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_removed(recs)
+    assert tt_has(recs, T_FPGM)
+    assert tt_has(recs, T_PREP)
+    assert tt_has(recs, T_CVT)
+    assert tt_has(recs, T_HDMX)
+    assert tt_has(recs, T_LTSH)
+    assert tt_has(recs, T_VDMX)
+    let gasp = tt_get(recs, T_GASP)
+    assert gasp.len == 12
+    let maxp = tt_get(recs, T_MAXP)
+    assert tt_out_u16(out, maxp.off + 14) == 2
+    let a = tt_out_simple(out, recs, 1)
+    assert a.instr_len == 2
+    let c = tt_out_comp(out, recs, 3)
+    assert c.instr_len == 2
+}
+
+test "synthetic graft replaces shared glyphs and remaps composites" {
+    let base = tt_make_base_font()
+    let var_font = tt_make_variable_font(true, false, false)
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "graft", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_removed(recs)
+    tt_assert_drop_hinting(recs)
+    let maxp = tt_get(recs, T_MAXP)
+    assert tt_out_u16(out, maxp.off + 4) == 7
+    assert tt_out_u16(out, maxp.off + 6) == 7
+    assert tt_out_u16(out, maxp.off + 8) == 2
+    assert tt_out_u16(out, maxp.off + 10) == 11
+    assert tt_out_u16(out, maxp.off + 12) == 3
+    assert tt_out_u16(out, maxp.off + 14) == 1
+    assert tt_out_u16(out, maxp.off + 16) == 0
+    assert tt_out_u16(out, maxp.off + 18) == 0
+    assert tt_out_u16(out, maxp.off + 20) == 0
+    assert tt_out_u16(out, maxp.off + 22) == 0
+    assert tt_out_u16(out, maxp.off + 24) == 0
+    assert tt_out_u16(out, maxp.off + 26) == 0
+    assert tt_out_u16(out, maxp.off + 28) == 2
+    assert tt_out_u16(out, maxp.off + 30) == 1
+    let gasp = tt_get(recs, T_GASP)
+    assert gasp.len == 8
+    assert tt_out_u16(out, gasp.off + 4) == 0xFFFF
+    assert tt_out_u16(out, gasp.off + 6) == 0x000A
+
+    let head = tt_get(recs, T_HEAD)
+    assert tt_out_i16(out, head.off + 50) == 1
+    assert tt_out_i16(out, head.off + 36) == -6
+    assert tt_out_i16(out, head.off + 38) == -4
+    assert tt_out_i16(out, head.off + 40) == 450
+    assert tt_out_i16(out, head.off + 42) == 700
+    assert tt_out_u16(out, head.off + 44) == 1
+    let hhea = tt_get(recs, T_HHEA)
+    assert tt_out_u16(out, hhea.off + 10) == 600
+    assert tt_out_i16(out, hhea.off + 12) == 0
+    assert tt_out_i16(out, hhea.off + 14) == 50
+    assert tt_out_i16(out, hhea.off + 16) == 450
+    assert tt_out_u16(out, hhea.off + 34) == 7
+
+    // gid0 .notdef base, instructions stripped
+    let g0 = tt_out_simple(out, recs, 0)
+    assert g0.instr_len == 0
+    assert g0.x_min == 50 && g0.x_max == 450
+    // gid1 icon.extra preserved from base
+    let g1 = tt_out_simple(out, recs, 1)
+    assert g1.instr_len == 0
+    assert g1.x_min == 100 && g1.x_max == 300
+    assert g1.xs[0] == 100 && g1.ys[1] == 300
+    let m1 = tt_out_metric(out, recs, 1)
+    assert m1.adv == 600 && m1.lsb == 40
+
+    // gid2 B replaced by donor B
+    let g2 = tt_out_simple(out, recs, 2)
+    assert g2.x_min == 0 && g2.x_max == 100
+    assert g2.xs[0] == 0 && g2.xs[1] == 100
+    let m2 = tt_out_metric(out, recs, 2)
+    assert m2.adv == 450 && m2.lsb == 30
+
+    // gid3 icon.heart replaced by donor composite, component GIDs remapped
+    let g3 = tt_out_comp(out, recs, 3)
+    assert g3.instr_len == 0
+    assert g3.x_min == 12 && g3.y_min == -2 && g3.x_max == 404 && g3.y_max == 158
+    assert g3.gids.len() == 2
+    assert g3.gids[0] == 4 && g3.xs[0] == 18 && g3.ys[0] == 2
+    assert g3.gids[1] == 2 && g3.xs[1] == 304 && g3.ys[1] == 14
+    assert g3.flags[1] & 0x0100 == 0
+    let m3 = tt_out_metric(out, recs, 3)
+    assert m3.adv == 520 && m3.lsb == 33
+
+    // gid4 A replaced by donor A
+    let g4 = tt_out_simple(out, recs, 4)
+    assert g4.x_min == -6 && g4.x_max == 234
+    assert g4.xs[0] == 70 && g4.ys[0] == 16
+    let m4 = tt_out_metric(out, recs, 4)
+    assert m4.adv == 450 && m4.lsb == 26
+
+    // gid5 space replaced by donor empty glyph
+    let loca = tt_out_loca(out, recs)
+    assert loca[5] == loca[6]
+    let m5 = tt_out_metric(out, recs, 5)
+    assert m5.adv == 500 && m5.lsb == 0
+
+    // gid6 icon.chain skipped because donor component icon.missing is absent in base
+    let g6 = tt_out_simple(out, recs, 6)
+    assert g6.instr_len == 0
+    assert g6.x_min == 10 && g6.x_max == 40 && g6.y_min == 10 && g6.y_max == 40
+    let m6 = tt_out_metric(out, recs, 6)
+    assert m6.adv == 250 && m6.lsb == 7
+
+    // base name and OS/2 kept
+    let name = tt_get(recs, T_NAME)
+    let name_base = std.bytes.of_str("NAME-BASE-FONT")
+    assert name.len == name_base.len()
+    for i in 0..name_base.len() {
+        assert out[name.off + i] == name_base[i]
+    }
+    let os2 = tt_get(recs, T_OS2)
+    assert tt_out_u16(out, os2.off + 4) == 600
+    assert tt_out_u16(out, os2.off + 62) == 0x0021
+    assert tt_out_u8(out, os2.off + 58) == 'B'
+}
+
+test "unknown grafting method fails" {
+    let base: Vec<u8> = b"abc"
+    let var_font: Vec<u8> = b"def"
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let failed = try {
+        let _ = fontlab.ttf.at_weight(base, var_font, "bogus", axes, 400.0)?
+        false
+    } catch {
+        fontlab.ttf.TtfError { .. } => true
+    }
+    assert failed
+}
+
+
+test "synthetic axes vector and wght override with non-default opsz" {
+    let var_font = tt_make_variable_font(true, false, false)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = Vec.new()
+    axes.push(fontlab.ttf.AxisCoord { tag: "opsz", value: 20.0 })
+    axes.push(fontlab.ttf.AxisCoord { tag: "wght", value: 100.0 })
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 400.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    tt_assert_removed(recs)
+    tt_assert_drop_hinting(recs)
+    let a = tt_out_simple(out, recs, 1)
+    assert a.x_min == -20 && a.x_max == 200 && a.xs[0] == 50
+    let ma = tt_out_metric(out, recs, 1)
+    let mc = tt_out_metric(out, recs, 3)
+    assert ma.adv == 400 && ma.lsb == 20
+    assert mc.adv == 500 && mc.lsb == 10
+}
+
+test "synthetic HVAR lsb mapping overrides phantom sidebearings" {
+    let var_font = tt_make_variable_font(true, false, true)
+    let base = tt_make_base_font()
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, var_font, "instance", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let recs = tt_parse_out(out)
+    let ma = tt_out_metric(out, recs, 1)
+    let mb = tt_out_metric(out, recs, 2)
+    let mc = tt_out_metric(out, recs, 3)
+    assert ma.adv == 450 && ma.lsb == 70
+    assert mb.adv == 450 && mb.lsb == 30
+    assert mc.adv == 520 && mc.lsb == 30
+}

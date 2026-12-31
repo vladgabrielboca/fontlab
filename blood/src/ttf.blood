@@ -9,11 +9,2917 @@ pub struct AxisCoord {
     pub value: f64
 }
 
+const TAG_FVAR: u32 = 0x66766172
+const TAG_AVAR: u32 = 0x61766172
+const TAG_GVAR: u32 = 0x67766172
+const TAG_GLYF: u32 = 0x676c7966
+const TAG_LOCA: u32 = 0x6c6f6361
+const TAG_HEAD: u32 = 0x68656164
+const TAG_HHEA: u32 = 0x68686561
+const TAG_MAXP: u32 = 0x6d617870
+const TAG_HMTX: u32 = 0x686d7478
+const TAG_HVAR: u32 = 0x48564152
+const TAG_VVAR: u32 = 0x56564152
+const TAG_MVAR: u32 = 0x4d564152
+const TAG_POST: u32 = 0x706f7374
+const TAG_NAME: u32 = 0x6e616d65
+const TAG_OS2: u32 = 0x4f532f32
+const TAG_STAT: u32 = 0x53544154
+const TAG_FPGM: u32 = 0x6670676d
+const TAG_PREP: u32 = 0x70726570
+const TAG_CVT: u32 = 0x63767420
+const TAG_CVAR: u32 = 0x63766172
+const TAG_HDMX: u32 = 0x68646d78
+const TAG_LTSH: u32 = 0x4c545348
+const TAG_VDMX: u32 = 0x56444d58
+const TAG_GASP: u32 = 0x67617370
+const TAG_WGHT: u32 = 0x77676874
+
+const MAC_NAMES: [str; 258] = [
+    ".notdef",
+    ".null",
+    "nonmarkingreturn",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "Adieresis",
+    "Aring",
+    "Ccedilla",
+    "Eacute",
+    "Ntilde",
+    "Odieresis",
+    "Udieresis",
+    "aacute",
+    "agrave",
+    "acircumflex",
+    "adieresis",
+    "atilde",
+    "aring",
+    "ccedilla",
+    "eacute",
+    "egrave",
+    "ecircumflex",
+    "edieresis",
+    "iacute",
+    "igrave",
+    "icircumflex",
+    "idieresis",
+    "ntilde",
+    "oacute",
+    "ograve",
+    "ocircumflex",
+    "odieresis",
+    "otilde",
+    "uacute",
+    "ugrave",
+    "ucircumflex",
+    "udieresis",
+    "dagger",
+    "degree",
+    "cent",
+    "sterling",
+    "section",
+    "bullet",
+    "paragraph",
+    "germandbls",
+    "registered",
+    "copyright",
+    "trademark",
+    "acute",
+    "dieresis",
+    "notequal",
+    "AE",
+    "Oslash",
+    "infinity",
+    "plusminus",
+    "lessequal",
+    "greaterequal",
+    "yen",
+    "mu",
+    "partialdiff",
+    "summation",
+    "product",
+    "pi",
+    "integral",
+    "ordfeminine",
+    "ordmasculine",
+    "Omega",
+    "ae",
+    "oslash",
+    "questiondown",
+    "exclamdown",
+    "logicalnot",
+    "radical",
+    "florin",
+    "approxequal",
+    "Delta",
+    "guillemotleft",
+    "guillemotright",
+    "ellipsis",
+    "nonbreakingspace",
+    "Agrave",
+    "Atilde",
+    "Otilde",
+    "OE",
+    "oe",
+    "endash",
+    "emdash",
+    "quotedblleft",
+    "quotedblright",
+    "quoteleft",
+    "quoteright",
+    "divide",
+    "lozenge",
+    "ydieresis",
+    "Ydieresis",
+    "fraction",
+    "currency",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "daggerdbl",
+    "periodcentered",
+    "quotesinglbase",
+    "quotedblbase",
+    "perthousand",
+    "Acircumflex",
+    "Ecircumflex",
+    "Aacute",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Oacute",
+    "Ocircumflex",
+    "apple",
+    "Ograve",
+    "Uacute",
+    "Ucircumflex",
+    "Ugrave",
+    "dotlessi",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "Lslash",
+    "lslash",
+    "Scaron",
+    "scaron",
+    "Zcaron",
+    "zcaron",
+    "brokenbar",
+    "Eth",
+    "eth",
+    "Yacute",
+    "yacute",
+    "Thorn",
+    "thorn",
+    "minus",
+    "multiply",
+    "onesuperior",
+    "twosuperior",
+    "threesuperior",
+    "onehalf",
+    "onequarter",
+    "threequarters",
+    "franc",
+    "Gbreve",
+    "gbreve",
+    "Idotaccent",
+    "Scedilla",
+    "scedilla",
+    "Cacute",
+    "cacute",
+    "Ccaron",
+    "ccaron",
+    "dcroat",
+]
+
+priv fn tag_from_str(s: str) -> u32 {
+    let a: u32 = if s.len() > 0 { s.byte(0).to_u32() } else { 32 }
+    let b: u32 = if s.len() > 1 { s.byte(1).to_u32() } else { 32 }
+    let c: u32 = if s.len() > 2 { s.byte(2).to_u32() } else { 32 }
+    let d: u32 = if s.len() > 3 { s.byte(3).to_u32() } else { 32 }
+    (a << 24) | (b << 16) | (c << 8) | d
+}
+
+priv fn need(data: [u8], at: u64, n: u64) fails { TtfError } {
+    if at > data.len() || n > data.len() - at {
+        fail TtfError { message: "truncated font data" }
+    }
+}
+
+priv fn need_to(data: [u8], at: u64, n: u64, limit: u64) fails { TtfError } {
+    if at > limit || n > limit - at || at > data.len() || n > data.len() - at {
+        fail TtfError { message: "truncated variable data" }
+    }
+}
+
+priv fn read_u8(data: [u8], at: u64) -> u8 fails { TtfError } {
+    need(data, at, 1)?
+    data[at]
+}
+
+priv fn read_u8_to(data: [u8], at: u64, limit: u64) -> u8 fails { TtfError } {
+    need_to(data, at, 1, limit)?
+    data[at]
+}
+
+priv fn read_u16(data: [u8], at: u64) -> u16 fails { TtfError } {
+    need(data, at, 2)?
+    let b0 = data[at].to_u16()
+    let b1 = data[at + 1].to_u16()
+    (b0 << 8) | b1
+}
+
+priv fn read_i16(data: [u8], at: u64) -> i16 fails { TtfError } {
+    read_u16(data, at)?.to_i16()
+}
+
+priv fn read_i8(data: [u8], at: u64) -> i8 fails { TtfError } {
+    read_u8(data, at)?.to_i8()
+}
+
+priv fn read_u32(data: [u8], at: u64) -> u32 fails { TtfError } {
+    need(data, at, 4)?
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_i32(data: [u8], at: u64) -> i32 fails { TtfError } {
+    read_u32(data, at)?.to_i32()
+}
+
+priv fn ot_round(x: f64) -> i32 {
+    (x + 0.5).floor().to_i32()
+}
+
+priv fn fixed_to_f64(raw: i32) -> f64 {
+    raw.to_f64() / 65536.0
+}
+
+priv fn f2dot14_to_f64(raw: i16) -> f64 {
+    raw.to_f64() / 16384.0
+}
+
+@derive(Copy)
+priv struct TableRec {
+    tag: u32
+    checksum: u32
+    offset: u64
+    length: u64
+}
+
+priv struct FontFile {
+    version: u32
+    tables: Vec<TableRec>
+}
+
+priv fn parse_sfnt(data: [u8]) -> FontFile fails { TtfError } {
+    need(data, 0, 12)?
+    let version = read_u32(data, 0)?
+    let num_tables = read_u16(data, 4)?.to_u64()
+    if num_tables == 0 {
+        fail TtfError { message: "font has no tables" }
+    }
+    if num_tables > (data.len() - 12) / 16 {
+        fail TtfError { message: "invalid table count" }
+    }
+    let tables: Vec<TableRec> = Vec.with_capacity(num_tables)
+    for i in 0..num_tables {
+        let rec_at = 12 + i * 16
+        let tag = read_u32(data, rec_at)?
+        let checksum = read_u32(data, rec_at + 4)?
+        let offset = read_u32(data, rec_at + 8)?.to_u64()
+        let length = read_u32(data, rec_at + 12)?.to_u64()
+        need(data, offset, length)?
+        tables.push(TableRec {
+            tag: tag,
+            checksum: checksum,
+            offset: offset,
+            length: length,
+        })
+    }
+    FontFile { version: version, tables: tables }
+}
+
+priv fn find_table(font: FontFile, tag: u32) -> Option<TableRec> {
+    for i in 0..font.tables.len() {
+        if font.tables[i].tag == tag {
+            return .Some(font.tables[i])
+        }
+    }
+    .None
+}
+
+priv fn copy_range(data: [u8], off: u64, len: u64) -> Vec<u8> fails { TtfError } {
+    need(data, off, len)?
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(data[off..off + len])
+    out.into_vec()
+}
+
+priv struct OutTable {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv fn clone_tables(src: [u8], font: FontFile) -> Vec<OutTable> fails { TtfError } {
+    let out: Vec<OutTable> = Vec.with_capacity(font.tables.len())
+    for i in 0..font.tables.len() {
+        let t = font.tables[i]
+        let bytes = copy_range(src, t.offset, t.length)?
+        out.push(OutTable { tag: t.tag, data: bytes })
+    }
+    out
+}
+
+priv fn find_out(tables: Vec<OutTable>, tag: u32) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].tag == tag {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn set_out(mut tables: Vec<OutTable>, tag: u32, move data: Vec<u8>) {
+    if find_out(tables, tag) is .Some(i) {
+        tables[i].data = data
+    } else {
+        tables.push(OutTable { tag: tag, data: data })
+    }
+}
+
+priv fn remove_out(mut tables: Vec<OutTable>, tag: u32) {
+    if find_out(tables, tag) is .Some(i) {
+        let _ = tables.try_remove(i)
+    }
+}
+
+@overflow(wrap)
+priv fn checksum_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn checksum_sub(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn sfnt_checksum(data: [u8], zero_head_adjust: bool) -> u32 {
+    let sum: u32 = 0
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        if zero_head_adjust && i == 8 {
+            i += 4
+            continue
+        }
+        let b0 = data[i].to_u32()
+        let b1: u32 = if i + 1 < n { data[i + 1].to_u32() } else { 0 }
+        let b2: u32 = if i + 2 < n { data[i + 2].to_u32() } else { 0 }
+        let b3: u32 = if i + 3 < n { data[i + 3].to_u32() } else { 0 }
+        let w = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum = sum + w
+        i += 4
+    }
+    sum
+}
+
+@derive(Copy)
+priv struct TableMeta {
+    tag: u32
+    checksum: u32
+    offset: u64
+    length: u64
+}
+
+priv fn write_sfnt(version: u32, mut tables: Vec<OutTable>) -> Vec<u8> fails { TtfError } {
+    let num_tables = tables.len()
+    if num_tables > 65535 {
+        fail TtfError { message: "too many tables" }
+    }
+    tables.sort_by { a, b => a.tag.cmp(b.tag) }
+    if find_out(tables, TAG_HEAD) is .Some(hi) {
+        if tables[hi].data.len() >= 12 {
+            tables[hi].data.put_u32_be(8, 0)
+        }
+    }
+    let header_size = 12 + num_tables * 16
+    let metas: Vec<TableMeta> = Vec.with_capacity(num_tables)
+    let total_size = header_size
+    for i in 0..num_tables {
+        let tag = tables[i].tag
+        let data = tables[i].data
+        let len = data.len()
+        let cs = sfnt_checksum(data, tag == TAG_HEAD)
+        metas.push(TableMeta {
+            tag: tag,
+            checksum: cs,
+            offset: total_size,
+            length: len,
+        })
+        let padded = (len + 3) / 4 * 4
+        total_size += padded
+    }
+    let max_pow: u64 = 1
+    let entry_selector: u64 = 0
+    while max_pow * 2 <= num_tables {
+        max_pow *= 2
+        entry_selector += 1
+    }
+    let search_range = max_pow * 16
+    let range_shift = num_tables * 16 - search_range
+    let out: Vec<u8> = Vec.with_capacity(total_size)
+    out.push_u32_be(version)
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(search_range.to_u16())
+    out.push_u16_be(entry_selector.to_u16())
+    out.push_u16_be(range_shift.to_u16())
+    for i in 0..num_tables {
+        let m = metas[i]
+        out.push_u32_be(m.tag)
+        out.push_u32_be(m.checksum)
+        out.push_u32_be(m.offset.to_u32())
+        out.push_u32_be(m.length.to_u32())
+    }
+    for i in 0..num_tables {
+        let data = tables[i].data
+        out.push_bytes(data)
+        let rem = data.len() % 4
+        if rem != 0 {
+            let pad = 4 - rem
+            for _ in 0..pad {
+                out.push_byte(0)
+            }
+        }
+    }
+    if find_out(tables, TAG_HEAD) is .Some(_) {
+        for i in 0..num_tables {
+            if metas[i].tag == TAG_HEAD {
+                let total = sfnt_checksum(out, false)
+                let adj = checksum_sub(0xB1B0AFBA, total)
+                out.put_u32_be(metas[i].offset + 8, adj)
+                break
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct AxisDef {
+    tag: u32
+    min_value: f64
+    def_value: f64
+    max_value: f64
+}
+
+priv fn parse_fvar(data: [u8], table: TableRec) -> Vec<AxisDef> fails { TtfError } {
+    let off = table.offset
+    need(data, off, 16)?
+    let axes_offset = read_u16(data, off + 4)?.to_u64()
+    let axis_count = read_u16(data, off + 8)?.to_u64()
+    let axis_size = read_u16(data, off + 10)?.to_u64()
+    if axis_size < 20 {
+        fail TtfError { message: "invalid fvar axis size" }
+    }
+    let axes: Vec<AxisDef> = Vec.with_capacity(axis_count)
+    for i in 0..axis_count {
+        let p = off + axes_offset + i * axis_size
+        need(data, p, 20)?
+        let tag = read_u32(data, p)?
+        let minv = fixed_to_f64(read_i32(data, p + 4)?)
+        let defv = fixed_to_f64(read_i32(data, p + 8)?)
+        let maxv = fixed_to_f64(read_i32(data, p + 12)?)
+        axes.push(AxisDef {
+            tag: tag,
+            min_value: minv,
+            def_value: defv,
+            max_value: maxv,
+        })
+    }
+    axes
+}
+
+@derive(Copy)
+priv struct AvarPair {
+    from_value: f64
+    to_value: f64
+}
+
+priv fn parse_avar(data: [u8], table: TableRec) -> Vec<Vec<AvarPair>> fails { TtfError } {
+    let off = table.offset
+    let maps: Vec<Vec<AvarPair>> = Vec.new()
+    if table.length < 8 {
+        return maps
+    }
+    let major = read_u16(data, off)?
+    if major != 1 {
+        return maps
+    }
+    let axis_count = read_u16(data, off + 6)?.to_u64()
+    let pos = off + 8
+    for _ in 0..axis_count {
+        let count = read_u16(data, pos)?.to_u64()
+        let mut_pos = pos + 2
+        let pairs: Vec<AvarPair> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let from_raw = read_i16(data, mut_pos)?
+            let to_raw = read_i16(data, mut_pos + 2)?
+            mut_pos += 4
+            pairs.push(AvarPair {
+                from_value: f2dot14_to_f64(from_raw),
+                to_value: f2dot14_to_f64(to_raw),
+            })
+        }
+        maps.push(pairs)
+        pos = mut_pos
+    }
+    maps
+}
+
+priv fn avar_apply(v: f64, pairs: [AvarPair]) -> f64 {
+    let n = pairs.len()
+    if n == 0 {
+        return v
+    }
+    if v <= pairs[0].from_value {
+        return pairs[0].to_value
+    }
+    if v >= pairs[n - 1].from_value {
+        return pairs[n - 1].to_value
+    }
+    for i in 0..n - 1 {
+        let a = pairs[i]
+        let b = pairs[i + 1]
+        if v >= a.from_value && v <= b.from_value {
+            let denom = b.from_value - a.from_value
+            if denom == 0.0 {
+                return b.to_value
+            }
+            let t = (v - a.from_value) / denom
+            return a.to_value + t * (b.to_value - a.to_value)
+        }
+    }
+    v
+}
+
+priv fn normalize_axis(v: f64, minv: f64, defv: f64, maxv: f64) -> f64 {
+    let n: f64 = if v == defv {
+        0.0
+    } else if v < defv {
+        if defv == minv {
+            0.0
+        } else {
+            (v - defv) / (defv - minv)
+        }
+    } else {
+        if maxv == defv {
+            0.0
+        } else {
+            (v - defv) / (maxv - defv)
+        }
+    }
+    if n < -1.0 {
+        -1.0
+    } else if n > 1.0 {
+        1.0
+    } else {
+        n
+    }
+}
+
+priv fn collect_user_coords(
+    axes_def: [AxisDef],
+    axes: Vec<AxisCoord>,
+    wght: f64,
+) -> Vec<f64> {
+    let requested: Vec<f64> = Vec.with_capacity(axes_def.len())
+    for i in 0..axes_def.len() {
+        let def = axes_def[i]
+        let found: f64 = def.def_value
+        let has: bool = false
+        for j in 0..axes.len() {
+            if tag_from_str(axes[j].tag) == def.tag {
+                found = axes[j].value
+                has = true
+            }
+        }
+        if def.tag == TAG_WGHT {
+            requested.push(wght)
+        } else if has {
+            requested.push(found)
+        } else {
+            requested.push(def.def_value)
+        }
+    }
+    requested
+}
+
+@derive(Copy)
+priv struct Metric {
+    adv: u16
+    lsb: i16
+}
+
+priv fn parse_head_info(data: [u8], table: TableRec) -> (i64, u16) fails { TtfError } {
+    let off = table.offset
+    need(data, off, 54)?
+    let fmt = read_i16(data, off + 50)?.to_i32().to_i64()
+    let upem = read_u16(data, off + 18)?
+    (fmt, upem)
+}
+
+priv fn parse_maxp_num_glyphs(data: [u8], table: TableRec) -> u64 fails { TtfError } {
+    let off = table.offset
+    need(data, off, 6)?
+    read_u16(data, off + 4)?.to_u64()
+}
+
+priv fn parse_hhea_num_hmetrics(data: [u8], table: TableRec) -> u64 fails { TtfError } {
+    let off = table.offset
+    need(data, off, 36)?
+    read_u16(data, off + 34)?.to_u64()
+}
+
+priv fn parse_loca(
+    data: [u8],
+    table: TableRec,
+    num_glyphs: u64,
+    format: i64,
+) -> Vec<u64> fails { TtfError } {
+    let off = table.offset
+    let count = num_glyphs + 1
+    let loca: Vec<u64> = Vec.with_capacity(count)
+    if format == 0 {
+        need(data, off, count * 2)?
+        for i in 0..count {
+            let v = read_u16(data, off + i * 2)?.to_u64() * 2
+            loca.push(v)
+        }
+    } else if format == 1 {
+        need(data, off, count * 4)?
+        for i in 0..count {
+            let v = read_u32(data, off + i * 4)?.to_u64()
+            loca.push(v)
+        }
+    } else {
+        fail TtfError { message: "invalid indexToLocFormat" }
+    }
+    loca
+}
+
+priv fn parse_hmtx(
+    data: [u8],
+    table: TableRec,
+    num_glyphs: u64,
+    num_hmetrics: u64,
+) -> Vec<Metric> fails { TtfError } {
+    if num_hmetrics == 0 || num_hmetrics > num_glyphs {
+        fail TtfError { message: "invalid numberOfHMetrics" }
+    }
+    let off = table.offset
+    let total = num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2
+    need(data, off, total)?
+    let metrics: Vec<Metric> = Vec.with_capacity(num_glyphs)
+    let last_adv = read_u16(data, off + (num_hmetrics - 1) * 4)?
+    for gid in 0..num_glyphs {
+        if gid < num_hmetrics {
+            let adv = read_u16(data, off + gid * 4)?
+            let lsb = read_i16(data, off + gid * 4 + 2)?
+            metrics.push(Metric { adv: adv, lsb: lsb })
+        } else {
+            let lsb_off = off + num_hmetrics * 4 + (gid - num_hmetrics) * 2
+            let lsb = read_i16(data, lsb_off)?
+            metrics.push(Metric { adv: last_adv, lsb: lsb })
+        }
+    }
+    metrics
+}
+
+@derive(Copy)
+priv struct Component {
+    flags: u16
+    glyph_index: u16
+    arg1: i32
+    arg2: i32
+    t0: i16
+    t1: i16
+    t2: i16
+    t3: i16
+    tcount: u8
+}
+
+priv struct Glyph {
+    kind: u8
+    x_min: i32
+    y_min: i32
+    x_max: i32
+    y_max: i32
+    end_pts: Vec<u16>
+    flags: Vec<u8>
+    xs: Vec<i32>
+    ys: Vec<i32>
+    components: Vec<Component>
+    instructions: Vec<u8>
+}
+
+priv fn empty_glyph() -> Glyph {
+    Glyph {
+        kind: 0,
+        x_min: 0,
+        y_min: 0,
+        x_max: 0,
+        y_max: 0,
+        end_pts: [],
+        flags: [],
+        xs: [],
+        ys: [],
+        components: [],
+        instructions: [],
+    }
+}
+
+priv fn decode_glyph(data: [u8], base: u64, end: u64) -> Glyph fails { TtfError } {
+    if base >= end {
+        return empty_glyph()
+    }
+    let nc = read_i16(data, base)?.to_i32()
+    if nc == 0 {
+        return empty_glyph()
+    }
+    let x_min = read_i16(data, base + 2)?.to_i32()
+    let y_min = read_i16(data, base + 4)?.to_i32()
+    let x_max = read_i16(data, base + 6)?.to_i32()
+    let y_max = read_i16(data, base + 8)?.to_i32()
+    if nc > 0 {
+        let ncont = nc.to_u64()
+        let end_pts: Vec<u16> = Vec.with_capacity(ncont)
+        let mut_pos = base + 10
+        for i in 0..ncont {
+            let e = read_u16(data, mut_pos)?
+            mut_pos += 2
+            end_pts.push(e)
+        }
+        if end_pts.len() == 0 {
+            return empty_glyph()
+        }
+        let last_pt = end_pts[end_pts.len() - 1].to_u64()
+        let npoints = last_pt + 1
+        let instr_len = read_u16(data, mut_pos)?.to_u64()
+        mut_pos += 2
+        need(data, mut_pos, instr_len)?
+        let instr = std.bytes.Bytes.with_capacity(instr_len)
+        if instr_len > 0 {
+            instr.push_bytes(data[mut_pos..mut_pos + instr_len])
+        }
+        let instructions = instr.into_vec()
+        mut_pos += instr_len
+        let raw_flags: Vec<u8> = Vec.with_capacity(npoints)
+        while raw_flags.len() < npoints {
+            let raw = read_u8(data, mut_pos)?
+            mut_pos += 1
+            let rep: u64 = if raw & 0x08 != 0 {
+                mut_pos += 1
+                read_u8(data, mut_pos - 1)?.to_u64() + 1
+            } else {
+                1
+            }
+            for _ in 0..rep {
+                if raw_flags.len() < npoints {
+                    raw_flags.push(raw)
+                }
+            }
+        }
+        let xs: Vec<i32> = Vec.with_capacity(npoints)
+        let x_cur: i32 = 0
+        for i in 0..npoints {
+            let f = raw_flags[i]
+            if f & 0x02 != 0 {
+                let d = read_u8(data, mut_pos)?.to_i32()
+                mut_pos += 1
+                if f & 0x10 != 0 {
+                    x_cur += d
+                } else {
+                    x_cur -= d
+                }
+            } else if f & 0x10 == 0 {
+                let d = read_i16(data, mut_pos)?.to_i32()
+                mut_pos += 2
+                x_cur += d
+            }
+            xs.push(x_cur)
+        }
+        let ys: Vec<i32> = Vec.with_capacity(npoints)
+        let y_cur: i32 = 0
+        for i in 0..npoints {
+            let f = raw_flags[i]
+            if f & 0x04 != 0 {
+                let d = read_u8(data, mut_pos)?.to_i32()
+                mut_pos += 1
+                if f & 0x20 != 0 {
+                    y_cur += d
+                } else {
+                    y_cur -= d
+                }
+            } else if f & 0x20 == 0 {
+                let d = read_i16(data, mut_pos)?.to_i32()
+                mut_pos += 2
+                y_cur += d
+            }
+            ys.push(y_cur)
+        }
+        let flags: Vec<u8> = Vec.with_capacity(npoints)
+        for i in 0..npoints {
+            flags.push(raw_flags[i] & 0xC1)
+        }
+        Glyph {
+            kind: 1,
+            x_min: x_min,
+            y_min: y_min,
+            x_max: x_max,
+            y_max: y_max,
+            end_pts: end_pts,
+            flags: flags,
+            xs: xs,
+            ys: ys,
+            components: [],
+            instructions: instructions,
+        }
+    } else {
+        let components: Vec<Component> = Vec.new()
+        let mut_pos = base + 10
+        let have_instr: bool = false
+        let more: bool = true
+        while more {
+            let flags = read_u16(data, mut_pos)?
+            let gid = read_u16(data, mut_pos + 2)?
+            mut_pos += 4
+            let xy = flags & 0x0002 != 0
+            let words = flags & 0x0001 != 0
+            let arg1: i32 = 0
+            let arg2: i32 = 0
+            if words {
+                if xy {
+                    arg1 = read_i16(data, mut_pos)?.to_i32()
+                    arg2 = read_i16(data, mut_pos + 2)?.to_i32()
+                } else {
+                    arg1 = read_u16(data, mut_pos)?.to_i32()
+                    arg2 = read_u16(data, mut_pos + 2)?.to_i32()
+                }
+                mut_pos += 4
+            } else {
+                if xy {
+                    arg1 = read_i8(data, mut_pos)?.to_i32()
+                    arg2 = read_i8(data, mut_pos + 1)?.to_i32()
+                } else {
+                    arg1 = read_u8(data, mut_pos)?.to_i32()
+                    arg2 = read_u8(data, mut_pos + 1)?.to_i32()
+                }
+                mut_pos += 2
+            }
+            let t0: i16 = 0
+            let t1: i16 = 0
+            let t2: i16 = 0
+            let t3: i16 = 0
+            let tcount: u8 = 0
+            if flags & 0x0008 != 0 {
+                t0 = read_i16(data, mut_pos)?
+                t1 = 0
+                t2 = 0
+                t3 = t0
+                tcount = 1
+                mut_pos += 2
+            } else if flags & 0x0040 != 0 {
+                t0 = read_i16(data, mut_pos)?
+                t1 = 0
+                t2 = 0
+                t3 = read_i16(data, mut_pos + 2)?
+                tcount = 2
+                mut_pos += 4
+            } else if flags & 0x0080 != 0 {
+                t0 = read_i16(data, mut_pos)?
+                t1 = read_i16(data, mut_pos + 2)?
+                t2 = read_i16(data, mut_pos + 4)?
+                t3 = read_i16(data, mut_pos + 6)?
+                tcount = 4
+                mut_pos += 8
+            } else {
+                t0 = 0
+                t1 = 0
+                t2 = 0
+                t3 = 0
+                tcount = 0
+            }
+            components.push(Component {
+                flags: flags,
+                glyph_index: gid,
+                arg1: arg1,
+                arg2: arg2,
+                t0: t0,
+                t1: t1,
+                t2: t2,
+                t3: t3,
+                tcount: tcount,
+            })
+            if flags & 0x0100 != 0 {
+                have_instr = true
+            }
+            if flags & 0x0020 == 0 {
+                more = false
+            }
+        }
+        let instructions: Vec<u8> = Vec.new()
+        if have_instr {
+            let instr_len = read_u16(data, mut_pos)?.to_u64()
+            mut_pos += 2
+            need(data, mut_pos, instr_len)?
+            let b = std.bytes.Bytes.with_capacity(instr_len)
+            if instr_len > 0 {
+                b.push_bytes(data[mut_pos..mut_pos + instr_len])
+            }
+            instructions = b.into_vec()
+        }
+        Glyph {
+            kind: 2,
+            x_min: x_min,
+            y_min: y_min,
+            x_max: x_max,
+            y_max: y_max,
+            end_pts: [],
+            flags: [],
+            xs: [],
+            ys: [],
+            components: components,
+            instructions: instructions,
+        }
+    }
+}
+
+priv fn decode_glyphs(data: [u8], glyf_table: TableRec, loca: [u64], num_glyphs: u64) -> Vec<Glyph> fails { TtfError } {
+    let glyphs: Vec<Glyph> = Vec.with_capacity(num_glyphs)
+    let gbase = glyf_table.offset
+    let glen = glyf_table.length
+    for gid in 0..num_glyphs {
+        let start = loca[gid]
+        let end = loca[gid + 1]
+        if start > end || end > glen {
+            fail TtfError { message: "invalid loca offset" }
+        }
+        let g = decode_glyph(data, gbase + start, gbase + end)?
+        glyphs.push(g)
+    }
+    glyphs
+}
+
+@derive(Copy)
+priv struct Bounds {
+    empty: bool
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+}
+
+priv fn bounds_empty() -> Bounds {
+    Bounds {
+        empty: true,
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+    }
+}
+
+priv fn bounds_add_point(mut b: Bounds, x: f64, y: f64) -> Bounds {
+    if b.empty {
+        b.empty = false
+        b.min_x = x
+        b.max_x = x
+        b.min_y = y
+        b.max_y = y
+    } else {
+        if x < b.min_x { b.min_x = x }
+        if x > b.max_x { b.max_x = x }
+        if y < b.min_y { b.min_y = y }
+        if y > b.max_y { b.max_y = y }
+    }
+    b
+}
+
+priv fn bounds_merge(a: Bounds, b: Bounds) -> Bounds {
+    if a.empty { return b }
+    if b.empty { return a }
+    Bounds {
+        empty: false,
+        min_x: if a.min_x < b.min_x { a.min_x } else { b.min_x },
+        min_y: if a.min_y < b.min_y { a.min_y } else { b.min_y },
+        max_x: if a.max_x > b.max_x { a.max_x } else { b.max_x },
+        max_y: if a.max_y > b.max_y { a.max_y } else { b.max_y },
+    }
+}
+
+priv fn glyph_bounds_transformed(
+    gid: u64,
+    glyphs: [Glyph],
+    ma: f64,
+    mb: f64,
+    mc: f64,
+    md: f64,
+    tx: f64,
+    ty: f64,
+    depth: u64,
+) -> Bounds {
+    if gid >= glyphs.len() || depth > 16 {
+        return bounds_empty()
+    }
+    let g = glyphs[gid]
+    if g.kind == 0 {
+        return bounds_empty()
+    }
+    if g.kind == 1 {
+        let b = bounds_empty()
+        for i in 0..g.xs.len() {
+            let x = g.xs[i].to_f64()
+            let y = g.ys[i].to_f64()
+            let px = ma * x + mc * y + tx
+            let py = mb * x + md * y + ty
+            b = bounds_add_point(mut b, px, py)
+        }
+        return b
+    }
+    let total = bounds_empty()
+    for i in 0..g.components.len() {
+        let c = g.components[i]
+        let la: f64 = 1.0
+        let lb: f64 = 0.0
+        let lc: f64 = 0.0
+        let ld: f64 = 1.0
+        if c.tcount == 0 {
+            la = 1.0
+            lb = 0.0
+            lc = 0.0
+            ld = 1.0
+        } else if c.tcount == 1 {
+            la = f2dot14_to_f64(c.t0)
+            lb = 0.0
+            lc = 0.0
+            ld = la
+        } else if c.tcount == 2 {
+            la = f2dot14_to_f64(c.t0)
+            lb = 0.0
+            lc = 0.0
+            ld = f2dot14_to_f64(c.t3)
+        } else {
+            la = f2dot14_to_f64(c.t0)
+            lb = f2dot14_to_f64(c.t1)
+            lc = f2dot14_to_f64(c.t2)
+            ld = f2dot14_to_f64(c.t3)
+        }
+        let dx = c.arg1.to_f64()
+        let dy = c.arg2.to_f64()
+        let ox: f64 = 0.0
+        let oy: f64 = 0.0
+        if c.flags & 0x0002 != 0 {
+            if c.flags & 0x0800 != 0 {
+                ox = la * dx + lc * dy
+                oy = lb * dx + ld * dy
+            } else {
+                ox = dx
+                oy = dy
+            }
+        } else {
+            ox = 0.0
+            oy = 0.0
+        }
+        let na = ma * la + mc * lb
+        let nb = mb * la + md * lb
+        let ncc = ma * lc + mc * ld
+        let nd = mb * lc + md * ld
+        let ntx = ma * ox + mc * oy + tx
+        let nty = mb * ox + md * oy + ty
+        let child = glyph_bounds_transformed(
+            c.glyph_index.to_u64(),
+            glyphs,
+            na,
+            nb,
+            ncc,
+            nd,
+            ntx,
+            nty,
+            depth + 1,
+        )
+        total = bounds_merge(total, child)
+    }
+    total
+}
+
+priv fn update_all_bboxes(mut glyphs: Vec<Glyph>) {
+    let computed: Vec<Bounds> = Vec.with_capacity(glyphs.len())
+    for gid in 0..glyphs.len() {
+        let b = glyph_bounds_transformed(gid, glyphs, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
+        computed.push(b)
+    }
+    for gid in 0..glyphs.len() {
+        if glyphs[gid].kind == 0 {
+            glyphs[gid].x_min = 0
+            glyphs[gid].y_min = 0
+            glyphs[gid].x_max = 0
+            glyphs[gid].y_max = 0
+        } else {
+            let b = computed[gid]
+            if b.empty {
+                glyphs[gid].x_min = 0
+                glyphs[gid].y_min = 0
+                glyphs[gid].x_max = 0
+                glyphs[gid].y_max = 0
+            } else {
+                let xmin = ot_round(b.min_x)
+                let ymin = ot_round(b.min_y)
+                let xmax = ot_round(b.max_x)
+                let ymax = ot_round(b.max_y)
+                glyphs[gid].x_min = xmin
+                glyphs[gid].y_min = ymin
+                glyphs[gid].x_max = xmax
+                glyphs[gid].y_max = ymax
+            }
+        }
+    }
+}
+
+priv fn encode_simple_glyph(mut out: Vec<u8>, g: Glyph) fails { TtfError } {
+    let npoints = g.xs.len()
+    let ncont = g.end_pts.len()
+    out.push_u16_be(ncont.to_i16().to_u16())
+    out.push_u16_be(g.x_min.to_i16().to_u16())
+    out.push_u16_be(g.y_min.to_i16().to_u16())
+    out.push_u16_be(g.x_max.to_i16().to_u16())
+    out.push_u16_be(g.y_max.to_i16().to_u16())
+    for i in 0..ncont {
+        out.push_u16_be(g.end_pts[i])
+    }
+    if g.instructions.len() > 65535 {
+        fail TtfError { message: "glyph instructions too long" }
+    }
+    out.push_u16_be(g.instructions.len().to_u16())
+    out.push_bytes(g.instructions)
+    let flags_out: Vec<u8> = Vec.with_capacity(npoints)
+    let xs_out: Vec<u8> = Vec.new()
+    let ys_out: Vec<u8> = Vec.new()
+    let prev_x: i32 = 0
+    let prev_y: i32 = 0
+    for i in 0..npoints {
+        let x = g.xs[i]
+        let y = g.ys[i]
+        let dx = x - prev_x
+        let dy = y - prev_y
+        prev_x = x
+        prev_y = y
+        let flag = g.flags[i] & 0xC1
+        if dx == 0 {
+            flag |= 0x10
+        } else if dx >= -255 && dx <= 255 {
+            flag |= 0x02
+            if dx > 0 {
+                flag |= 0x10
+                xs_out.push_byte(dx.to_u8())
+            } else {
+                xs_out.push_byte((-dx).to_u8())
+            }
+        } else {
+            if dx < -32768 || dx > 32767 {
+                fail TtfError { message: "glyph x delta out of range" }
+            }
+            xs_out.push_u16_be(dx.to_i16().to_u16())
+        }
+        if dy == 0 {
+            flag |= 0x20
+        } else if dy >= -255 && dy <= 255 {
+            flag |= 0x04
+            if dy > 0 {
+                flag |= 0x20
+                ys_out.push_byte(dy.to_u8())
+            } else {
+                ys_out.push_byte((-dy).to_u8())
+            }
+        } else {
+            if dy < -32768 || dy > 32767 {
+                fail TtfError { message: "glyph y delta out of range" }
+            }
+            ys_out.push_u16_be(dy.to_i16().to_u16())
+        }
+        flags_out.push_byte(flag)
+    }
+    out.push_bytes(flags_out)
+    out.push_bytes(xs_out)
+    out.push_bytes(ys_out)
+}
+
+priv fn encode_composite_glyph(mut out: Vec<u8>, g: Glyph) fails { TtfError } {
+    out.push_u16_be((-1i16).to_u16())
+    out.push_u16_be(g.x_min.to_i16().to_u16())
+    out.push_u16_be(g.y_min.to_i16().to_u16())
+    out.push_u16_be(g.x_max.to_i16().to_u16())
+    out.push_u16_be(g.y_max.to_i16().to_u16())
+    let ncomp = g.components.len()
+    for i in 0..ncomp {
+        let c = g.components[i]
+        let mut_flags = c.flags
+        if i + 1 < ncomp {
+            mut_flags |= 0x0020
+        } else {
+            mut_flags &= 0xFFDF
+        }
+        let xy = mut_flags & 0x0002 != 0
+        let words: bool = if xy {
+            c.arg1 < -128 || c.arg1 > 127 || c.arg2 < -128 || c.arg2 > 127
+        } else {
+            c.arg1 > 255 || c.arg2 > 255
+        }
+        if words {
+            mut_flags |= 0x0001
+        } else {
+            mut_flags &= 0xFFFE
+        }
+        out.push_u16_be(mut_flags)
+        out.push_u16_be(c.glyph_index)
+        if words {
+            if xy {
+                out.push_u16_be(c.arg1.to_i16().to_u16())
+                out.push_u16_be(c.arg2.to_i16().to_u16())
+            } else {
+                out.push_u16_be(c.arg1.to_u16())
+                out.push_u16_be(c.arg2.to_u16())
+            }
+        } else {
+            if xy {
+                out.push_byte(c.arg1.to_i8().to_u8())
+                out.push_byte(c.arg2.to_i8().to_u8())
+            } else {
+                out.push_byte(c.arg1.to_u8())
+                out.push_byte(c.arg2.to_u8())
+            }
+        }
+        if c.tcount == 1 {
+            out.push_u16_be(c.t0.to_u16())
+        } else if c.tcount == 2 {
+            out.push_u16_be(c.t0.to_u16())
+            out.push_u16_be(c.t3.to_u16())
+        } else if c.tcount == 4 {
+            out.push_u16_be(c.t0.to_u16())
+            out.push_u16_be(c.t1.to_u16())
+            out.push_u16_be(c.t2.to_u16())
+            out.push_u16_be(c.t3.to_u16())
+        }
+    }
+    if g.components.len() > 0 {
+        let last = g.components[g.components.len() - 1]
+        if last.flags & 0x0100 != 0 {
+            if g.instructions.len() > 65535 {
+                fail TtfError { message: "glyph instructions too long" }
+            }
+            out.push_u16_be(g.instructions.len().to_u16())
+            out.push_bytes(g.instructions)
+        }
+    }
+}
+
+priv fn encode_glyphs(glyphs: [Glyph]) -> (Vec<u8>, Vec<u32>) fails { TtfError } {
+    let glyf: Vec<u8> = Vec.new()
+    let loca: Vec<u32> = Vec.with_capacity(glyphs.len() + 1)
+    for gid in 0..glyphs.len() {
+        if glyf.len() > 0xFFFFFFFF {
+            fail TtfError { message: "glyf table too large" }
+        }
+        loca.push(glyf.len().to_u32())
+        let g = glyphs[gid]
+        if g.kind == 1 {
+            encode_simple_glyph(mut glyf, g)?
+        } else if g.kind == 2 {
+            encode_composite_glyph(mut glyf, g)?
+        }
+        let rem = glyf.len() % 4
+        if rem != 0 {
+            let pad = 4 - rem
+            for _ in 0..pad {
+                glyf.push_byte(0)
+            }
+        }
+    }
+    if glyf.len() > 0xFFFFFFFF {
+        fail TtfError { message: "glyf table too large" }
+    }
+    loca.push(glyf.len().to_u32())
+    (glyf, loca)
+}
+
+priv fn encode_hmtx(metrics: [Metric]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(metrics.len() * 4)
+    for i in 0..metrics.len() {
+        let m = metrics[i]
+        out.push_u16_be(m.adv)
+        out.push_u16_be(m.lsb.to_u16())
+    }
+    out
+}
+
+priv fn put_loca_long(loca: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(loca.len() * 4)
+    for i in 0..loca.len() {
+        out.push_u32_be(loca[i])
+    }
+    out
+}
+
+priv struct GvarData {
+    present: bool
+    axis_count: u64
+    shared_tuples: Vec<Vec<f64>>
+    offsets: Vec<u64>
+    data_base: u64
+}
+
+priv fn empty_gvar() -> GvarData {
+    GvarData {
+        present: false,
+        axis_count: 0,
+        shared_tuples: [],
+        offsets: [],
+        data_base: 0,
+    }
+}
+
+priv fn parse_gvar(data: [u8], table: TableRec, num_glyphs: u64) -> GvarData fails { TtfError } {
+    let off = table.offset
+    need(data, off, 20)?
+    let major = read_u16(data, off)?
+    if major != 1 {
+        fail TtfError { message: "unsupported gvar version" }
+    }
+    let axis_count = read_u16(data, off + 4)?.to_u64()
+    let shared_tuple_count = read_u16(data, off + 6)?.to_u64()
+    let shared_tuples_offset = read_u32(data, off + 8)?.to_u64()
+    let glyph_count = read_u16(data, off + 12)?.to_u64()
+    let flags = read_u16(data, off + 14)?
+    let data_array_offset = read_u32(data, off + 16)?.to_u64()
+    if glyph_count != num_glyphs {
+        fail TtfError { message: "gvar glyph count mismatch" }
+    }
+    let shared_tuples: Vec<Vec<f64>> = Vec.with_capacity(shared_tuple_count)
+    for i in 0..shared_tuple_count {
+        let tuple: Vec<f64> = Vec.with_capacity(axis_count)
+        let base = off + shared_tuples_offset + i * axis_count * 2
+        for a in 0..axis_count {
+            let v = read_i16(data, base + a * 2)?
+            tuple.push(f2dot14_to_f64(v))
+        }
+        shared_tuples.push(tuple)
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(glyph_count + 1)
+    let offs_base = off + 20
+    if flags & 1 == 0 {
+        need(data, offs_base, (glyph_count + 1) * 2)?
+        for i in 0..glyph_count + 1 {
+            let v = read_u16(data, offs_base + i * 2)?.to_u64() * 2
+            offsets.push(v)
+        }
+    } else {
+        need(data, offs_base, (glyph_count + 1) * 4)?
+        for i in 0..glyph_count + 1 {
+            let v = read_u32(data, offs_base + i * 4)?.to_u64()
+            offsets.push(v)
+        }
+    }
+    let data_base = off + data_array_offset
+    if data_base > data.len() || offsets[glyph_count] > data.len() - data_base {
+        fail TtfError { message: "gvar data out of bounds" }
+    }
+    GvarData {
+        present: true,
+        axis_count: axis_count,
+        shared_tuples: shared_tuples,
+        offsets: offsets,
+        data_base: data_base,
+    }
+}
+
+priv struct PointSet {
+    all: bool
+    indices: Vec<u32>
+}
+
+priv fn read_packed_points(data: [u8], pos_in: u64, limit: u64) -> (PointSet, u64) fails { TtfError } {
+    let pos = pos_in
+    let b = read_u8_to(data, pos, limit)?
+    pos += 1
+    let count: u64 = if b & 0x80 != 0 {
+        let high = ((b & 0x7F).to_u16() << 8).to_u64()
+        let low = read_u8_to(data, pos, limit)?.to_u64()
+        let v = high | low
+        pos += 1
+        v
+    } else {
+        b.to_u64()
+    }
+    if count == 0 {
+        return (PointSet { all: true, indices: [] }, pos)
+    }
+    let indices: Vec<u32> = Vec.with_capacity(count)
+    let current: u32 = 0
+    while indices.len() < count {
+        let run_header = read_u8_to(data, pos, limit)?
+        pos += 1
+        let run_count = (run_header & 0x7F).to_u64() + 1
+        let words = run_header & 0x80 != 0
+        for _ in 0..run_count {
+            let val: u32 = if words {
+                need_to(data, pos, 2, limit)?
+                let v = (data[pos].to_u32() << 8) | data[pos + 1].to_u32()
+                pos += 2
+                v
+            } else {
+                let v = read_u8_to(data, pos, limit)?.to_u32()
+                pos += 1
+                v
+            }
+            current += val
+            indices.push(current)
+        }
+    }
+    (PointSet { all: false, indices: indices }, pos)
+}
+
+priv fn read_packed_deltas(
+    data: [u8],
+    pos_in: u64,
+    count: u64,
+    limit: u64,
+) -> (Vec<i32>, u64) fails { TtfError } {
+    let pos = pos_in
+    let out: Vec<i32> = Vec.with_capacity(count)
+    while out.len() < count {
+        let run_header = read_u8_to(data, pos, limit)?
+        pos += 1
+        let run_count = (run_header & 0x3F).to_u64() + 1
+        let kind = run_header & 0xC0
+        if kind == 0x80 {
+            for _ in 0..run_count {
+                out.push(0)
+            }
+        } else if kind == 0xC0 {
+            need_to(data, pos, run_count * 4, limit)?
+            for _ in 0..run_count {
+                let v = read_i32(data, pos)?
+                pos += 4
+                out.push(v)
+            }
+        } else if kind == 0x40 {
+            need_to(data, pos, run_count * 2, limit)?
+            for _ in 0..run_count {
+                let v = read_i16(data, pos)?.to_i32()
+                pos += 2
+                out.push(v)
+            }
+        } else {
+            need_to(data, pos, run_count, limit)?
+            for _ in 0..run_count {
+                let v = read_i8(data, pos)?.to_i32()
+                pos += 1
+                out.push(v)
+            }
+        }
+    }
+    if out.len() != count {
+        fail TtfError { message: "invalid packed delta count" }
+    }
+    (out, pos)
+}
+
+priv fn tuple_scalar(
+    peaks: [f64],
+    starts: [f64],
+    ends: [f64],
+    coords: [f64],
+    axis_count: u64,
+) -> f64 {
+    let scalar: f64 = 1.0
+    for a in 0..axis_count {
+        let lower = starts[a]
+        let peak = peaks[a]
+        let upper = ends[a]
+        if peak == 0.0 {
+            continue
+        }
+        if lower > peak || peak > upper {
+            return 0.0
+        }
+        if lower < 0.0 && upper > 0.0 {
+            return 0.0
+        }
+        let v = if a < coords.len() { coords[a] } else { 0.0 }
+        if v == peak {
+            continue
+        }
+        if v <= lower || upper <= v {
+            return 0.0
+        }
+        if v < peak {
+            scalar *= (v - lower) / (peak - lower)
+        } else {
+            scalar *= (v - upper) / (peak - upper)
+        }
+    }
+    scalar
+}
+
+priv fn iup_segment_axis(
+    mut deltas: Vec<f64>,
+    coords: [f64],
+    c1: f64,
+    c2: f64,
+    d1: f64,
+    d2: f64,
+    from: u64,
+    to: u64,
+) {
+    if from >= to {
+        return
+    }
+    if c1 == c2 {
+        let val = if d1 == d2 { d1 } else { 0.0 }
+        for i in from..to {
+            deltas[i] = val
+        }
+        return
+    }
+    let xa: f64 = if c1 <= c2 { c1 } else { c2 }
+    let xb: f64 = if c1 <= c2 { c2 } else { c1 }
+    let da: f64 = if c1 <= c2 { d1 } else { d2 }
+    let db: f64 = if c1 <= c2 { d2 } else { d1 }
+    let scale = (db - da) / (xb - xa)
+    for i in from..to {
+        let x = coords[i]
+        if x <= xa {
+            deltas[i] = da
+        } else if x >= xb {
+            deltas[i] = db
+        } else {
+            deltas[i] = da + (x - xa) * scale
+        }
+    }
+}
+
+priv fn iup_fill(
+    mut dx: Vec<f64>,
+    mut dy: Vec<f64>,
+    touched: Vec<bool>,
+    end_pts: [u16],
+    orig_x: [f64],
+    orig_y: [f64],
+) {
+    let contour_start: u64 = 0
+    for ci in 0..end_pts.len() {
+        let contour_end = end_pts[ci].to_u64() + 1
+        if contour_end > contour_start {
+            let count: u64 = 0
+            let first: u64 = 0
+            for i in contour_start..contour_end {
+                if touched[i] {
+                    if count == 0 {
+                        first = i
+                    }
+                    count += 1
+                }
+            }
+            if count == 1 {
+                let vx = dx[first]
+                let vy = dy[first]
+                for i in contour_start..contour_end {
+                    if i != first {
+                        dx[i] = vx
+                        dy[i] = vy
+                    }
+                }
+            } else if count > 1 {
+                let last = first
+                for i in first + 1..contour_end {
+                    if touched[i] {
+                        iup_segment_axis(
+                            mut dx,
+                            orig_x,
+                            orig_x[last],
+                            orig_x[i],
+                            dx[last],
+                            dx[i],
+                            last + 1,
+                            i,
+                        )
+                        iup_segment_axis(
+                            mut dy,
+                            orig_y,
+                            orig_y[last],
+                            orig_y[i],
+                            dy[last],
+                            dy[i],
+                            last + 1,
+                            i,
+                        )
+                        last = i
+                    }
+                }
+                if last != first {
+                    iup_segment_axis(
+                        mut dx,
+                        orig_x,
+                        orig_x[last],
+                        orig_x[first],
+                        dx[last],
+                        dx[first],
+                        last + 1,
+                        contour_end,
+                    )
+                    iup_segment_axis(
+                        mut dy,
+                        orig_y,
+                        orig_y[last],
+                        orig_y[first],
+                        dy[last],
+                        dy[first],
+                        last + 1,
+                        contour_end,
+                    )
+                    iup_segment_axis(
+                        mut dx,
+                        orig_x,
+                        orig_x[last],
+                        orig_x[first],
+                        dx[last],
+                        dx[first],
+                        contour_start,
+                        first,
+                    )
+                    iup_segment_axis(
+                        mut dy,
+                        orig_y,
+                        orig_y[last],
+                        orig_y[first],
+                        dy[last],
+                        dy[first],
+                        contour_start,
+                        first,
+                    )
+                }
+            }
+        }
+        contour_start = contour_end
+    }
+}
+
+priv fn apply_gvar_glyph(
+    data: [u8],
+    gvar: GvarData,
+    gid: u64,
+    point_count: u64,
+    is_simple: bool,
+    end_pts: [u16],
+    orig_x: [f64],
+    orig_y: [f64],
+    coords: [f64],
+    mut accum_x: Vec<f64>,
+    mut accum_y: Vec<f64>,
+) fails { TtfError } {
+    let start = gvar.data_base + gvar.offsets[gid]
+    let end = gvar.data_base + gvar.offsets[gid + 1]
+    if start >= end {
+        return
+    }
+    let tv_count = read_u16(data, start)?
+    let data_offset = read_u16(data, start + 2)?.to_u64()
+    let mut_data_pos = start + data_offset
+    let mut_header_pos = start + 4
+    let tuple_count = (tv_count & 0x0FFF).to_u64()
+    let share_points = tv_count & 0x8000 != 0
+    let shared_points: PointSet = if share_points {
+        let (ps, np) = read_packed_points(data, mut_data_pos, end)?
+        mut_data_pos = np
+        ps
+    } else {
+        PointSet { all: false, indices: [] }
+    }
+    let axis_count = gvar.axis_count
+    for _ in 0..tuple_count {
+        let var_size = read_u16(data, mut_header_pos)?.to_u64()
+        let tuple_index = read_u16(data, mut_header_pos + 2)?
+        mut_header_pos += 4
+        let tuple_end = mut_data_pos + var_size
+        if tuple_end > end {
+            fail TtfError { message: "truncated gvar tuple" }
+        }
+        let peaks: Vec<f64> = Vec.with_capacity(axis_count)
+        let starts: Vec<f64> = Vec.with_capacity(axis_count)
+        let ends: Vec<f64> = Vec.with_capacity(axis_count)
+        if tuple_index & 0x8000 != 0 {
+            for _ in 0..axis_count {
+                peaks.push(f2dot14_to_f64(read_i16(data, mut_header_pos)?))
+                mut_header_pos += 2
+            }
+        } else {
+            let idx = (tuple_index & 0x0FFF).to_u64()
+            if idx >= gvar.shared_tuples.len() {
+                fail TtfError { message: "invalid shared tuple index" }
+            }
+            let st = gvar.shared_tuples[idx]
+            for a in 0..axis_count {
+                peaks.push(st[a])
+            }
+        }
+        if tuple_index & 0x4000 != 0 {
+            for _ in 0..axis_count {
+                starts.push(f2dot14_to_f64(read_i16(data, mut_header_pos)?))
+                mut_header_pos += 2
+            }
+            for _ in 0..axis_count {
+                ends.push(f2dot14_to_f64(read_i16(data, mut_header_pos)?))
+                mut_header_pos += 2
+            }
+        } else {
+            for a in 0..axis_count {
+                let p = peaks[a]
+                starts.push(if p < 0.0 { p } else { 0.0 })
+                ends.push(if p > 0.0 { p } else { 0.0 })
+            }
+        }
+        let scalar = tuple_scalar(peaks, starts, ends, coords, axis_count)
+        if scalar != 0.0 {
+            let mut_ppos = mut_data_pos
+            let private_present = tuple_index & 0x2000 != 0
+            let private_all: bool = false
+            let private_indices: Vec<u32> = Vec.new()
+            if private_present {
+                let (ps, np) = read_packed_points(data, mut_ppos, tuple_end)?
+                mut_ppos = np
+                private_all = ps.all
+                private_indices = ps.indices
+            }
+            let points_all = if private_present { private_all } else { shared_points.all }
+            let delta_count = if points_all {
+                point_count
+            } else if private_present {
+                private_indices.len()
+            } else {
+                shared_points.indices.len()
+            }
+            let (dx_vals, p1) = read_packed_deltas(data, mut_ppos, delta_count, tuple_end)?
+            let (dy_vals, _) = read_packed_deltas(data, p1, delta_count, tuple_end)?
+            if points_all {
+                for i in 0..point_count {
+                    accum_x[i] += dx_vals[i].to_f64() * scalar
+                    accum_y[i] += dy_vals[i].to_f64() * scalar
+                }
+            } else {
+                let dx_arr: Vec<f64> = Vec.filled(point_count, 0.0)
+                let dy_arr: Vec<f64> = Vec.filled(point_count, 0.0)
+                let touched: Vec<bool> = Vec.filled(point_count, false)
+                let n_indices = if private_present { private_indices.len() } else { shared_points.indices.len() }
+                for k in 0..n_indices {
+                    let p = if private_present {
+                        private_indices[k].to_u64()
+                    } else {
+                        shared_points.indices[k].to_u64()
+                    }
+                    if p < point_count {
+                        dx_arr[p] = dx_vals[k].to_f64()
+                        dy_arr[p] = dy_vals[k].to_f64()
+                        touched[p] = true
+                    }
+                }
+                if is_simple {
+                    iup_fill(mut dx_arr, mut dy_arr, touched, end_pts, orig_x, orig_y)
+                }
+                for i in 0..point_count {
+                    accum_x[i] += dx_arr[i] * scalar
+                    accum_y[i] += dy_arr[i] * scalar
+                }
+            }
+        }
+        mut_data_pos = tuple_end
+    }
+}
+
+@derive(Copy)
+priv struct RegionAxis {
+    start: f64
+    peak: f64
+    end: f64
+}
+
+priv struct VarDataInfo {
+    item_count: u64
+    region_indices: Vec<u16>
+    word_count: u64
+    long_words: bool
+    deltas_offset: u64
+    item_stride: u64
+}
+
+priv struct HvarInfo {
+    present: bool
+    has_adv_map: bool
+    adv_map_off: u64
+    has_lsb_map: bool
+    lsb_map_off: u64
+    region_scalars: Vec<f64>
+    var_datas: Vec<VarDataInfo>
+}
+
+priv fn empty_hvar() -> HvarInfo {
+    HvarInfo {
+        present: false,
+        has_adv_map: false,
+        adv_map_off: 0,
+        has_lsb_map: false,
+        lsb_map_off: 0,
+        region_scalars: [],
+        var_datas: [],
+    }
+}
+
+priv fn parse_hvar(data: [u8], table: TableRec, coords: [f64]) -> HvarInfo fails { TtfError } {
+    let off = table.offset
+    need(data, off, 20)?
+    let major = read_u16(data, off)?
+    if major != 1 {
+        fail TtfError { message: "unsupported HVAR version" }
+    }
+    let ivs_rel = read_u32(data, off + 4)?.to_u64()
+    let adv_rel = read_u32(data, off + 8)?.to_u64()
+    let lsb_rel = read_u32(data, off + 12)?.to_u64()
+    let has_adv = adv_rel != 0
+    let has_lsb = lsb_rel != 0
+    let ivs = off + ivs_rel
+    need(data, ivs, 8)?
+    let fmt = read_u16(data, ivs)?
+    if fmt != 1 {
+        fail TtfError { message: "unsupported ItemVariationStore format" }
+    }
+    let region_rel = read_u32(data, ivs + 2)?.to_u64()
+    let data_count = read_u16(data, ivs + 6)?.to_u64()
+    let region_list = ivs + region_rel
+    need(data, region_list, 4)?
+    let axis_count = read_u16(data, region_list)?.to_u64()
+    let region_count = read_u16(data, region_list + 2)?.to_u64()
+    let region_scalars: Vec<f64> = Vec.with_capacity(region_count)
+    for r in 0..region_count {
+        let scalar: f64 = 1.0
+        let axes_at = region_list + 4 + r * axis_count * 6
+        for a in 0..axis_count {
+            let p = axes_at + a * 6
+            let lower = f2dot14_to_f64(read_i16(data, p)?)
+            let peak = f2dot14_to_f64(read_i16(data, p + 2)?)
+            let upper = f2dot14_to_f64(read_i16(data, p + 4)?)
+            if peak == 0.0 {
+                continue
+            }
+            if lower > peak || peak > upper {
+                scalar = 0.0
+                break
+            }
+            if lower < 0.0 && upper > 0.0 {
+                scalar = 0.0
+                break
+            }
+            let v = if a < coords.len() { coords[a] } else { 0.0 }
+            if v == peak {
+                continue
+            }
+            if v <= lower || upper <= v {
+                scalar = 0.0
+                break
+            }
+            if v < peak {
+                scalar *= (v - lower) / (peak - lower)
+            } else {
+                scalar *= (v - upper) / (peak - upper)
+            }
+        }
+        region_scalars.push(scalar)
+    }
+    let var_datas: Vec<VarDataInfo> = Vec.with_capacity(data_count)
+    for d in 0..data_count {
+        let d_rel = read_u32(data, ivs + 8 + d * 4)?.to_u64()
+        let dobj = ivs + d_rel
+        need(data, dobj, 6)?
+        let item_count = read_u16(data, dobj)?.to_u64()
+        let word_delta = read_u16(data, dobj + 2)?
+        let region_index_count = read_u16(data, dobj + 4)?.to_u64()
+        let region_indices: Vec<u16> = Vec.with_capacity(region_index_count)
+        for k in 0..region_index_count {
+            region_indices.push(read_u16(data, dobj + 6 + k * 2)?)
+        }
+        let long_words = word_delta & 0x8000 != 0
+        let mut_word_count = (word_delta & 0x7FFF).to_u64()
+        if mut_word_count > region_index_count {
+            mut_word_count = region_index_count
+        }
+        let word_size: u64 = if long_words { 4 } else { 2 }
+        let byte_size: u64 = if long_words { 2 } else { 1 }
+        let stride = mut_word_count * word_size + (region_index_count - mut_word_count) * byte_size
+        var_datas.push(VarDataInfo {
+            item_count: item_count,
+            region_indices: region_indices,
+            word_count: mut_word_count,
+            long_words: long_words,
+            deltas_offset: dobj + 6 + region_index_count * 2,
+            item_stride: stride,
+        })
+    }
+    HvarInfo {
+        present: true,
+        has_adv_map: has_adv,
+        adv_map_off: if has_adv { off + adv_rel } else { 0 },
+        has_lsb_map: has_lsb,
+        lsb_map_off: if has_lsb { off + lsb_rel } else { 0 },
+        region_scalars: region_scalars,
+        var_datas: var_datas,
+    }
+}
+
+priv fn map_lookup(data: [u8], map_off: u64, gid: u64) -> u32 fails { TtfError } {
+    let format = read_u8(data, map_off)?
+    let entry_format = read_u8(data, map_off + 1)?
+    let map_count: u64 = if format == 0 {
+        read_u16(data, map_off + 2)?.to_u64()
+    } else if format == 1 {
+        read_u32(data, map_off + 2)?.to_u64()
+    } else {
+        fail TtfError { message: "unsupported DeltaSetIndexMap format" }
+    }
+    let entries_at: u64 = if format == 0 { map_off + 4 } else { map_off + 6 }
+    if gid >= map_count {
+        return 0xFFFFFFFF
+    }
+    let entry_size = (entry_format >> 4).to_u64() + 1
+    let inner_bits = (entry_format & 0x0F).to_u64() + 1
+    let at = entries_at + gid * entry_size
+    need(data, at, entry_size)?
+    let val: u32 = 0
+    for k in 0..entry_size {
+        val = (val << 8) | data[at + k].to_u32()
+    }
+    let bits32 = inner_bits.to_u32()
+    let mask: u32 = (1u32 << bits32) - 1
+    let inner = val & mask
+    let outer = val >> bits32
+    (outer << 16) | inner
+}
+
+priv fn eval_item_delta(data: [u8], hvar: HvarInfo, var_idx: u32) -> f64 fails { TtfError } {
+    if var_idx == 0xFFFFFFFF {
+        return 0.0
+    }
+    let major = (var_idx >> 16).to_u64()
+    let minor = (var_idx & 0xFFFF).to_u64()
+    if major >= hvar.var_datas.len() {
+        return 0.0
+    }
+    let vd = hvar.var_datas[major]
+    if minor >= vd.item_count {
+        return 0.0
+    }
+    let base = vd.deltas_offset + minor * vd.item_stride
+    let mut_pos = base
+    let total: f64 = 0.0
+    for k in 0..vd.region_indices.len() {
+        let raw: i32 = if k < vd.word_count {
+            if vd.long_words {
+                let v = read_i32(data, mut_pos)?
+                mut_pos += 4
+                v
+            } else {
+                let v = read_i16(data, mut_pos)?.to_i32()
+                mut_pos += 2
+                v
+            }
+        } else {
+            if vd.long_words {
+                let v = read_i16(data, mut_pos)?.to_i32()
+                mut_pos += 2
+                v
+            } else {
+                let v = read_i8(data, mut_pos)?.to_i32()
+                mut_pos += 1
+                v
+            }
+        };
+        let r_idx = vd.region_indices[k].to_u64()
+        if r_idx < hvar.region_scalars.len() {
+            total += hvar.region_scalars[r_idx] * raw.to_f64()
+        }
+    }
+    total
+}
+
+priv fn strip_glyph_hints(mut glyphs: Vec<Glyph>) {
+    for gid in 0..glyphs.len() {
+        glyphs[gid].instructions = []
+        if glyphs[gid].kind == 2 {
+            for ci in 0..glyphs[gid].components.len() {
+                let f = glyphs[gid].components[ci].flags & 0xFEFF
+                glyphs[gid].components[ci].flags = f
+            }
+        }
+    }
+}
+
+priv fn drop_hinting_tables(mut tables: Vec<OutTable>) {
+    remove_out(mut tables, TAG_FPGM)
+    remove_out(mut tables, TAG_PREP)
+    remove_out(mut tables, TAG_CVT)
+    remove_out(mut tables, TAG_CVAR)
+    remove_out(mut tables, TAG_HDMX)
+    remove_out(mut tables, TAG_LTSH)
+    remove_out(mut tables, TAG_VDMX)
+    if find_out(tables, TAG_GASP) is .Some(_) {
+        let g: Vec<u8> = Vec.with_capacity(8)
+        g.push_u16_be(1)
+        g.push_u16_be(1)
+        g.push_u16_be(0xFFFF)
+        g.push_u16_be(0x000A)
+        set_out(mut tables, TAG_GASP, move g)
+    }
+    if find_out(tables, TAG_MAXP) is .Some(mi) {
+        if tables[mi].data.len() >= 28 {
+            let version = read_u32(tables[mi].data, 0) catch {
+                TtfError { .. } => 0
+            }
+            if version >= 0x00010000 {
+                tables[mi].data.put_u16_be(14, 1)
+                tables[mi].data.put_u16_be(16, 0)
+                tables[mi].data.put_u16_be(18, 0)
+                tables[mi].data.put_u16_be(20, 0)
+                tables[mi].data.put_u16_be(22, 0)
+                tables[mi].data.put_u16_be(24, 0)
+                tables[mi].data.put_u16_be(26, 0)
+            }
+        }
+    }
+}
+
+priv fn remove_variation_tables(mut tables: Vec<OutTable>) {
+    remove_out(mut tables, TAG_FVAR)
+    remove_out(mut tables, TAG_GVAR)
+    remove_out(mut tables, TAG_HVAR)
+    remove_out(mut tables, TAG_VVAR)
+    remove_out(mut tables, TAG_MVAR)
+    remove_out(mut tables, TAG_AVAR)
+    remove_out(mut tables, TAG_STAT)
+    remove_out(mut tables, TAG_CVAR)
+}
+
+priv fn glyph_flat_counts(gid: u64, glyphs: [Glyph], depth: u64) -> (u64, u64, u64) {
+    if gid >= glyphs.len() || depth > 16 {
+        return (0, 0, 0)
+    }
+    let g = glyphs[gid]
+    if g.kind == 0 {
+        return (0, 0, 0)
+    }
+    if g.kind == 1 {
+        return (g.xs.len(), g.end_pts.len(), 0)
+    }
+    let pts: u64 = 0
+    let contours: u64 = 0
+    let max_depth: u64 = 0
+    for i in 0..g.components.len() {
+        let c = g.components[i]
+        let (cp, cc, cd) = glyph_flat_counts(c.glyph_index.to_u64(), glyphs, depth + 1)
+        pts += cp
+        contours += cc
+        let d = cd + 1
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+    (pts, contours, max_depth)
+}
+
+priv fn update_maxp_counts(mut tables: Vec<OutTable>, glyphs: [Glyph]) {
+    if find_out(tables, TAG_MAXP) is .Some(mi) {
+        if tables[mi].data.len() >= 32 {
+            let version = read_u32(tables[mi].data, 0) catch {
+                TtfError { .. } => 0
+            }
+            if version >= 0x00010000 {
+                let max_points: u64 = 0
+                let max_contours: u64 = 0
+                let max_comp_points: u64 = 0
+                let max_comp_contours: u64 = 0
+                let max_comp_elements: u64 = 0
+                let max_comp_depth: u64 = 0
+                for gid in 0..glyphs.len() {
+                    let g = glyphs[gid]
+                    if g.kind == 1 {
+                        if g.xs.len() > max_points { max_points = g.xs.len() }
+                        if g.end_pts.len() > max_contours { max_contours = g.end_pts.len() }
+                    } else if g.kind == 2 {
+                        let (cp, cc, cd) = glyph_flat_counts(gid, glyphs, 0)
+                        if cp > max_comp_points { max_comp_points = cp }
+                        if cc > max_comp_contours { max_comp_contours = cc }
+                        if g.components.len() > max_comp_elements {
+                            max_comp_elements = g.components.len()
+                        }
+                        let depth = if cd == 0 { 1 } else { cd }
+                        if depth > max_comp_depth { max_comp_depth = depth }
+                    }
+                }
+                tables[mi].data.put_u16_be(6, max_points.to_u16())
+                tables[mi].data.put_u16_be(8, max_contours.to_u16())
+                tables[mi].data.put_u16_be(10, max_comp_points.to_u16())
+                tables[mi].data.put_u16_be(12, max_comp_contours.to_u16())
+                tables[mi].data.put_u16_be(28, max_comp_elements.to_u16())
+                tables[mi].data.put_u16_be(30, max_comp_depth.to_u16())
+            }
+        }
+    }
+}
+
+priv fn update_head_fields(
+    mut tables: Vec<OutTable>,
+    x_min: i32,
+    y_min: i32,
+    x_max: i32,
+    y_max: i32,
+) {
+    if find_out(tables, TAG_HEAD) is .Some(hi) {
+        if tables[hi].data.len() >= 54 {
+            tables[hi].data.put_u16_be(36, x_min.to_i16().to_u16())
+            tables[hi].data.put_u16_be(38, y_min.to_i16().to_u16())
+            tables[hi].data.put_u16_be(40, x_max.to_i16().to_u16())
+            tables[hi].data.put_u16_be(42, y_max.to_i16().to_u16())
+            tables[hi].data.put_u16_be(50, 1)
+            tables[hi].data.put_u32_be(8, 0)
+        }
+    }
+}
+
+priv fn update_hhea_fields(
+    mut tables: Vec<OutTable>,
+    num_h_metrics: u64,
+    adv_max: u16,
+    min_lsb: i16,
+    min_rsb: i16,
+    max_extent: i16,
+) {
+    if find_out(tables, TAG_HHEA) is .Some(hi) {
+        if tables[hi].data.len() >= 36 {
+            tables[hi].data.put_u16_be(10, adv_max)
+            tables[hi].data.put_u16_be(12, min_lsb.to_u16())
+            tables[hi].data.put_u16_be(14, min_rsb.to_u16())
+            tables[hi].data.put_u16_be(16, max_extent.to_u16())
+            tables[hi].data.put_u16_be(34, num_h_metrics.to_u16())
+        }
+    }
+}
+
+priv fn fallback_name(gid: u64) -> str {
+    let s = "glyph"
+    std.text.push_u64(mut s, gid)
+    s
+}
+
+priv fn parse_post_names(data: [u8], table: TableRec, num_glyphs: u64) -> Vec<str> fails { TtfError } {
+    let off = table.offset
+    need(data, off, 32)?
+    let version = read_u32(data, off)?
+    let names: Vec<str> = Vec.with_capacity(num_glyphs)
+    if version == 0x00010000 {
+        for gid in 0..num_glyphs {
+            if gid < 258 {
+                names.push(MAC_NAMES[gid].clone())
+            } else {
+                names.push(fallback_name(gid))
+            }
+        }
+    } else if version == 0x00020000 {
+        need(data, off + 32, 2)?
+        let stored = read_u16(data, off + 32)?.to_u64()
+        let count = if stored > num_glyphs { num_glyphs } else { stored }
+        let indices: Vec<u16> = Vec.with_capacity(count)
+        need(data, off + 34, count * 2)?
+        let mut_max: u64 = 0
+        for gid in 0..count {
+            let idx = read_u16(data, off + 34 + gid * 2)?
+            if idx.to_u64() > mut_max {
+                mut_max = idx.to_u64()
+            }
+            indices.push(idx)
+        }
+        let custom_count = if mut_max > 257 { mut_max - 257 } else { 0 }
+        let custom: Vec<str> = Vec.with_capacity(custom_count)
+        let mut_pos = off + 34 + count * 2
+        for _ in 0..custom_count {
+            if mut_pos >= off + table.length {
+                custom.push("")
+            } else {
+                let len = read_u8(data, mut_pos)?.to_u64()
+                mut_pos += 1
+                let b = std.bytes.Bytes.with_capacity(len)
+                for j in 0..len {
+                    if mut_pos + j < off + table.length && mut_pos + j < data.len() {
+                        b.push_byte(data[mut_pos + j])
+                    } else {
+                        b.push_byte(0)
+                    }
+                }
+                mut_pos += len
+                custom.push(b.into_str_lossy())
+            }
+        }
+        for gid in 0..num_glyphs {
+            let mut_name = ""
+            if gid < count {
+                let idx = indices[gid].to_u64()
+                if idx < 258 {
+                    mut_name = MAC_NAMES[idx].clone()
+                } else {
+                    let ci = idx - 258
+                    if ci < custom.len() {
+                        mut_name = custom[ci].clone()
+                    }
+                }
+            }
+            if mut_name.is_empty() {
+                names.push(fallback_name(gid))
+            } else {
+                names.push(mut_name)
+            }
+        }
+    } else {
+        for gid in 0..num_glyphs {
+            names.push(fallback_name(gid))
+        }
+    }
+    names
+}
+
+priv fn clone_glyph(g: Glyph) -> Glyph {
+    Glyph {
+        kind: g.kind,
+        x_min: g.x_min,
+        y_min: g.y_min,
+        x_max: g.x_max,
+        y_max: g.y_max,
+        end_pts: g.end_pts.clone(),
+        flags: g.flags.clone(),
+        xs: g.xs.clone(),
+        ys: g.ys.clone(),
+        components: g.components.clone(),
+        instructions: g.instructions.clone(),
+    }
+}
+
+@derive(Copy)
+priv struct Phantom {
+    p0_x: f64
+    p1_x: f64
+}
+
+priv fn instantiate_font(variable: [u8], axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {
+    let font = parse_sfnt(variable)?
+    let fvar_table = match find_table(font, TAG_FVAR) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "variable font has no fvar table" },
+    }
+    let axes_def = parse_fvar(variable, fvar_table)?
+    let requested = collect_user_coords(axes_def, axes, wght)
+    let mut_all_default = true
+    for i in 0..axes_def.len() {
+        if requested[i] != axes_def[i].def_value {
+            mut_all_default = false
+        }
+    }
+    let uploaded: Vec<f64> = Vec.with_capacity(axes_def.len())
+    for i in 0..axes_def.len() {
+        let def = axes_def[i]
+        let n = normalize_axis(requested[i], def.min_value, def.def_value, def.max_value)
+        uploaded.push(n)
+    }
+    let avar_maps = match find_table(font, TAG_AVAR) {
+        .Some(t) => parse_avar(variable, t)?,
+        .None => Vec.new(),
+    }
+    let coords: Vec<f64> = Vec.with_capacity(uploaded.len())
+    for i in 0..uploaded.len() {
+        let mapped = if i < avar_maps.len() {
+            avar_apply(uploaded[i], avar_maps[i])
+        } else {
+            uploaded[i]
+        }
+        let q = ot_round(mapped * 16384.0).to_f64() / 16384.0
+        coords.push(q)
+    }
+    let is_hinted = find_table(font, TAG_FPGM) is .Some(_) || find_table(font, TAG_CVT) is .Some(_)
+    let has_cvar = find_table(font, TAG_CVAR) is .Some(_)
+    let keep_hints = is_hinted && (has_cvar || mut_all_default)
+    let drop_hints = is_hinted && !keep_hints
+
+    let head_table = match find_table(font, TAG_HEAD) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no head table" },
+    }
+    let maxp_table = match find_table(font, TAG_MAXP) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no maxp table" },
+    }
+    let hhea_table = match find_table(font, TAG_HHEA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no hhea table" },
+    }
+    let loca_table = match find_table(font, TAG_LOCA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no loca table" },
+    }
+    let glyf_table = match find_table(font, TAG_GLYF) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no glyf table" },
+    }
+    let hmtx_table = match find_table(font, TAG_HMTX) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "font has no hmtx table" },
+    }
+    let (loc_format, _upem) = parse_head_info(variable, head_table)?
+    let num_glyphs = parse_maxp_num_glyphs(variable, maxp_table)?
+    let num_hmetrics = parse_hhea_num_hmetrics(variable, hhea_table)?
+    let loca = parse_loca(variable, loca_table, num_glyphs, loc_format)?
+    let orig_metrics = parse_hmtx(variable, hmtx_table, num_glyphs, num_hmetrics)?
+    let mut_glyphs = decode_glyphs(variable, glyf_table, loca, num_glyphs)?
+    let gvar = match find_table(font, TAG_GVAR) {
+        .Some(t) => parse_gvar(variable, t, num_glyphs)?,
+        .None => empty_gvar(),
+    }
+    if gvar.present && gvar.axis_count != axes_def.len() {
+        fail TtfError { message: "gvar axis count does not match fvar" }
+    }
+    let hvar = match find_table(font, TAG_HVAR) {
+        .Some(t) => parse_hvar(variable, t, coords)?,
+        .None => empty_hvar(),
+    }
+    let phantoms: Vec<Phantom> = Vec.with_capacity(num_glyphs)
+    for gid in 0..num_glyphs {
+        let g = mut_glyphs[gid]
+        let n0: u64 = if g.kind == 1 {
+            g.xs.len()
+        } else if g.kind == 2 {
+            g.components.len()
+        } else {
+            0
+        }
+        let point_count = n0 + 4
+        let orig_x: Vec<f64> = Vec.with_capacity(point_count)
+        let orig_y: Vec<f64> = Vec.with_capacity(point_count)
+        if g.kind == 1 {
+            for i in 0..n0 {
+                orig_x.push(g.xs[i].to_f64())
+                orig_y.push(g.ys[i].to_f64())
+            }
+        } else if g.kind == 2 {
+            for i in 0..n0 {
+                let c = g.components[i]
+                if c.flags & 0x0002 != 0 {
+                    orig_x.push(c.arg1.to_f64())
+                    orig_y.push(c.arg2.to_f64())
+                } else {
+                    orig_x.push(0.0)
+                    orig_y.push(0.0)
+                }
+            }
+        }
+        let m = orig_metrics[gid]
+        let orig_adv = m.adv.to_f64()
+        let orig_lsb = m.lsb.to_i32().to_f64()
+        let p0_x: f64 = if g.kind == 0 { 0.0 } else { g.x_min.to_f64() - orig_lsb }
+        let p1_x: f64 = if g.kind == 0 { orig_adv } else { p0_x + orig_adv }
+        orig_x.push(p0_x)
+        orig_y.push(0.0)
+        orig_x.push(p1_x)
+        orig_y.push(0.0)
+        orig_x.push(0.0)
+        orig_y.push(0.0)
+        orig_x.push(0.0)
+        orig_y.push(0.0)
+        let accum_x: Vec<f64> = Vec.filled(point_count, 0.0)
+        let accum_y: Vec<f64> = Vec.filled(point_count, 0.0)
+        if gvar.present && gvar.offsets[gid] != gvar.offsets[gid + 1] {
+            apply_gvar_glyph(
+                variable,
+                gvar,
+                gid,
+                point_count,
+                g.kind == 1,
+                g.end_pts,
+                orig_x,
+                orig_y,
+                coords,
+                mut accum_x,
+                mut accum_y,
+            )?
+        }
+        phantoms.push(Phantom {
+            p0_x: orig_x[n0] + accum_x[n0],
+            p1_x: orig_x[n0 + 1] + accum_x[n0 + 1],
+        })
+        if g.kind == 1 {
+            let new_xs: Vec<i32> = Vec.with_capacity(n0)
+            let new_ys: Vec<i32> = Vec.with_capacity(n0)
+            for i in 0..n0 {
+                new_xs.push(ot_round(orig_x[i] + accum_x[i]))
+                new_ys.push(ot_round(orig_y[i] + accum_y[i]))
+            }
+            mut_glyphs[gid].xs = new_xs
+            mut_glyphs[gid].ys = new_ys
+        } else if g.kind == 2 {
+            for i in 0..n0 {
+                let c = mut_glyphs[gid].components[i]
+                if c.flags & 0x0002 != 0 {
+                    let nx = ot_round(c.arg1.to_f64() + accum_x[i])
+                    let ny = ot_round(c.arg2.to_f64() + accum_y[i])
+                    mut_glyphs[gid].components[i].arg1 = nx
+                    mut_glyphs[gid].components[i].arg2 = ny
+                }
+            }
+        }
+    }
+    update_all_bboxes(mut mut_glyphs)
+    let new_metrics: Vec<Metric> = Vec.with_capacity(num_glyphs)
+    for gid in 0..num_glyphs {
+        let g = mut_glyphs[gid]
+        let m = orig_metrics[gid]
+        let ph = phantoms[gid]
+        let mut_adv = ot_round(ph.p1_x - ph.p0_x)
+        if mut_adv < 0 {
+            mut_adv = 0
+        }
+        if mut_adv > 65535 {
+            mut_adv = 65535
+        }
+        let mut_lsb: i32 = ot_round(g.x_min.to_f64() - ph.p0_x)
+        if hvar.present {
+            let adv_var_idx: u32 = if hvar.has_adv_map {
+                map_lookup(variable, hvar.adv_map_off, gid)?
+            } else {
+                gid.to_u32()
+            };
+            let adv_delta = eval_item_delta(variable, hvar, adv_var_idx)?
+            let mut_h_adv = m.adv.to_i32() + ot_round(adv_delta)
+            if mut_h_adv < 0 {
+                mut_h_adv = 0
+            }
+            if mut_h_adv > 65535 {
+                mut_h_adv = 65535
+            }
+            mut_adv = mut_h_adv
+            if hvar.has_lsb_map {
+                let lsb_var_idx = map_lookup(variable, hvar.lsb_map_off, gid)?
+                let lsb_delta = eval_item_delta(variable, hvar, lsb_var_idx)?
+                mut_lsb = m.lsb.to_i32() + ot_round(lsb_delta)
+            }
+        }
+        if mut_lsb < -32768 {
+            mut_lsb = -32768
+        }
+        if mut_lsb > 32767 {
+            mut_lsb = 32767
+        }
+        new_metrics.push(Metric {
+            adv: mut_adv.to_u16(),
+            lsb: mut_lsb.to_i16(),
+        })
+    }
+    if drop_hints {
+        strip_glyph_hints(mut mut_glyphs)
+    }
+    let (glyf_bytes, loca_u32) = encode_glyphs(mut_glyphs)?
+    let loca_bytes = put_loca_long(loca_u32)
+    let hmtx_bytes = encode_hmtx(new_metrics)
+    let tables = clone_tables(variable, font)?
+    set_out(mut tables, TAG_GLYF, move glyf_bytes)
+    set_out(mut tables, TAG_LOCA, move loca_bytes)
+    set_out(mut tables, TAG_HMTX, move hmtx_bytes)
+    let mut_xmin: i32 = 0
+    let mut_ymin: i32 = 0
+    let mut_xmax: i32 = 0
+    let mut_ymax: i32 = 0
+    let mut_have_glyph = false
+    let max_adv: u32 = 0
+    let min_lsb: i32 = 32767
+    let min_rsb: i32 = 32767
+    let max_extent: i32 = -32768
+    let have_lsb = false
+    let have_rsb = false
+    for gid in 0..num_glyphs {
+        let g = mut_glyphs[gid]
+        let m = new_metrics[gid]
+        if g.kind != 0 {
+            if !mut_have_glyph {
+                mut_xmin = g.x_min
+                mut_ymin = g.y_min
+                mut_xmax = g.x_max
+                mut_ymax = g.y_max
+                mut_have_glyph = true
+            } else {
+                if g.x_min < mut_xmin { mut_xmin = g.x_min }
+                if g.y_min < mut_ymin { mut_ymin = g.y_min }
+                if g.x_max > mut_xmax { mut_xmax = g.x_max }
+                if g.y_max > mut_ymax { mut_ymax = g.y_max }
+            }
+        }
+        if m.adv.to_u32() > max_adv { max_adv = m.adv.to_u32() }
+        let lsb = m.lsb.to_i32()
+        if !have_lsb || lsb < min_lsb {
+            min_lsb = lsb
+            have_lsb = true
+        }
+        if g.kind != 0 {
+            let w = g.x_max - g.x_min
+            let rsb = m.adv.to_i32() - lsb - w
+            if !have_rsb || rsb < min_rsb {
+                min_rsb = rsb
+                have_rsb = true
+            }
+            let extent = lsb + w
+            if !have_rsb || extent > max_extent {
+                max_extent = extent
+            }
+        }
+    }
+    if !have_lsb { min_lsb = 0 }
+    if !have_rsb {
+        min_rsb = 0
+        max_extent = 0
+    }
+    update_maxp_counts(mut tables, mut_glyphs)
+    update_head_fields(mut tables, mut_xmin, mut_ymin, mut_xmax, mut_ymax)
+    update_hhea_fields(
+        mut tables,
+        num_glyphs,
+        max_adv.to_u16(),
+        min_lsb.to_i16(),
+        min_rsb.to_i16(),
+        max_extent.to_i16(),
+    )
+    if drop_hints {
+        drop_hinting_tables(mut tables)
+    }
+    remove_variation_tables(mut tables)
+    write_sfnt(font.version, mut tables)?
+}
+
+priv fn take_identity(inst_bytes: [u8], base_bytes: [u8]) -> Vec<u8> fails { TtfError } {
+    let inst_font = parse_sfnt(inst_bytes)?
+    let base_font = parse_sfnt(base_bytes)?
+    let tables = clone_tables(inst_bytes, inst_font)?
+    let base_name = match find_table(base_font, TAG_NAME) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no name table" },
+    }
+    let name_bytes = copy_range(base_bytes, base_name.offset, base_name.length)?
+    set_out(mut tables, TAG_NAME, move name_bytes)
+    let base_os2 = match find_table(base_font, TAG_OS2) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no OS/2 table" },
+    }
+    let inst_os2 = match find_table(inst_font, TAG_OS2) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "instance has no OS/2 table" },
+    }
+    need(base_bytes, base_os2.offset, 64)?
+    if inst_os2.length < 64 {
+        fail TtfError { message: "instance OS/2 table too short" }
+    }
+    let weight = read_u16(base_bytes, base_os2.offset + 4)?
+    let vend = read_u32(base_bytes, base_os2.offset + 58)?
+    let selection = read_u16(base_bytes, base_os2.offset + 62)?
+    if find_out(tables, TAG_OS2) is .Some(oi) {
+        tables[oi].data.put_u16_be(4, weight)
+        tables[oi].data.put_u32_be(58, vend)
+        tables[oi].data.put_u16_be(62, selection)
+    }
+    let base_head = match find_table(base_font, TAG_HEAD) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no head table" },
+    }
+    need(base_bytes, base_head.offset, 46)?
+    let mac_style = read_u16(base_bytes, base_head.offset + 44)?
+    if find_out(tables, TAG_HEAD) is .Some(hi) {
+        if tables[hi].data.len() >= 46 {
+            tables[hi].data.put_u16_be(44, mac_style)
+        }
+    }
+    remove_variation_tables(mut tables)
+    write_sfnt(inst_font.version, mut tables)?
+}
+
+priv fn graft_font(base_bytes: [u8], donor_bytes: [u8]) -> Vec<u8> fails { TtfError } {
+    let base_font = parse_sfnt(base_bytes)?
+    let donor_font = parse_sfnt(donor_bytes)?
+    let base_head = match find_table(base_font, TAG_HEAD) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no head table" },
+    }
+    let base_maxp = match find_table(base_font, TAG_MAXP) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no maxp table" },
+    }
+    let base_hhea = match find_table(base_font, TAG_HHEA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no hhea table" },
+    }
+    let base_loca = match find_table(base_font, TAG_LOCA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no loca table" },
+    }
+    let base_glyf = match find_table(base_font, TAG_GLYF) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no glyf table" },
+    }
+    let base_hmtx = match find_table(base_font, TAG_HMTX) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no hmtx table" },
+    }
+    let base_post = match find_table(base_font, TAG_POST) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "base font has no post table" },
+    }
+    let (base_loc_format, _) = parse_head_info(base_bytes, base_head)?
+    let base_num_glyphs = parse_maxp_num_glyphs(base_bytes, base_maxp)?
+    let base_num_hmetrics = parse_hhea_num_hmetrics(base_bytes, base_hhea)?
+    let base_loca_u = parse_loca(base_bytes, base_loca, base_num_glyphs, base_loc_format)?
+    let base_metrics = parse_hmtx(base_bytes, base_hmtx, base_num_glyphs, base_num_hmetrics)?
+    let base_glyphs = decode_glyphs(base_bytes, base_glyf, base_loca_u, base_num_glyphs)?
+    let base_names = parse_post_names(base_bytes, base_post, base_num_glyphs)?
+
+    let donor_head = match find_table(donor_font, TAG_HEAD) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no head table" },
+    }
+    let donor_maxp = match find_table(donor_font, TAG_MAXP) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no maxp table" },
+    }
+    let donor_hhea = match find_table(donor_font, TAG_HHEA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no hhea table" },
+    }
+    let donor_loca = match find_table(donor_font, TAG_LOCA) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no loca table" },
+    }
+    let donor_glyf = match find_table(donor_font, TAG_GLYF) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no glyf table" },
+    }
+    let donor_hmtx = match find_table(donor_font, TAG_HMTX) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no hmtx table" },
+    }
+    let donor_post = match find_table(donor_font, TAG_POST) {
+        .Some(t) => t,
+        .None => fail TtfError { message: "donor has no post table" },
+    }
+    let (donor_loc_format, _) = parse_head_info(donor_bytes, donor_head)?
+    let donor_num_glyphs = parse_maxp_num_glyphs(donor_bytes, donor_maxp)?
+    let donor_num_hmetrics = parse_hhea_num_hmetrics(donor_bytes, donor_hhea)?
+    let donor_loca_u = parse_loca(donor_bytes, donor_loca, donor_num_glyphs, donor_loc_format)?
+    let donor_metrics = parse_hmtx(donor_bytes, donor_hmtx, donor_num_glyphs, donor_num_hmetrics)?
+    let donor_glyphs = decode_glyphs(donor_bytes, donor_glyf, donor_loca_u, donor_num_glyphs)?
+    let donor_names = parse_post_names(donor_bytes, donor_post, donor_num_glyphs)?
+
+    let base_map: Map<str, u16> = Map.new()
+    for gid in 0..base_num_glyphs {
+        base_map.insert(base_names[gid].clone(), gid.to_u16())
+    }
+    let out_glyphs = base_glyphs
+    let out_metrics = base_metrics
+    for dgid in 0..donor_num_glyphs {
+        let dname = donor_names[dgid]
+        let bgid_opt = base_map.lookup_str(dname)
+        if bgid_opt is .Some(bgid16) {
+            let bgid = bgid16.to_u64()
+            let g = clone_glyph(donor_glyphs[dgid])
+            let mut_ok = true
+            if g.kind == 2 {
+                for ci in 0..g.components.len() {
+                    let cgid = g.components[ci].glyph_index.to_u64()
+                    if cgid >= donor_names.len() {
+                        mut_ok = false
+                        break
+                    }
+                    let cname = donor_names[cgid]
+                    if base_map.lookup_str(cname) is .Some(mapped) {
+                        g.components[ci].glyph_index = mapped
+                    } else {
+                        mut_ok = false
+                        break
+                    }
+                }
+            }
+            if mut_ok {
+                out_glyphs[bgid] = g
+                out_metrics[bgid] = donor_metrics[dgid]
+            }
+        }
+    }
+    strip_glyph_hints(mut out_glyphs)
+    update_all_bboxes(mut out_glyphs)
+    let (glyf_bytes, loca_u32) = encode_glyphs(out_glyphs)?
+    let loca_bytes = put_loca_long(loca_u32)
+    let hmtx_bytes = encode_hmtx(out_metrics)
+    let tables = clone_tables(base_bytes, base_font)?
+    set_out(mut tables, TAG_GLYF, move glyf_bytes)
+    set_out(mut tables, TAG_LOCA, move loca_bytes)
+    set_out(mut tables, TAG_HMTX, move hmtx_bytes)
+    let mut_xmin: i32 = 0
+    let mut_ymin: i32 = 0
+    let mut_xmax: i32 = 0
+    let mut_ymax: i32 = 0
+    let mut_have_glyph = false
+    let max_adv: u32 = 0
+    let min_lsb: i32 = 32767
+    let min_rsb: i32 = 32767
+    let max_extent: i32 = -32768
+    let have_lsb = false
+    let have_rsb = false
+    for gid in 0..base_num_glyphs {
+        let g = out_glyphs[gid]
+        let m = out_metrics[gid]
+        if g.kind != 0 {
+            if !mut_have_glyph {
+                mut_xmin = g.x_min
+                mut_ymin = g.y_min
+                mut_xmax = g.x_max
+                mut_ymax = g.y_max
+                mut_have_glyph = true
+            } else {
+                if g.x_min < mut_xmin { mut_xmin = g.x_min }
+                if g.y_min < mut_ymin { mut_ymin = g.y_min }
+                if g.x_max > mut_xmax { mut_xmax = g.x_max }
+                if g.y_max > mut_ymax { mut_ymax = g.y_max }
+            }
+        }
+        if m.adv.to_u32() > max_adv { max_adv = m.adv.to_u32() }
+        let lsb = m.lsb.to_i32()
+        if !have_lsb || lsb < min_lsb {
+            min_lsb = lsb
+            have_lsb = true
+        }
+        if g.kind != 0 {
+            let w = g.x_max - g.x_min
+            let rsb = m.adv.to_i32() - lsb - w
+            if !have_rsb || rsb < min_rsb {
+                min_rsb = rsb
+                have_rsb = true
+            }
+            let extent = lsb + w
+            if !have_rsb || extent > max_extent {
+                max_extent = extent
+            }
+        }
+    }
+    if !have_lsb { min_lsb = 0 }
+    if !have_rsb {
+        min_rsb = 0
+        max_extent = 0
+    }
+    update_maxp_counts(mut tables, out_glyphs)
+    update_head_fields(mut tables, mut_xmin, mut_ymin, mut_xmax, mut_ymax)
+    update_hhea_fields(
+        mut tables,
+        base_num_glyphs,
+        max_adv.to_u16(),
+        min_lsb.to_i16(),
+        min_rsb.to_i16(),
+        max_extent.to_i16(),
+    )
+    drop_hinting_tables(mut tables)
+    remove_variation_tables(mut tables)
+    write_sfnt(base_font.version, mut tables)?
+}
+
 pub fn at_weight(base_bytes: [u8], variable_bytes: [u8], method: str, axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {
-    let _ = base_bytes
-    let _ = variable_bytes
-    let _ = method
-    let _ = axes
-    let _ = wght
-    fail TtfError { message: "not implemented yet" }
+    if method == "instance" {
+        let inst = instantiate_font(variable_bytes, axes, wght)?
+        return take_identity(inst, base_bytes)?
+    }
+    if method == "graft" {
+        let donor = instantiate_font(variable_bytes, axes, wght)?
+        return graft_font(base_bytes, donor)?
+    }
+    fail TtfError { message: "unknown method '$method'" }
 }
