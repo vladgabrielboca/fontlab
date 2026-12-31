@@ -1,5 +1,13 @@
 # fontlab
 
+> [!NOTE]
+> **Experimental native Blood rewrite ([`exp/os-wide-proxy`](https://github.com/vladgabrielboca/fontlab/tree/exp/os-wide-proxy)):** A much faster rewrite in [Blood](https://github.com/anomalyco/blood) is available for testing and is not merged into `master` yet. It fixes the biggest architectural limitations of this Python/`LD_PRELOAD` version:
+> - **Zero `LD_PRELOAD` on non-GUI apps:** installs an OS-wide `libpango-1.0.so.0` ELF proxy (`/usr/lib/fontlab/libpango-1.0.so.0`) so shells, compilers, and CLI tools never map the shim (0 us spawn overhead instead of ~105 us, no logout/login required, works under SUID `chrome-sandbox`).
+> - **Native speed with no Python or `fontTools` runtime:** pure-Blood TTF variable instancer/grafter (~49 ms vs ~2,500 ms), `fontlab status` in 0.89 ms (vs ~28 ms), idempotent `apply` in 5.17 ms (vs ~125 ms), and `fontlab doctor` in 11.57 ms (vs ~1,800 ms).
+> - **Extra rendering features:** direct identity LUT fast path at `gamma=1.0, contrast=0.0` (skips Chromium argv/IPC pickle rewriting) and hintless (`chromium_hinting=none`) stem darkening.
+>
+> Try it with `git clone -b exp/os-wide-proxy https://github.com/vladgabrielboca/fontlab && cd fontlab && ./install.sh --system`.
+
 **Bring real FreeType font rendering back to Chromium, Electron, and CEF on Linux.**
 
 Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code, Discord, Obsidian, and Spotify now ignore `FREETYPE_PROPERTIES` and render without stem darkening, leaving text thinner than Firefox, GTK, and Qt.
