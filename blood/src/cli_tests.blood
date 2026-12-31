@@ -1,0 +1,244 @@
+namespace fontlab.cli_tests
+
+test "cli help and usage errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let code = fontlab.cli.run(p, ["--help"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("usage: fontlab")
+        assert out.contains("Font rendering settings, one place.")
+        assert out.contains("examples:")
+        assert out.contains("fontlab preview --compare mac-half")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_help = fontlab.cli.run(p, ["help"])
+        assert code_help == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("fontlab doctor")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_sub_help = fontlab.cli.run(p, ["status", "--help"])
+        assert code_sub_help == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: fontlab")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let unknown = fontlab.cli.run(p, ["bogus"])
+        assert unknown == 2
+        let unknown_err = std.sys.Stdio.Capture.stderr_text()?
+        assert unknown_err.contains("usage: fontlab")
+        assert unknown_err.contains("fontlab:")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_flag = fontlab.cli.run(p, ["status", "--bogus"])
+        assert bad_flag == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: fontlab")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing_get = fontlab.cli.run(p, ["get"])
+        assert missing_get == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("fontlab:")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing_set = fontlab.cli.run(p, ["set"])
+        assert missing_set == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_preset = fontlab.cli.run(p, ["preset", "bogus"])
+        assert bad_preset == 2
+    }
+}
+
+test "cli status, list, get and program prefix" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let status_code = fontlab.cli.run(p, ["status"])
+        assert status_code == 0
+        let status_out = std.sys.Stdio.Capture.stdout_text()?
+        assert status_out.contains("Rendering")
+        assert status_out.contains("Fonts")
+        assert status_out.contains("Chromium")
+        assert status_out.contains("System")
+        assert status_out.contains("hinting")
+        assert status_out.contains("slight")
+        assert status_out.contains("chromium_darkening")
+        assert status_out.contains("off")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let list_code = fontlab.cli.run(p, ["list"])
+        assert list_code == 0
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        assert list_out.contains("hinting")
+        assert list_out.contains("none slight medium full")
+        assert list_out.contains("Affects: GTK, Qt, terminals, Firefox")
+        assert list_out.contains("(choice) = needs a font package or the Chromium shim")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let get_code = fontlab.cli.run(p, ["get", "hinting", "contrast"])
+        assert get_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "slight\n0.2\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let prefixed = fontlab.cli.run(p, ["fontlab", "get", "gamma"])
+        assert prefixed == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1.2\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let unknown_key = fontlab.cli.run(p, ["get", "nope"])
+        assert unknown_key == 1
+        let key_err = std.sys.Stdio.Capture.stderr_text()?
+        assert key_err.contains("fontlab: unknown setting 'nope'")
+    }
+}
+
+test "cli set normalizes, validates, persists and applies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let set_code = fontlab.cli.run(p, ["set", "contrast=0.50", "gamma=1"])
+        assert set_code == 0
+        let set_out = std.sys.Stdio.Capture.stdout_text()?
+        assert set_out.contains("applied")
+
+        let loaded = fontlab.state.load(p)?
+        assert (loaded.get("contrast") ?? "") == "0.5"
+        assert (loaded.get("gamma") ?? "") == "1.0"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let get_code = fontlab.cli.run(p, ["get", "contrast", "gamma"])
+        assert get_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "0.5\n1.0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_value = fontlab.cli.run(p, ["set", "gamma=bogus"])
+        assert bad_value == 1
+        let bad_err = std.sys.Stdio.Capture.stderr_text()?
+        assert bad_err.contains("fontlab:")
+        assert bad_err.contains("is not allowed")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_key = fontlab.cli.run(p, ["set", "nope=1"])
+        assert bad_key == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown setting 'nope'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_pair = fontlab.cli.run(p, ["set", "gamma"])
+        assert bad_pair == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("expected key=value, got 'gamma'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_flag = fontlab.cli.run(p, ["set", "--bogus", "gamma=1.0"])
+        assert bad_flag == 2
+    }
+}
+
+test "cli preset save, list, load and delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let empty_list = fontlab.cli.run(p, ["preset", "list"])
+        assert empty_list == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "no presets\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let save_code = fontlab.cli.run(p, ["preset", "save", "mac-half"])
+        assert save_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "saved preset 'mac-half'\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let list_code = fontlab.cli.run(p, ["preset", "list"])
+        assert list_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "mac-half\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let load_code = fontlab.cli.run(p, ["preset", "load", "mac-half"])
+        assert load_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("applied")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let no_name = fontlab.cli.run(p, ["preset", "save"])
+        assert no_name == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("preset save needs a name")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing = fontlab.cli.run(p, ["preset", "load", "missing"])
+        assert missing == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no preset 'missing'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let delete_code = fontlab.cli.run(p, ["preset", "delete", "mac-half"])
+        assert delete_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "deleted preset 'mac-half'\n"
+        assert fontlab.state.list_presets(p).is_empty()
+    }
+}
+
+test "cli exclude and clean-cache" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let list_code = fontlab.cli.run(p, ["exclude"])
+        assert list_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "no excluded apps\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_add = fontlab.cli.run(p, ["exclude", "add"])
+        assert empty_add == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("exclude add needs at least one")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_action = fontlab.cli.run(p, ["exclude", "bogus"])
+        assert bad_action == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: fontlab")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let add_code = fontlab.cli.run(p, ["exclude", "add", "1password"])
+        assert add_code == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("excluded")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cache_code = fontlab.cli.run(p, ["clean-cache"])
+        assert cache_code == 0
+        let cache_out = std.sys.Stdio.Capture.stdout_text()?
+        assert cache_out.starts_with("removed ")
+        assert cache_out.ends_with(" cached builds\n")
+    }
+}
