@@ -4,23 +4,551 @@ pub struct DesktopError {
     pub message: str
 }
 
+pub const SCHEMA: str = "org.gnome.desktop.interface"
 pub const SHELL_RESTART: str = "omarchy-restart-shell"
 pub const SHELL_NOTICE: str = "font files changed: press b in fontlab to restart the Omarchy shell (or: omarchy restart shell)"
 
-pub fn shell_restart_available() -> bool needs { std.sys.Env, std.sys.Fs } { false }
-pub fn restart_shell() needs { std.sys.Process } fails { DesktopError } { () }
-pub fn gsettings_values(st: Map<str, str>) -> Map<str, str> { let _ = st; Map.new() }
-pub fn gsettings_available() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } { false }
-pub fn gsettings_get(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = key; .None }
-pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } { let _ = st; false }
-pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } { () }
-pub fn gtk4_settings_values(st: Map<str, str>) -> Map<str, str> { let _ = st; Map.new() }
-pub fn merge_gtk4_settings(current: str, values: Option<Map<str, str>>) -> str { let _ = values; current.clone() }
-pub fn apply_gtk4_settings(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let _ = p; let _ = st; false }
-pub fn reset_gtk4_settings(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let _ = p; false }
-pub fn merged_freetype(current: Option<str>, st: Map<str, str>) -> Option<str> { let _ = current; let _ = st; .None }
-pub fn current_environment(p: fontlab.paths.Paths) -> Map<str, str> needs { std.sys.Fs } { let _ = p; Map.new() }
-pub fn freetype_properties(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
-pub fn environment_text(current_text: str, st: Map<str, str>) -> str { let _ = st; current_text.clone() }
-pub fn environment_pending(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } { let _ = p; let _ = st; false }
-pub fn apply_environment(p: fontlab.paths.Paths, st: Map<str, str>, interactive: bool) -> bool needs { std.sys.Fs, std.sys.Process } { let _ = p; let _ = st; let _ = interactive; false }
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+priv fn exit_detail(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit $code"
+        .Signal { number } => "signal $number"
+        _ => "unknown exit"
+    }
+}
+
+priv fn strip_single_quotes(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) == '\'' {
+        a += 1
+    }
+    while b > a && s.byte(b - 1) == '\'' {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn strip_env_quotes(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b {
+        let c = s.byte(a)
+        if c == '"' || c == '\'' {
+            a += 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let c = s.byte(b - 1)
+        if c == '"' || c == '\'' {
+            b -= 1
+        } else {
+            break
+        }
+    }
+    s[a..b].clone()
+}
+
+priv fn is_managed_env_key(key: str) -> bool {
+    key == "FREETYPE_PROPERTIES" || key == "QT_NO_SYNTHESIZED_BOLD"
+}
+
+priv fn managed_vars() -> Vec<str> {
+    ["FREETYPE_PROPERTIES", "QT_NO_SYNTHESIZED_BOLD"]
+}
+
+priv fn line_key(line: str) -> str {
+    let eq = line.find("=") catch { NotFound => return line.trim() }
+    line[0..eq].trim()
+}
+
+priv fn parse_env(text: str) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let eq = line.find("=") catch { NotFound => continue }
+        let key = line[0..eq].trim()
+        if is_managed_env_key(key) {
+            let raw = line[(eq + 1)..line.len()]
+            values.insert(key.clone(), strip_env_quotes(raw.trim()))
+        }
+    }
+    values
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn line_has_key(line: str, key: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && is_ws(line.byte(i)) {
+        i += 1
+    }
+    if i + key.len() > line.len() {
+        return false
+    }
+    for k in 0..key.len() {
+        if line.byte(i + k) != key.byte(k) {
+            return false
+        }
+    }
+    let j = i + key.len()
+    while j < line.len() && is_ws(line.byte(j)) {
+        j += 1
+    }
+    j < line.len() && line.byte(j) == '='
+}
+
+priv fn gtk4_managed_keys() -> Vec<str> {
+    [
+        "gtk-font-rendering",
+        "gtk-xft-antialias",
+        "gtk-xft-hinting",
+        "gtk-xft-hintstyle",
+        "gtk-xft-rgba",
+    ]
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_own_property(token: str) -> bool {
+    let prefixes: Vec<str> = [
+        "cff:no-stem-darkening=",
+        "cff:darkening-parameters=",
+        "autofitter:no-stem-darkening=",
+        "autofitter:darkening-parameters=",
+        "type1:no-stem-darkening=",
+        "type1:darkening-parameters=",
+        "t1cid:no-stem-darkening=",
+        "t1cid:darkening-parameters=",
+    ]
+    for i in 0..prefixes.len() {
+        if token.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn freetype_value(choice: str) -> Option<str> {
+    match choice {
+        "off" => .None
+        "cff" => .Some("cff:no-stem-darkening=0")
+        "all" => .Some("cff:no-stem-darkening=0 autofitter:no-stem-darkening=0")
+        "strong" => .Some("autofitter:no-stem-darkening=0 autofitter:darkening-parameters=500,400,1000,400,2500,400,4000,0 cff:no-stem-darkening=0 cff:darkening-parameters=500,400,1000,400,2500,400,4000,0 type1:no-stem-darkening=0 type1:darkening-parameters=500,400,1000,400,2500,400,4000,0 t1cid:no-stem-darkening=0 t1cid:darkening-parameters=500,400,1000,400,2500,400,4000,0")
+        "strong_small" => .Some("autofitter:no-stem-darkening=0 autofitter:darkening-parameters=500,500,1000,500,2500,400,4000,0 cff:no-stem-darkening=0 cff:darkening-parameters=500,500,1000,500,2500,400,4000,0 type1:no-stem-darkening=0 type1:darkening-parameters=500,500,1000,500,2500,400,4000,0 t1cid:no-stem-darkening=0 t1cid:darkening-parameters=500,500,1000,500,2500,400,4000,0")
+        _ => .None
+    }
+}
+
+priv fn desired_value(var: str, current: Option<str>, st: Map<str, str>) -> Option<str> {
+    if var == "FREETYPE_PROPERTIES" {
+        if (st.get("freetype_darkening") ?? "") == "keep" {
+            return current.clone()
+        }
+        return merged_freetype(current, st)
+    }
+    let choice = st.get("qt_no_synth_bold") ?? ""
+    if choice == "keep" {
+        return current.clone()
+    }
+    if choice == "on" {
+        return .Some("1")
+    }
+    .None
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => b.is_none()
+    }
+}
+
+pub fn shell_restart_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    fontlab.fsutil.which(SHELL_RESTART).is_some()
+}
+
+pub fn restart_shell() needs { std.sys.Process } fails { DesktopError } {
+    let cmd = std.sys.command(SHELL_RESTART)
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    let r = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail DesktopError { message: "${SHELL_RESTART} failed: ${kind.message()}" }
+    }
+    if !exit_ok(r.status) {
+        let source = if !r.stderr.is_empty() { r.stderr.clone() } else { r.stdout.clone() }
+        let trimmed = source.trim()
+        if trimmed.is_empty() {
+            fail DesktopError { message: "${SHELL_RESTART} failed" }
+        }
+        let lines = trimmed.lines()
+        let last = lines[lines.len() - 1]
+        fail DesktopError { message: last.clone() }
+    }
+    ()
+}
+
+pub fn gsettings_values(st: Map<str, str>) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    values.insert("font-antialiasing", "grayscale")
+    values.insert("font-hinting", st.get("hinting") ?? "")
+    values.insert("font-rendering", "manual")
+    values
+}
+
+pub fn gsettings_available() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if fontlab.fsutil.which("gsettings").is_none() {
+        return false
+    }
+    let cmd = std.sys.command("gsettings")
+    std.sys.arg(mut cmd, "list-keys")
+    std.sys.arg(mut cmd, SCHEMA)
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    exit_ok(r.status) && r.stdout.contains("font-hinting")
+}
+
+pub fn gsettings_get(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if fontlab.fsutil.which("gsettings").is_none() {
+        return .None
+    }
+    let cmd = std.sys.command("gsettings")
+    std.sys.arg(mut cmd, "get")
+    std.sys.arg(mut cmd, SCHEMA)
+    std.sys.arg(mut cmd, key)
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if exit_ok(r.status) {
+        return .Some(strip_single_quotes(r.stdout.trim()))
+    }
+    .None
+}
+
+pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } {
+    let values = gsettings_values(st)
+    let changed = false
+    for key in values.keys() {
+        let value = values.get(key) ?? ""
+        if gsettings_get(key) is .Some(current) {
+            if current != value {
+                let cmd = std.sys.command("gsettings")
+                std.sys.arg(mut cmd, "set")
+                std.sys.arg(mut cmd, SCHEMA)
+                std.sys.arg(mut cmd, key)
+                std.sys.arg(mut cmd, value)
+                let r = std.sys.Process.run_status(cmd) catch {
+                    std.sys.IoError { kind, .. } => fail DesktopError { message: "gsettings set ${SCHEMA} ${key} ${value} failed: ${kind.message()}" }
+                }
+                if !exit_ok(r.status) {
+                    let err = r.stderr.trim()
+                    let detail = if err.is_empty() { exit_detail(r.status) } else { err.clone() }
+                    fail DesktopError { message: "gsettings set ${SCHEMA} ${key} ${value} failed: ${detail}" }
+                }
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if gsettings_available() {
+        let keys: Vec<str> = ["font-antialiasing", "font-rgba-order", "font-hinting", "font-rendering"]
+        for i in 0..keys.len() {
+            let cmd = std.sys.command("gsettings")
+            std.sys.arg(mut cmd, "reset")
+            std.sys.arg(mut cmd, SCHEMA)
+            std.sys.arg(mut cmd, keys[i])
+            let _ = std.sys.Process.run_status(cmd) catch {
+                std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            }
+        }
+    }
+}
+
+pub fn gtk4_settings_values(st: Map<str, str>) -> Map<str, str> {
+    let hinting = st.get("hinting") ?? ""
+    let values: Map<str, str> = Map.new()
+    values.insert("gtk-font-rendering", "manual")
+    values.insert("gtk-xft-antialias", "1")
+    values.insert("gtk-xft-hinting", if hinting == "none" { "0" } else { "1" })
+    values.insert("gtk-xft-hintstyle", "hint$hinting")
+    values.insert("gtk-xft-rgba", "none")
+    values
+}
+
+pub fn merge_gtk4_settings(current: str, values: Option<Map<str, str>>) -> str {
+    let lines = current.lines()
+    let start: Option<u64> = .None
+    let end = lines.len()
+    for i in 0..lines.len() {
+        let s = lines[i].trim()
+        if s == "[Settings]" {
+            start = .Some(i)
+        } else if start is .Some(_) && s.starts_with("[") && s.ends_with("]") {
+            end = i
+            break
+        }
+    }
+    match values {
+        .None => {
+            if start is .None {
+                return current.clone()
+            }
+            let s_idx = start ?? 0
+            let managed = gtk4_managed_keys()
+            let section: Vec<str> = []
+            for j in (s_idx + 1)..end {
+                let ln = lines[j]
+                let key = line_key(ln)
+                if !contains_str(managed, key) {
+                    section.push(ln.clone())
+                }
+            }
+            let out: Vec<str> = []
+            for j in 0..s_idx {
+                out.push(lines[j].clone())
+            }
+            let any_section = false
+            for j in 0..section.len() {
+                if !section[j].trim().is_empty() {
+                    any_section = true
+                }
+            }
+            if any_section {
+                out.push("[Settings]")
+                for j in 0..section.len() {
+                    out.push(section[j].clone())
+                }
+            }
+            for j in end..lines.len() {
+                out.push(lines[j].clone())
+            }
+            let any_out = false
+            for j in 0..out.len() {
+                if !out[j].trim().is_empty() {
+                    any_out = true
+                }
+            }
+            if !any_out {
+                return ""
+            }
+            let joined = std.text.join(out, "\n")
+            let trimmed = joined.trim_end()
+            "${trimmed}\n"
+        }
+        .Some(vals) => {
+            let s_idx = if start is .Some(v) {
+                v
+            } else {
+                if !lines.is_empty() && !lines[lines.len() - 1].trim().is_empty() {
+                    lines.push("")
+                }
+                lines.push("[Settings]")
+                lines.len() - 1
+            }
+            let sec_end = if start is .Some(_) { end } else { lines.len() }
+            let section: Vec<str> = []
+            for j in (s_idx + 1)..sec_end {
+                section.push(lines[j].clone())
+            }
+            let keys = vals.keys()
+            for ki in 0..keys.len() {
+                let key = keys[ki]
+                let val = vals.get(key) ?? ""
+                let found = false
+                for idx in 0..section.len() {
+                    if line_has_key(section[idx], key) {
+                        section[idx] = "${key}=${val}"
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    section.push("${key}=${val}")
+                }
+            }
+            let out: Vec<str> = []
+            for j in 0..(s_idx + 1) {
+                out.push(lines[j].clone())
+            }
+            for j in 0..section.len() {
+                out.push(section[j].clone())
+            }
+            for j in sec_end..lines.len() {
+                out.push(lines[j].clone())
+            }
+            let joined = std.text.join(out, "\n")
+            let trimmed = joined.trim_end()
+            "${trimmed}\n"
+        }
+    }
+}
+
+pub fn apply_gtk4_settings(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = p.gtk4_settings()
+    let cur = if fontlab.fsutil.file_exists(path) {
+        fontlab.fsutil.read_text_lossy(path)?
+    } else {
+        ""
+    }
+    let new = merge_gtk4_settings(cur, .Some(gtk4_settings_values(st)))
+    fontlab.fsutil.write_if_changed(path, new)?
+}
+
+pub fn reset_gtk4_settings(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = p.gtk4_settings()
+    if !fontlab.fsutil.file_exists(path) {
+        return false
+    }
+    let cur = fontlab.fsutil.read_text_lossy(path)?
+    let new = merge_gtk4_settings(cur, .None)
+    if new.is_empty() {
+        return fontlab.fsutil.remove_file(path)
+    }
+    fontlab.fsutil.write_if_changed(path, new)?
+}
+
+pub fn merged_freetype(current: Option<str>, st: Map<str, str>) -> Option<str> {
+    let tokens: Vec<str> = []
+    if current is .Some(c) {
+        for tok in c.split_whitespace() {
+            if !is_own_property(tok) {
+                tokens.push(tok.clone())
+            }
+        }
+    }
+    let choice = st.get("freetype_darkening") ?? ""
+    if freetype_value(choice) is .Some(f) {
+        for tok in f.split_whitespace() {
+            tokens.push(tok.clone())
+        }
+    }
+    if tokens.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(tokens, " "))
+    }
+}
+
+pub fn current_environment(p: fontlab.paths.Paths) -> Map<str, str> needs { std.sys.Fs } {
+    if !fontlab.fsutil.file_exists(p.environment_file) {
+        return Map.new()
+    }
+    let text = fontlab.fsutil.read_text_lossy(p.environment_file) catch {
+        std.sys.IoError { .. } => return Map.new()
+    }
+    parse_env(text)
+}
+
+pub fn freetype_properties(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let current = current_environment(p).lookup("FREETYPE_PROPERTIES")
+    let cur_opt: Option<str> = if current is .Some(c) {
+        if c.is_empty() {
+            .None
+        } else {
+            .Some(std.text.join(c.split_whitespace(), " "))
+        }
+    } else {
+        .None
+    }
+    desired_value("FREETYPE_PROPERTIES", cur_opt, st)
+}
+
+pub fn environment_text(current_text: str, st: Map<str, str>) -> str {
+    let old = parse_env(current_text)
+    let lines: Vec<str> = []
+    for ln in current_text.lines() {
+        let key = line_key(ln)
+        if is_managed_env_key(key) {
+            continue
+        }
+        lines.push(ln.clone())
+    }
+    for var in managed_vars() {
+        let current = old.lookup(var)
+        let desired = desired_value(var, current, st)
+        if desired is .Some(v) {
+            if !v.is_empty() {
+                lines.push("${var}=\"${v}\"")
+            }
+        }
+    }
+    if lines.is_empty() {
+        ""
+    } else {
+        "${std.text.join(lines, "\n")}\n"
+    }
+}
+
+pub fn environment_pending(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let raw = current_environment(p)
+    let norm: Map<str, str> = Map.new()
+    for key in raw.keys() {
+        let v = raw.get(key) ?? ""
+        norm.insert(key.clone(), std.text.join(v.split_whitespace(), " "))
+    }
+    for var in managed_vars() {
+        let current = norm.lookup(var)
+        let desired = desired_value(var, current, st)
+        if !opt_str_eq(desired, current) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_environment(p: fontlab.paths.Paths, st: Map<str, str>, interactive: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !environment_pending(p, st) {
+        return true
+    }
+    let current = if fontlab.fsutil.file_exists(p.environment_file) {
+        fontlab.fsutil.read_text_lossy(p.environment_file) catch {
+            std.sys.IoError { .. } => ""
+        }
+    } else {
+        ""
+    }
+    let content = environment_text(current, st)
+    let tmp = "/tmp/fontlab-environment-${std.sys.Process.pid()}.tmp"
+    std.sys.Fs.write(tmp, std.bytes.of_str(content)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let cmd = std.sys.command("sudo")
+    if !interactive {
+        std.sys.arg(mut cmd, "-n")
+    }
+    std.sys.arg(mut cmd, "install")
+    std.sys.arg(mut cmd, "-m644")
+    std.sys.arg(mut cmd, tmp)
+    std.sys.arg(mut cmd, p.environment_file)
+    if interactive {
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+    }
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            let _ = fontlab.fsutil.remove_file(tmp)
+            return false
+        }
+    }
+    let ok = exit_ok(result.status)
+    let _ = fontlab.fsutil.remove_file(tmp)
+    ok
+}
