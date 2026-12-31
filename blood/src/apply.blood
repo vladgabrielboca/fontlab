@@ -17,14 +17,220 @@ pub fn Report.summary(r: Report) -> str {
     }
 }
 
-pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } { let _ = p; () }
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { ApplyError } {
-    let _ = p
-    let _ = st
-    let _ = system
-    Report { changed: [], notices: [] }
+pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } {
+    let parent = std.path.parent(p.installed_fonts()) catch { NotFound => return }
+    let cmd = std.sys.command("fc-cache")
+    std.sys.arg(mut cmd, parent)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
 }
+
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { ApplyError } {
+    let report = Report { changed: [], notices: [] }
+    let shim_rebuilt = false
+    let shim_no_cc = false
+    let src = p.chromium_src_dir()
+    if fontlab.chromium_conf.shim_stale(p, src) {
+        if fontlab.fsutil.which("cc") is .Some(_) {
+            _on_progress("shim")
+            let _ = fontlab.chromium_conf.build_shim(p, src, false) catch {
+                fontlab.chromium_conf.ShimBuildError { message } => fail ApplyError { message: "shim: ${message}" }
+            }
+            report.changed.push("shim")
+            shim_rebuilt = true
+        } else {
+            shim_no_cc = true
+        }
+    }
+
+    let ctx = fontlab.availability.detect(p)
+    let has_shim = ctx.shim
+    let (eff, ctx_notices) = ctx.effective(st.clone())
+    report.notices = ctx_notices
+    if shim_rebuilt {
+        report.notices.push("Chromium shim rebuilt: restart Chromium/Electron apps to load the new shim")
+    } else if shim_no_cc {
+        report.notices.push("Chromium shim source changed, but no C compiler (cc) was found")
+    }
+
+    _on_progress("fonts")
+    let fonts_install = fontlab.fonts.install(p, eff.clone(), _on_progress) catch {
+        fontlab.fonts.FontError { message } => fail ApplyError { message: "fonts: ${message}" }
+    }
+    let fonts_changed = fonts_install.0
+    let sets = fonts_install.1
+    if fonts_changed {
+        report.changed.push("fonts")
+    }
+    for fs in sets {
+        if fs.family.weight_key is .Some(wk) {
+            let wk_owned = wk.clone()
+            let val = eff.get(wk_owned.clone()) ?? "400"
+            if !fs.sources.is_empty() && val != "400" && fs.faces.is_empty() {
+                report.notices.push("${wk_owned}=${val} could not be built (missing source files for ${fs.family.id}; reinstall with: fontlab fonts install ${fs.family.id})")
+            }
+        }
+    }
+
+    _on_progress("fontconfig")
+    let (render, web) = fontlab.fontconfig.confs(p, eff.clone(), sets)
+    let conf_changed = false
+    let wrote_render = fontlab.fsutil.write_if_changed(p.render_conf(), render) catch {
+        std.sys.IoError { kind, path } => fail ApplyError { message: "fontconfig: ${kind} (${path})" }
+    }
+    if wrote_render {
+        conf_changed = true
+    }
+    match web {
+        .Some(w) => {
+            let wrote_web = fontlab.fsutil.write_if_changed(p.web_conf(), w) catch {
+                std.sys.IoError { kind, path } => fail ApplyError { message: "fontconfig: ${kind} (${path})" }
+            }
+            if wrote_web {
+                conf_changed = true
+            }
+        }
+        .None => {
+            if fontlab.fsutil.remove_file(p.web_conf()) {
+                conf_changed = true
+            }
+        }
+    }
+    if conf_changed {
+        report.changed.push("fontconfig")
+    }
+    if fonts_changed {
+        _on_progress("fc-cache")
+        fc_cache(p)
+        if fontlab.desktop.shell_restart_available() {
+            report.notices.push(fontlab.desktop.SHELL_NOTICE.clone())
+        }
+    }
+    if fontlab.fontconfig.freetype_darkening_on(p, eff.clone()) {
+        let non_slight: Vec<str> = []
+        for k in ["hinting", "mono_hinting"] {
+            let v = eff.get(k.clone()) ?? ""
+            if v != "slight" {
+                non_slight.push("${k}=${v}")
+            }
+        }
+        if !non_slight.is_empty() {
+            report.notices.push("FreeType autofitter stem darkening only applies at slight hinting (${std.text.join(non_slight, ", ")})")
+        }
+    }
+    if fontlab.chromium_conf.darkening_curve(p, eff.clone()).is_some() {
+        let ch = eff.get("chromium_hinting") ?? "slight"
+        if ch != "slight" {
+            report.notices.push("chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting=${ch})")
+        }
+        let gamma = eff.get("gamma") ?? "1.2"
+        let contrast = eff.get("contrast") ?? "0.2"
+        if gamma != "1.0" || contrast != "0.0" {
+            report.notices.push("chromium_darkening stacks with Skia gamma/contrast (gamma=${gamma}, contrast=${contrast}); set gamma=1.0 contrast=0.0 to match native FreeType")
+        }
+    }
+
+    _on_progress("chromium")
+    let had_session_env = fontlab.chromium_conf.session_env_enabled(p)
+    let had_qml_env = fontlab.chromium_conf.session_qml_env_enabled(p)
+    let chromium_changed = fontlab.chromium_conf.apply(p, eff.clone(), has_shim) catch {
+        std.sys.IoError { .. } => false
+    }
+    if chromium_changed {
+        report.changed.push("chromium")
+    }
+    if fontlab.chromium_conf.session_env_enabled(p) != had_session_env {
+        report.notices.push("Chromium shim added to or removed from the session: log out and back in so every app gets it")
+    }
+    if fontlab.chromium_conf.session_qml_env_enabled(p) != had_qml_env {
+        report.notices.push("Qt Quick native text changed: restart Qt Quick / QML apps or log out and back in")
+    }
+
+    _on_progress("vencord")
+    let vencord_changed = fontlab.vencord.apply(p, eff.clone()) catch {
+        std.sys.IoError { .. } => false
+    }
+    if vencord_changed {
+        report.changed.push("vencord")
+    }
+
+    _on_progress("gsettings")
+    if !p.is_test_home {
+        let gsettings_changed = fontlab.desktop.apply_gsettings(eff.clone()) catch {
+            fontlab.desktop.DesktopError { .. } => false
+        }
+        if gsettings_changed {
+            report.changed.push("gsettings")
+        }
+    }
+
+    _on_progress("gtk4")
+    let gtk4_changed = fontlab.desktop.apply_gtk4_settings(p, eff.clone()) catch {
+        std.sys.IoError { .. } => false
+    }
+    if gtk4_changed {
+        report.changed.push("gtk4")
+    }
+
+    if fontlab.desktop.environment_pending(p, eff.clone()) {
+        if fontlab.desktop.apply_environment(p, eff.clone(), system) {
+            report.changed.push("/etc/environment")
+            report.notices.push("/etc/environment changed: log out and back in to see it")
+        } else {
+            report.notices.push("/etc/environment needs sudo: press ! in fontlab, or run: fontlab apply --system")
+        }
+    }
+    report
+}
+
 pub fn uninstall(p: fontlab.paths.Paths, purge: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ApplyError } {
-    let _ = p; let _ = purge
-    []
+    let removed: Vec<str> = []
+    let had_env_d = fontlab.fsutil.file_exists(p.environment_d_conf())
+    let had_uwsm = fontlab.chromium_conf.uwsm_env_enabled(p)
+    let _ = fontlab.chromium_conf.remove_all(p) catch {
+        std.sys.IoError { .. } => false
+    }
+    if had_env_d {
+        removed.push(p.environment_d_conf())
+    }
+    if had_uwsm {
+        removed.push("fontlab block in ${p.session_env_conf()}")
+    }
+    let _ = fontlab.vencord.remove(p) catch {
+        std.sys.IoError { .. } => false
+    }
+    if fontlab.fsutil.remove_file(p.render_conf()) {
+        removed.push(p.render_conf())
+    }
+    if fontlab.fsutil.remove_file(p.web_conf()) {
+        removed.push(p.web_conf())
+    }
+    if fontlab.fsutil.file_exists(p.installed_fonts()) {
+        fontlab.fsutil.remove_tree_ignore(p.installed_fonts())
+        removed.push(p.installed_fonts())
+    }
+    if !p.is_test_home {
+        fontlab.desktop.reset_gsettings()
+    }
+    let gtk4_reset = fontlab.desktop.reset_gtk4_settings(p) catch {
+        std.sys.IoError { .. } => false
+    }
+    if gtk4_reset {
+        if !fontlab.fsutil.file_exists(p.gtk4_settings()) {
+            removed.push(p.gtk4_settings())
+        } else {
+            removed.push("fontlab keys in ${p.gtk4_settings()}")
+        }
+    }
+    if purge {
+        for d in [p.sources(), p.cache_dir(), p.config_dir()] {
+            if fontlab.fsutil.file_exists(d) {
+                fontlab.fsutil.remove_tree_ignore(d)
+                removed.push(d.clone())
+            }
+        }
+    }
+    fc_cache(p)
+    removed
 }
