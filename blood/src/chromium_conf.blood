@@ -4,6 +4,9 @@ pub struct ShimBuildError {
     pub message: str
 }
 
+pub const SESSION_START: str = "# fontlab start: Chromium text shim for the whole session. Remove with: fontlab uninstall"
+pub const SESSION_END: str = "# fontlab end"
+
 pub fn browsers() -> Vec<str> {
     [
         "chromium", "chromium-browser", "google-chrome-stable", "google-chrome",
@@ -11,28 +14,966 @@ pub fn browsers() -> Vec<str> {
     ]
 }
 
-pub fn browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } { .None }
-pub fn freetype_curve(properties: Option<str>) -> Option<[i32; 8]> { let _ = properties; .None }
-pub fn darkening_curve(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<[i32; 8]> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
-pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
-pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
-pub fn gtk_ui_family(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; .None }
-pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; let _ = st; "" }
-pub fn hint_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
-pub fn grayscale_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
-pub fn darkening_shields(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
-pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; let _ = st; .None }
-pub fn private_fonts_conf(p: fontlab.paths.Paths, rules: str, user_confs: Vec<str>, preview_fonts: str) -> str needs { std.sys.Fs } { let _ = p; let _ = rules; let _ = user_confs; let _ = preview_fonts; "" }
-pub fn environment_d_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> { let _ = p; let _ = on; let _ = qml_native; .None }
-pub fn session_env_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> { let _ = p; let _ = on; let _ = qml_native; .None }
-pub fn merged_ld_preload(current: Option<str>, shim: Option<str>) -> Option<str> { let _ = current; let _ = shim; .None }
-pub fn session_shim_active() -> bool needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } { false }
-pub fn uwsm_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
-pub fn session_qml_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
-pub fn session_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
-pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; let _ = on; let _ = qml_native; false }
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; let _ = st; let _ = shim; false }
-pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; false }
-pub fn shim_source_hash(src_dir: str) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys } { let _ = src_dir; .None }
-pub fn shim_stale(p: fontlab.paths.Paths, src_dir: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = src_dir; false }
-pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { ShimBuildError } { let _ = p; let _ = src_dir; let _ = force; false }
+priv fn sv(st: Map<str, str>, key: str, fallback: str) -> str {
+    match st.lookup(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    if !fontlab.fsutil.file_exists(path) {
+        return ""
+    }
+    fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind is .File {
+        return (st.mode & 0o111u16) != 0
+    }
+    if st.kind is .Symlink {
+        let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+        let st2 = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+        return st2.kind is .File && (st2.mode & 0o111u16) != 0
+    }
+    false
+}
+
+priv fn find_executable(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") {
+        return if is_executable_file(name) { .Some(name.clone()) } else { .None }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for dir in path_env.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, name)
+        if is_executable_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for app in browsers() {
+        let cand = "/usr/bin/$app"
+        if fontlab.fsutil.file_exists(cand) {
+            return .Some(cand)
+        }
+    }
+    for app in browsers() {
+        if fontlab.fsutil.which(app) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn default_freetype_curve() -> [i32; 8] {
+    fontlab.settings.darken_curve("freetype") ?? [500, 400, 1000, 275, 1667, 275, 2333, 0]
+}
+
+pub fn freetype_curve(properties: Option<str>) -> Option<[i32; 8]> {
+    let props = match properties {
+        .Some(v) => v,
+        .None => "",
+    }
+    let no_stem: Option<str> = .None
+    let params: Option<str> = .None
+    for raw_tok in props.split_whitespace() {
+        let tok = raw_tok.trim()
+        let eq = tok.find("=") catch { NotFound => continue }
+        let key = tok[0..eq]
+        let val = tok[(eq + 1)..tok.len()].clone()
+        if key == "autofitter:no-stem-darkening" {
+            no_stem = .Some(val)
+        } else if key == "autofitter:darkening-parameters" {
+            params = .Some(val)
+        }
+    }
+    let stem = match no_stem {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if stem != "0" {
+        return .None
+    }
+    let raw_params = match params {
+        .Some(v) => v,
+        .None => return .Some(default_freetype_curve()),
+    }
+    let parts = raw_params.split(",")
+    if parts.len() != 8 {
+        return .Some(default_freetype_curve())
+    }
+    let curve: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8u64 {
+        let tok = parts[i].trim()
+        let n = std.num.parse_i32(tok) catch { _ => return .Some(default_freetype_curve()) }
+        curve[i] = n
+    }
+    .Some(curve)
+}
+
+pub fn darkening_curve(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<[i32; 8]> needs { std.sys.Fs } {
+    let choice = sv(st, "chromium_darkening", "off")
+    if choice == "off" {
+        return .None
+    }
+    if choice == "match" {
+        return freetype_curve(fontlab.desktop.freetype_properties(p, st))
+    }
+    fontlab.settings.darken_curve(choice)
+}
+
+pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let wf = fontlab.settings.web_font(sv(st, "web_fonts", "system"))
+    let pkg_id = match wf {
+        .Some(w) => match w.package {
+            .Some(id) => id,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let var_name = match fontlab.packages.by_id(pkg_id) {
+        .Some(pkg) => {
+            if pkg.variable_files.is_empty() {
+                return .None
+            }
+            pkg.variable_files[0].clone()
+        }
+        .None => {
+            if pkg_id == "inter" {
+                "InterVariable.ttf".clone()
+            } else {
+                return .None
+            }
+        }
+    }
+    let dir = std.path.join(fontlab.packages.pkg_root(p, pkg_id), "variable")
+    let path = std.path.join(dir, var_name)
+    if fontlab.fsutil.file_exists(path) {
+        .Some(path)
+    } else {
+        .None
+    }
+}
+
+pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let contrast = sv(st, "contrast", "0.2")
+    let gamma = sv(st, "gamma", "1.2")
+    let curve = darkening_curve(p, st)
+    let ui = fontlab.settings.ui_weight_value(sv(st, "browser_ui_darkening", "off"))
+    if contrast == "0.2" && gamma == "1.2" && curve.is_none() && ui.is_none() {
+        return .None
+    }
+    let out = "CONTRAST=$contrast\n"
+    out.push("GAMMA=$gamma\n")
+    if curve is .Some(c) {
+        out.push("FREETYPE=1\nDARKEN_PARAMS=")
+        for i in 0..8u64 {
+            if i > 0 {
+                out.push(",")
+            }
+            std.text.push_i64(mut out, c[i].to_i64())
+        }
+        out.push("\n")
+    }
+    if ui is .Some(weight) {
+        out.push("UI_WEIGHT=$weight\n")
+        if ui_var_font(p, st) is .Some(var_path) {
+            out.push("UI_VAR_FONT=$var_path\n")
+        }
+    }
+    .Some(out)
+}
+
+priv fn strip_font_size(name: str) -> str {
+    let s = name.trim()
+    let end = s.len()
+    let cut = end
+    while cut > 0 {
+        let b = s.byte(cut - 1)
+        if (b >= '0' && b <= '9') || b == '.' {
+            cut -= 1
+        } else {
+            break
+        }
+    }
+    if cut < end {
+        let ws = cut
+        while ws > 0 {
+            let b = s.byte(ws - 1)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                ws -= 1
+            } else {
+                break
+            }
+        }
+        if ws < cut && ws > 0 {
+            return s[0..ws].trim().clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn gtk_ini_font(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs } {
+    let versions: Vec<str> = ["gtk-4.0", "gtk-3.0"]
+    for ver in versions {
+        let ini = std.path.join(std.path.join(p.config_root, ver), "settings.ini")
+        if !fontlab.fsutil.is_file(ini) {
+            continue
+        }
+        let text = fontlab.fsutil.read_text_lossy(ini) catch { std.sys.IoError { .. } => continue }
+        for line in text.lines() {
+            let eq = line.find("=") catch { NotFound => continue }
+            let key = line[0..eq].trim()
+            if key != "gtk-font-name" {
+                continue
+            }
+            let mut_val = line[(eq + 1)..line.len()].trim()
+            while mut_val.len() > 0 && (mut_val.byte(0) == '"' || mut_val.byte(0) == '\'') {
+                mut_val = mut_val[1..mut_val.len()].clone()
+            }
+            while mut_val.len() > 0 && (mut_val.byte(mut_val.len() - 1) == '"' || mut_val.byte(mut_val.len() - 1) == '\'') {
+                mut_val = mut_val[0..(mut_val.len() - 1)].clone()
+            }
+            if mut_val.is_empty() {
+                return .None
+            }
+            return .Some(mut_val)
+        }
+    }
+    .None
+}
+
+pub fn gtk_ui_family(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let name_opt: Option<str> = if !p.is_test_home {
+        match fontlab.desktop.gsettings_get("font-name") {
+            .Some(v) => if v.is_empty() { gtk_ini_font(p) } else { .Some(v) },
+            .None => gtk_ini_font(p),
+        }
+    } else {
+        gtk_ini_font(p)
+    }
+    let name = match name_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let family = strip_font_size(name)
+    if family.is_empty() {
+        .None
+    } else {
+        .Some(family)
+    }
+}
+
+pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target = match fontlab.settings.web_font(sv(st, "web_fonts", "system")) {
+        .Some(w) => match w.system_ui {
+            .Some(t) => t,
+            .None => return "",
+        },
+        .None => return "",
+    }
+    let ui = match gtk_ui_family(p) {
+        .Some(f) => f,
+        .None => return "",
+    }
+    if ui == target {
+        return ""
+    }
+    let ui_x = fontlab.fsutil.xml_escape(ui)
+    let target_x = fontlab.fsutil.xml_escape(target)
+    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_x. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
+}
+
+pub fn hint_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } {
+    let style = sv(st, "chromium_hinting", "slight")
+    let desk = sv(st, "hinting", "slight")
+    let mono = sv(st, "mono_hinting", "slight")
+    if style == desk && style == mono {
+        return ""
+    }
+    let out = "  <!-- Chromium: grid fitting kept apart from the rest of the desktop. -->\n  <match target=\"font\">\n"
+    out.push(fontlab.fontconfig.hint_edits(style, "    "))
+    out.push("  </match>\n")
+    if fontlab.fontconfig.darkening_on(p, st) || darkening_curve(p, st).is_some() {
+        out.push(fontlab.fontconfig.icon_rules())
+    }
+    out
+}
+
+pub fn grayscale_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } {
+    if darkening_curve(p, st).is_none() && fontlab.settings.ui_weight_value(sv(st, "browser_ui_darkening", "off")).is_none() {
+        return ""
+    }
+    "  <!-- FreeType shim requires grayscale A8 masks. -->\n  <match target=\"font\">\n    <edit name=\"antialias\" mode=\"assign\"><bool>true</bool></edit>\n    <edit name=\"rgba\" mode=\"assign\"><const>none</const></edit>\n  </match>\n"
+}
+
+pub fn darkening_shields(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } {
+    if darkening_curve(p, st).is_none() {
+        return ""
+    }
+    let out = fontlab.fontconfig.icon_rules()
+    out.push(fontlab.fontconfig.darkening_rejects_xml())
+    out
+}
+
+priv fn document(body: str) -> str {
+    let out = "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<!-- Generated by fontlab for Chromium-family apps. Do not edit; run fontlab. -->\n<fontconfig>\n"
+    out.push(body)
+    out.push("</fontconfig>\n")
+    out
+}
+
+pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let hint = hint_rule(p, st)
+    let has_hint = !hint.is_empty()
+    let curve = darkening_curve(p, st)
+    let shields = if has_hint && curve.is_some() {
+        fontlab.fontconfig.darkening_rejects_xml()
+    } else {
+        darkening_shields(p, st)
+    }
+    let rules = grayscale_rule(p, st)
+    rules.push(hint)
+    rules.push(shields)
+    rules.push(system_ui_rule(p, st))
+    if rules.is_empty() {
+        return .None
+    }
+    let fonts_conf_path = std.path.join(
+        std.path.parent(p.system_fontconfig_dir) catch { NotFound => "" },
+        "fonts.conf",
+    )
+    let body = "  <include ignore_missing=\"yes\">${fontlab.fsutil.xml_escape(fonts_conf_path)}</include>\n"
+    body.push(rules)
+    .Some(document(body))
+}
+
+pub fn private_fonts_conf(p: fontlab.paths.Paths, rules: str, user_confs: Vec<str>, preview_fonts: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(p.system_fontconfig_dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name.ends_with(".conf") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let body = ""
+    let rules_added = false
+    for name in names {
+        if name == "50-user.conf" {
+            for uc in user_confs {
+                body.push("  <include ignore_missing=\"yes\">${fontlab.fsutil.xml_escape(uc)}</include>\n")
+            }
+            body.push(rules)
+            rules_added = true
+        } else {
+            let path = std.path.join(p.system_fontconfig_dir, name)
+            body.push("  <include ignore_missing=\"yes\">${fontlab.fsutil.xml_escape(path)}</include>\n")
+        }
+    }
+    if !rules_added {
+        body.push(rules)
+    }
+    body.push("  <selectfont><rejectfont><glob>${fontlab.fsutil.xml_escape(p.installed_fonts())}/*</glob></rejectfont></selectfont>\n")
+    let out = "  <dir>/usr/share/fonts</dir>\n  <dir>/usr/local/share/fonts</dir>\n  <dir prefix=\"xdg\">fonts</dir>\n  <dir>${fontlab.fsutil.xml_escape(preview_fonts)}</dir>\n  <cachedir>/var/cache/fontconfig</cachedir>\n  <cachedir prefix=\"xdg\">fontconfig</cachedir>\n"
+    out.push(body)
+    document(out)
+}
+
+pub fn environment_d_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> {
+    if !on && !qml_native {
+        return .None
+    }
+    let out = "# Generated by fontlab. Remove with: fontlab uninstall\n"
+    if on {
+        out.push("LD_PRELOAD=${p.shim()}$${LD_PRELOAD:+:$$LD_PRELOAD}\n")
+    }
+    if qml_native {
+        out.push("QML_DISABLE_DISTANCEFIELD=1\n")
+        out.push("QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n")
+    }
+    .Some(out)
+}
+
+pub fn session_env_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> {
+    if !on && !qml_native {
+        return .None
+    }
+    let out = "${SESSION_START}\n"
+    if on {
+        let shim = p.shim()
+        out.push("case \":$${LD_PRELOAD-}:\" in\n")
+        out.push("  *:$shim:*) ;;\n")
+        out.push("  *) export LD_PRELOAD=\"$shim$${LD_PRELOAD:+:$$LD_PRELOAD}\" ;;\n")
+        out.push("esac\n")
+    }
+    if qml_native {
+        out.push("export QML_DISABLE_DISTANCEFIELD=\"1\"\n")
+        out.push("export QT_SCALE_FACTOR_ROUNDING_POLICY=\"PassThrough\"\n")
+    }
+    out.push("${SESSION_END}\n")
+    .Some(out)
+}
+
+pub fn merged_ld_preload(current: Option<str>, shim: Option<str>) -> Option<str> {
+    let items: Vec<str> = []
+    if current is .Some(cur) {
+        for part in cur.split(":") {
+            if !part.is_empty() && !part.contains("fontlab-text-shim.so") {
+                items.push(part.clone())
+            }
+        }
+    }
+    let final_items: Vec<str> = []
+    if shim is .Some(s) {
+        if !s.is_empty() {
+            final_items.push(s.clone())
+        }
+    }
+    for item in items {
+        final_items.push(item.clone())
+    }
+    if final_items.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(final_items, ":"))
+    }
+}
+
+priv fn is_numeric_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_compositor(name: str) -> bool {
+    match name {
+        "Hyprland" | "sway" | "gnome-shell" | "kwin_wayland" | "kwin_x11" |
+        "niri" | "river" | "labwc" | "wayfire" | "xfwm4" | "i3" => true
+        _ => false
+    }
+}
+
+priv fn compositor_has_shim() -> bool needs { std.sys.Fs, fontlab.posix.Sys } {
+    if !fontlab.fsutil.is_dir("/proc") {
+        return false
+    }
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return false }
+    let uid = fontlab.posix.getuid()
+    for entry in entries {
+        if !is_numeric_name(entry.name) {
+            continue
+        }
+        let dir = std.path.join("/proc", entry.name)
+        let puid = match fontlab.posix.stat_uid(dir) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if puid != uid {
+            continue
+        }
+        let comm = fontlab.fsutil.read_text_lossy(std.path.join(dir, "comm")) catch { std.sys.IoError { .. } => continue }
+        let cname = comm.trim()
+        if !is_compositor(cname) {
+            continue
+        }
+        let env = fontlab.fsutil.read_text_lossy(std.path.join(dir, "environ")) catch { std.sys.IoError { .. } => continue }
+        for item in env.split("\0") {
+            if item.starts_with("LD_PRELOAD=") && item.contains("fontlab-text-shim.so") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn session_shim_active() -> bool needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } {
+    if std.sys.Env.var("LD_PRELOAD") is .Some(v) {
+        if v.contains("fontlab-text-shim.so") {
+            return true
+        }
+    }
+    compositor_has_shim()
+}
+
+priv fn session_block_text(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs } {
+    let path = p.session_env_conf()
+    if !fontlab.fsutil.file_exists(path) {
+        return .None
+    }
+    let text = fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => return .None }
+    let start = text.find("# fontlab start") catch { NotFound => return .None }
+    let end_rel = text.find_from("# fontlab end", start) catch { NotFound => return .None }
+    let end_base = end_rel + "# fontlab end".len()
+    let end_pos = if end_base < text.len() && text.byte(end_base) == '\n' {
+        end_base + 1
+    } else {
+        end_base
+    }
+    .Some(text[start..end_pos].clone())
+}
+
+pub fn uwsm_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+    match session_block_text(p) {
+        .Some(s) => {
+            if !s.starts_with("# fontlab start") {
+                false
+            } else {
+                !s.is_empty()
+            }
+        }
+        .None => false,
+    }
+}
+
+pub fn session_qml_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+    let env_d = read_or_empty(p.environment_d_conf())
+    if env_d.contains("QML_DISABLE_DISTANCEFIELD=") {
+        return true
+    }
+    if session_block_text(p) is .Some(s) {
+        if s.contains("QML_DISABLE_DISTANCEFIELD=") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn session_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+    let env_d = read_or_empty(p.environment_d_conf())
+    if env_d.contains("fontlab-text-shim.so") {
+        return true
+    }
+    if session_block_text(p) is .Some(s) {
+        if s.contains("fontlab-text-shim.so") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uwsm_present(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let parent = std.path.parent(p.session_env_conf()) catch { NotFound => "" }
+    if !parent.is_empty() && fontlab.fsutil.is_dir(parent) {
+        return true
+    }
+    find_executable("uwsm").is_some()
+}
+
+priv fn qml_keys() -> Vec<str> {
+    ["QML_DISABLE_DISTANCEFIELD", "QT_SCALE_FACTOR_ROUNDING_POLICY"]
+}
+
+priv fn qml_values() -> Vec<str> {
+    ["1", "PassThrough"]
+}
+
+priv fn run_argv(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn output_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn run_argv_ok(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let out = run_argv(argv) catch { std.sys.IoError { .. } => return false }
+    output_ok(out)
+}
+
+priv fn exit_description(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+priv fn build_error_message(prefix: str, out: std.sys.Output) -> str {
+    let raw = if !out.stderr.trim().is_empty() {
+        out.stderr.clone()
+    } else {
+        out.stdout.clone()
+    }
+    let trimmed = raw.trim()
+    let lines = trimmed.split("\n")
+    if lines.is_empty() {
+        "${prefix}${exit_description(out.status)}"
+    } else {
+        "${prefix}${lines[lines.len() - 1].clone()}"
+    }
+}
+
+priv fn systemd_env() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if find_executable("systemctl").is_none() {
+        return .None
+    }
+    let argv: Vec<str> = ["systemctl", "--user", "show-environment"]
+    let out = run_argv(argv) catch { std.sys.IoError { .. } => return .None }
+    if !output_ok(out) {
+        return .None
+    }
+    let env: Map<str, str> = Map.new()
+    for line in out.stdout.lines() {
+        let eq = line.find("=") catch { NotFound => continue }
+        let key = line[0..eq].clone()
+        let mut_val = line[(eq + 1)..line.len()].clone()
+        if mut_val.len() >= 3 && mut_val.starts_with("$'") && mut_val.ends_with("'") {
+            mut_val = mut_val[2..(mut_val.len() - 1)].clone()
+        }
+        env.insert(key, mut_val)
+    }
+    .Some(env)
+}
+
+priv fn sync_systemd_session_env(p: fontlab.paths.Paths, enabled: bool, qml_native: bool, unset_qml: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if p.is_test_home {
+        return false
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h != p.home {
+            return false
+        }
+    }
+    let env = match systemd_env() {
+        .Some(m) => m,
+        .None => return false,
+    }
+    let to_set: Vec<str> = []
+    let to_unset: Vec<str> = []
+
+    let cur_lp = env.lookup("LD_PRELOAD") ?? ""
+    let old_lp: Option<str> = if cur_lp.is_empty() { .None } else { .Some(cur_lp.clone()) }
+    let want_lp = merged_ld_preload(old_lp.clone(), if enabled { .Some(p.shim()) } else { .None })
+    let lp_changed = match (old_lp, want_lp.clone()) {
+        (.None, .None) => false,
+        (.Some(a), .Some(b)) => a != b,
+        _ => true,
+    }
+    if lp_changed {
+        if want_lp is .Some(v) {
+            to_set.push("LD_PRELOAD=$v")
+        } else {
+            to_unset.push("LD_PRELOAD")
+        }
+    }
+
+    if qml_native {
+        let keys = qml_keys()
+        let vals = qml_values()
+        for i in 0..keys.len() {
+            let cur = env.lookup(keys[i])
+            let want = vals[i].clone()
+            let same = match cur {
+                .Some(v) => v == want,
+                .None => false,
+            }
+            if !same {
+                to_set.push("${keys[i]}=$want")
+            }
+        }
+    } else if unset_qml {
+        for key in qml_keys() {
+            if env.contains(key) {
+                to_unset.push(key.clone())
+            }
+        }
+    }
+
+    let changed = false
+    if !to_set.is_empty() {
+        let argv: Vec<str> = ["systemctl", "--user", "set-environment"]
+        for item in to_set {
+            argv.push(item.clone())
+        }
+        if run_argv_ok(argv) {
+            changed = true
+        }
+    }
+    if !to_unset.is_empty() {
+        let argv: Vec<str> = ["systemctl", "--user", "unset-environment"]
+        for item in to_unset {
+            argv.push(item.clone())
+        }
+        if run_argv_ok(argv) {
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let had_qml = session_qml_env_enabled(p)
+    let env_d = p.environment_d_conf()
+    let env_text = environment_d_text(p, on, qml_native)
+    let changed = false
+    match env_text {
+        .Some(t) => {
+            let ch = fontlab.fsutil.write_if_changed(env_d, t) catch { std.sys.IoError { .. } => false }
+            if ch {
+                changed = true
+            }
+        }
+        .None => {
+            if fontlab.fsutil.remove_file(env_d) {
+                changed = true
+            }
+        }
+    }
+
+    let pconf = p.session_env_conf()
+    match session_env_text(p, on, qml_native) {
+        .Some(block) => {
+            if uwsm_present(p) {
+                let old = read_or_empty(pconf)
+                let new = fontlab.fsutil.replace_block(old, "# fontlab start", "# fontlab end", .Some(block))
+                if new != old {
+                    let ch = fontlab.fsutil.write_if_changed(pconf, new) catch { std.sys.IoError { .. } => false }
+                    if ch {
+                        changed = true
+                    }
+                }
+            }
+        }
+        .None => {
+            if fontlab.fsutil.file_exists(pconf) {
+                let old = read_or_empty(pconf)
+                let new = fontlab.fsutil.replace_block(old, "# fontlab start", "# fontlab end", .None)
+                if new != old {
+                    if !new.is_empty() {
+                        let ch = fontlab.fsutil.write_if_changed(pconf, new) catch { std.sys.IoError { .. } => false }
+                        if ch {
+                            changed = true
+                        }
+                    } else {
+                        if fontlab.fsutil.remove_file(pconf) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sync_systemd_session_env(p, on, qml_native, had_qml && !qml_native) {
+        changed = true
+    }
+    changed
+}
+
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let qml_native = sv(st, "qml_native_text", "off") == "on"
+    let changed = false
+    if !shim {
+        if fontlab.fsutil.remove_file(p.chromium_text_conf()) {
+            changed = true
+        }
+        if fontlab.fsutil.remove_file(p.chromium_fonts_conf()) {
+            changed = true
+        }
+        if apply_session_env(p, false, qml_native) {
+            changed = true
+        }
+        return changed
+    }
+    match text_conf(p, st) {
+        .Some(text) => {
+            let ch = fontlab.fsutil.write_if_changed(p.chromium_text_conf(), text)?
+            if ch {
+                changed = true
+            }
+        }
+        .None => {
+            if fontlab.fsutil.remove_file(p.chromium_text_conf()) {
+                changed = true
+            }
+        }
+    }
+    match fonts_conf(p, st) {
+        .Some(conf) => {
+            let ch = fontlab.fsutil.write_if_changed(p.chromium_fonts_conf(), conf)?
+            if ch {
+                changed = true
+            }
+        }
+        .None => {
+            if fontlab.fsutil.remove_file(p.chromium_fonts_conf()) {
+                changed = true
+            }
+        }
+    }
+    if apply_session_env(p, true, qml_native) {
+        changed = true
+    }
+    changed
+}
+
+pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let changed = false
+    if fontlab.fsutil.remove_file(p.chromium_text_conf()) {
+        changed = true
+    }
+    if fontlab.fsutil.remove_file(p.chromium_fonts_conf()) {
+        changed = true
+    }
+    if apply_session_env(p, false, false) {
+        changed = true
+    }
+    changed
+}
+
+pub fn shim_source_hash(src_dir: str) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys } {
+    let c_file = std.path.join(src_dir, "text-shim.c")
+    if !fontlab.fsutil.is_file(c_file) {
+        return .None
+    }
+    let h = std.crypto.Sha256.new()
+    let arch = if fontlab.posix.arch_is_x86_64() { "x86_64" } else { "other" }
+    h.update(arch)
+    h.update("\0")
+    let names: Vec<str> = ["text-shim.c", "Makefile"]
+    for name in names {
+        let f = std.path.join(src_dir, name)
+        if fontlab.fsutil.is_file(f) {
+            let bytes = std.sys.Fs.read(f) catch { std.sys.IoError { .. } => return .None }
+            h.update(name)
+            h.update("\0")
+            h.update(bytes)
+            h.update("\0")
+        }
+    }
+    let digest = h.finish()
+    .Some(std.enc.hex_str_in(digest, .Lower))
+}
+
+pub fn shim_stale(p: fontlab.paths.Paths, src_dir: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys } {
+    if !fontlab.fsutil.file_exists(p.shim()) {
+        return false
+    }
+    let c_file = std.path.join(src_dir, "text-shim.c")
+    if !fontlab.fsutil.is_file(c_file) {
+        return false
+    }
+    if fontlab.fsutil.is_file(p.shim_stamp()) {
+        let want = shim_source_hash(src_dir)
+        let cur = (fontlab.fsutil.read_text_lossy(p.shim_stamp()) catch { std.sys.IoError { .. } => "" }).trim().clone()
+        return match want {
+            .Some(w) => w != cur,
+            .None => false,
+        }
+    }
+    let shim_st = std.sys.Fs.stat(p.shim()) catch { std.sys.IoError { .. } => return false }
+    let c_st = std.sys.Fs.stat(c_file) catch { std.sys.IoError { .. } => return false }
+    let src_mtime = c_st.modified.ns
+    let makefile = std.path.join(src_dir, "Makefile")
+    let final_mtime = if fontlab.fsutil.is_file(makefile) {
+        let m_st = std.sys.Fs.stat(makefile) catch { std.sys.IoError { .. } => return false }
+        if m_st.modified.ns > src_mtime { m_st.modified.ns } else { src_mtime }
+    } else {
+        src_mtime
+    }
+    final_mtime > shim_st.modified.ns
+}
+
+pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { ShimBuildError } {
+    let d = src_dir
+    let c_file = std.path.join(d, "text-shim.c")
+    if !fontlab.fsutil.is_file(c_file) {
+        fail ShimBuildError { message: "shim source not found: $c_file" }
+    }
+    if !force && fontlab.fsutil.file_exists(p.shim()) && !shim_stale(p, d) {
+        return false
+    }
+    if find_executable("cc").is_none() {
+        fail ShimBuildError { message: "no C compiler (cc) found; install gcc and try again" }
+    }
+    std.sys.Fs.make_dir_all(p.runtime_dir()) catch {
+        std.sys.IoError { .. } => fail ShimBuildError { message: "could not create ${p.runtime_dir()}" }
+    }
+
+    let tmp = ""
+    let found = false
+    let pid = std.sys.Process.pid()
+    for i in 0..1000u64 {
+        let cand = std.path.join(p.runtime_dir(), ".fontlab-text-shim.so.$pid.$i")
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => true }
+        if !exists {
+            tmp = cand
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail ShimBuildError { message: "could not create temporary shim file in ${p.runtime_dir()}" }
+    }
+    defer fontlab.fsutil.remove_file(tmp)
+
+    let makefile = std.path.join(d, "Makefile")
+    let use_make = find_executable("make").is_some()
+        && fontlab.fsutil.is_file(makefile)
+        && fontlab.posix.access_writable(d)
+    if use_make {
+        let argv: Vec<str> = ["make", "-B", "-s", "-C", d.clone()]
+        let out = run_argv(argv) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not run make" } }
+        if !output_ok(out) {
+            fail ShimBuildError { message: build_error_message("shim build failed: ", out) }
+        }
+        let built = std.path.join(d, "fontlab-text-shim.so")
+        let bytes = std.sys.Fs.read(built) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: make did not produce $built" } }
+        std.sys.Fs.write(tmp, bytes) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not write $tmp" } }
+    } else {
+        let argv: Vec<str> = ["cc", "-O2", "-Wall", "-Wextra"]
+        if fontlab.posix.arch_is_x86_64() {
+            argv.push("-fcf-protection=branch".clone())
+        }
+        argv.push("-shared".clone())
+        argv.push("-fPIC".clone())
+        argv.push("-Wl,--as-needed".clone())
+        argv.push("-Wl,-Bsymbolic-functions".clone())
+        argv.push("-Wl,-z,lazy".clone())
+        argv.push("-s".clone())
+        argv.push("-o".clone())
+        argv.push(tmp.clone())
+        argv.push(c_file.clone())
+        argv.push("-ldl".clone())
+        let out = run_argv(argv) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not run cc" } }
+        if !output_ok(out) {
+            fail ShimBuildError { message: build_error_message("shim build failed: ", out) }
+        }
+    }
+    if !fontlab.posix.chmod(tmp, 0o755) {
+        fail ShimBuildError { message: "shim build failed: could not chmod $tmp" }
+    }
+    std.sys.Fs.rename(tmp, p.shim()) catch {
+        std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not install ${p.shim()}" }
+    }
+    match shim_source_hash(d) {
+        .Some(digest) => {
+            let _ = fontlab.fsutil.write_if_changed(p.shim_stamp(), "${digest}\n") catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "could not write ${p.shim_stamp()}" }
+            }
+        }
+        .None => {}
+    }
+    true
+}
