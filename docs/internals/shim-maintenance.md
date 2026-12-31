@@ -32,7 +32,7 @@ Match the browser's Chromium milestone (`brave --version` / `chrome --version`) 
 | Fontations vtable | Auto | `vt[2]` = `generateMetrics`, `vt[3]` = `generateImage`, `vt[0..6]` in `.text` (and `DT_RELA` `R_X86_64_RELATIVE` on disk for cache warming) |
 | `ctx->fBridgeFontRef` | Auto | First `mov disp32(%rsi/%r14), %rdi` in `generateMetrics` (`0x70..0x180`, 8-byte aligned; typically `+0xb8`) |
 | `ctx->fBridgeNormalizedCoords` | Auto | Smallest `mov disp32(%base), %dst` in `(bref, bref+32]` within 900 bytes of `generateMetrics` (typically `+0xc0`) |
-| `BridgeNormalizedCoords` layout | Auto | Inline (LTO) or first `%rsi` callee (`unhinted_advance_width_or_zero`): `mov disp8(%reg), %r64; ...; cmp $9, %r64` → `SmallVec` at `disp8 - 0x10`; else `enum` at `+0x0` |
+| `BridgeNormalizedCoords` layout | Auto | Inline (LTO) or first `%rsi` callee (`unhinted_advance_width_or_zero`): `mov disp8(%reg), %r64; ...; cmp $9, %r64` → `SmallVec` at `disp8 - 0x10`; else `enum` at `+0x0`. When `SmallVec` at `+0x18`, `read_design_coords()` also reads & tag-validates `filtered_user_coords: Vec<VariationSetting>` at `+0x00..+0x18` for exact `FT_Set_Var_Design_Coordinates()`, failing closed to `Location` + `FT_Set_Var_Blend_Coordinates()`. |
 | `BridgeFontRef` | Fixed | `data` `+0`, `len` `+8`, `ttc_index` (`u32`) `+32` |
 | `SkScalerContext` base | Fixed | `fRec` `+8` (`textSize` +4, `preScaleX` +8, `preSkewX` +12, `post2x2` +16..+28, `frameWidth` +32, `maskFormat` +52, `flags` +54); `fPathEffect` `+0x48`; `fMaskFilter` `+0x50`; `fPreBlend.fG` `+0x68` |
 | `SkGlyph` | Fixed | `fWidth` `+0`, `fHeight` `+2`, `fMaskFormat` `+0x28`, `fScalerContextBits` `+0x2a`, `fID` `+0x2c` |

@@ -443,6 +443,7 @@ static FT_Error (*pFT_Outline_Embolden)(void *, FT_Pos);
 static FT_Error (*pFT_Outline_EmboldenXY)(void *, FT_Pos, FT_Pos);
 static void *   (*pFT_Get_Sfnt_Table)(FT_Face, int);
 static FT_Error (*pFT_Set_Var_Blend_Coords)(FT_Face, FT_UInt, FT_Fixed *);
+static FT_Error (*pFT_Set_Var_Design_Coords)(FT_Face, FT_UInt, FT_Fixed *);
 static FT_Error (*pFT_Get_MM_Var)(FT_Face, void **);
 static FT_Error (*pFT_Done_MM_Var)(FT_Library, void *);
 static FT_UInt  (*pFT_Get_Char_Index)(FT_Face, FT_ULong);
@@ -467,8 +468,9 @@ static int ui_var_have_probes = 0;
 
 typedef struct {
   FT_Face face;
-  int cur_ncoords;        // last coords applied via FT_Set_Var_Blend_Coordinates
-  int16_t cur_coords[MAX_VAR_AXES];
+  int cur_ncoords;        // last coords applied (-1 = unset)
+  int cur_is_design;      // 1 = FT_Set_Var_Design_Coordinates, 0 = FT_Set_Var_Blend_Coordinates
+  int32_t cur_coords[MAX_VAR_AXES];
   FT_F26Dot6 cur_cw, cur_ch;   // last FT_Set_Char_Size args (-1 = unset)
   float cur_skx;
   int cur_subx, cur_suby;
@@ -492,6 +494,11 @@ typedef struct {
   int naxis;              // number of variation axes on this face (0 if unknown / > MAX_VAR_AXES)
   int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
   int16_t wght_ui_coord;  // normalized F2Dot14 coord for ui_weight on this face
+  int32_t wght_ui_design; // clamped 16.16 design coord for ui_weight on this face
+  uint32_t axis_tags[MAX_VAR_AXES];
+  int32_t axis_mins[MAX_VAR_AXES];
+  int32_t axis_defs[MAX_VAR_AXES];
+  int32_t axis_maxs[MAX_VAR_AXES];
 } FaceEntry;
 
 // Per-thread bounded ring cache bridging generateMetrics -> generateImage without
@@ -549,6 +556,11 @@ static void thread_ft_destroy(void *arg) {
 static int readable_ptr(const void *p) {
   uintptr_t a = (uintptr_t)p;
   return a >= 0x10000 && !(a & 7) && a < ((uintptr_t)1 << 47);
+}
+
+static int readable_ptr4(const void *p) {
+  uintptr_t a = (uintptr_t)p;
+  return a >= 0x10000 && !(a & 3) && a < ((uintptr_t)1 << 47);
 }
 
 static int is_font_magic(const uint8_t *p) {
@@ -750,6 +762,7 @@ static void init_freetype(void) {
   pFT_Outline_EmboldenXY   = dlsym(h, "FT_Outline_EmboldenXY");
   pFT_Get_Sfnt_Table       = dlsym(h, "FT_Get_Sfnt_Table");
   pFT_Set_Var_Blend_Coords = dlsym(h, "FT_Set_Var_Blend_Coordinates");
+  pFT_Set_Var_Design_Coords = dlsym(h, "FT_Set_Var_Design_Coordinates");
   pFT_Get_MM_Var           = dlsym(h, "FT_Get_MM_Var");
   pFT_Done_MM_Var          = dlsym(h, "FT_Done_MM_Var");
   pFT_Get_Char_Index       = dlsym(h, "FT_Get_Char_Index");
@@ -770,6 +783,7 @@ static void inspect_face_mm_locked(FaceEntry *e) {
   e->naxis = 0;
   e->wght_idx = -1;
   e->wght_ui_coord = 0;
+  e->wght_ui_design = 0;
   FT_Long flags;
   memcpy(&flags, e->primary.face + FT_FACE_FLAGS_OFF, sizeof flags);
   if (!(flags & FT_FACE_FLAG_MM)) return;
@@ -782,7 +796,7 @@ static void inspect_face_mm_locked(FaceEntry *e) {
   memcpy(&naxis, (uint8_t *)mm + FT_MM_NUM_AXIS_OFF, sizeof naxis);
   memcpy(&axes,  (uint8_t *)mm + FT_MM_AXIS_PTR_OFF, sizeof axes);
   if (naxis > 0) e->naxis = (int)naxis;
-  if (ui_weight && naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
+  if (naxis > 0 && naxis <= MAX_VAR_AXES && axes) {
     for (FT_UInt i = 0; i < naxis; i++) {
       const uint8_t *ax = axes + (size_t)i * FT_AXIS_SIZE;
       FT_ULong tag;
@@ -791,21 +805,27 @@ static void inspect_face_mm_locked(FaceEntry *e) {
       memcpy(&amin, ax + FT_AXIS_MIN_OFF, sizeof amin);
       memcpy(&adef, ax + FT_AXIS_DEF_OFF, sizeof adef);
       memcpy(&amax, ax + FT_AXIS_MAX_OFF, sizeof amax);
-      if (tag == FT_TAG_WGHT) {
-        FT_Fixed target = (FT_Fixed)ui_weight << 16;
-        if (target > amax) target = amax;
-        if (target < amin) target = amin;
-        double norm = 0.0;
-        if (target > adef && amax > adef)
-          norm = (double)(target - adef) / (double)(amax - adef);
-        else if (target < adef && adef > amin)
-          norm = -(double)(adef - target) / (double)(adef - amin);
-        int c = (int)(norm * 16384.0 + (norm >= 0 ? 0.5 : -0.5));
-        if (c > 16384) c = 16384;
-        if (c < -16384) c = -16384;
+      e->axis_tags[i] = (uint32_t)tag;
+      e->axis_mins[i] = (int32_t)amin;
+      e->axis_defs[i] = (int32_t)adef;
+      e->axis_maxs[i] = (int32_t)amax;
+      if (tag == FT_TAG_WGHT && e->wght_idx < 0) {
         e->wght_idx = (int)i;
-        e->wght_ui_coord = (int16_t)c;
-        break;
+        if (ui_weight) {
+          FT_Fixed target = (FT_Fixed)ui_weight << 16;
+          if (target > amax) target = amax;
+          if (target < amin) target = amin;
+          e->wght_ui_design = (int32_t)target;
+          double norm = 0.0;
+          if (target > adef && amax > adef)
+            norm = (double)(target - adef) / (double)(amax - adef);
+          else if (target < adef && adef > amin)
+            norm = -(double)(adef - target) / (double)(adef - amin);
+          int c = (int)(norm * 16384.0 + (norm >= 0 ? 0.5 : -0.5));
+          if (c > 16384) c = 16384;
+          if (c < -16384) c = -16384;
+          e->wght_ui_coord = (int16_t)c;
+        }
       }
     }
   }
@@ -1018,53 +1038,137 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
   return (int)len;
 }
 
+// Read user-space design coordinates from BridgeNormalizedCoords::filtered_user_coords
+// (Vec<skrifa::setting::VariationSetting>) stored at nc + 0x00..0x18 when rustc places it
+// ahead of SmallVec Location (ctx_nc_layout == NC_LAYOUT_SMALLVEC && ctx_nc_base >= 24).
+// Strictly validates every axis tag against FT_MM_Var so any layout shift fails closed
+// to read_norm_coords() + FT_Set_Var_Blend_Coordinates().
+// Returns 1 on success (out[0..e->naxis-1] filled in 16.16 fixed-point), 0 to fall back.
+static int read_design_coords(const FaceEntry *e, const uint8_t *ctx, int32_t out[MAX_VAR_AXES]) {
+  if (ctx_nc_layout != NC_LAYOUT_SMALLVEC || ctx_nc_base < 24) return 0;
+  if (e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return 0;
+  const uint8_t *nc = *(const uint8_t *const *)(ctx + ctx_ncoords_off);
+  if (!nc || !readable_ptr(nc)) return 0;
+
+  uint64_t q[3];
+  memcpy(q, nc, sizeof q);
+  if (q[2] == 0) {
+    // Empty Vec<VariationSetting>: only accept if Location is also empty (all defaults).
+    uint64_t disc;
+    memcpy(&disc, nc + ctx_nc_base + 16, 8);
+    if (disc != 0) return 0;
+    memcpy(out, e->axis_defs, (size_t)e->naxis * sizeof(int32_t));
+    return 1;
+  }
+
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  if (q[2] <= (uint64_t)e->naxis && q[0] >= q[2] && q[0] <= 256 &&
+      readable_ptr4((const void *)(uintptr_t)q[1])) {
+    ptr = (const uint8_t *)(uintptr_t)q[1];
+    len = (size_t)q[2];
+  } else if (q[2] <= (uint64_t)e->naxis && q[1] >= q[2] && q[1] <= 256 &&
+             readable_ptr4((const void *)(uintptr_t)q[0])) {
+    ptr = (const uint8_t *)(uintptr_t)q[0];
+    len = (size_t)q[2];
+  } else {
+    return 0;
+  }
+
+  memcpy(out, e->axis_defs, (size_t)e->naxis * sizeof(int32_t));
+  for (size_t j = 0; j < len; j++) {
+    const uint8_t *ent = ptr + j * 8;
+    uint32_t tag = ((uint32_t)ent[0] << 24) | ((uint32_t)ent[1] << 16) |
+                   ((uint32_t)ent[2] << 8)  | (uint32_t)ent[3];
+    float val;
+    memcpy(&val, ent + 4, 4);
+    if (!(val >= -32767.0f && val <= 32767.0f)) return 0;
+    int idx = -1;
+    for (int i = 0; i < e->naxis; i++) {
+      if (e->axis_tags[i] == tag) { idx = i; break; }
+    }
+    if (idx < 0) return 0;
+    double scaled = (double)val * 65536.0;
+    int32_t fx = (int32_t)(scaled + (scaled >= 0.0 ? 0.5 : -0.5));
+    if (fx < e->axis_mins[idx]) fx = e->axis_mins[idx];
+    if (fx > e->axis_maxs[idx]) fx = e->axis_maxs[idx];
+    out[idx] = fx;
+  }
+  return 1;
+}
+
 static VarFace *apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx, int *out_lifted) {
   if (out_lifted) *out_lifted = 0;
   if (!e->has_mm) return &e->primary;
-  if (!pFT_Set_Var_Blend_Coords || e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return NULL;
-  int16_t coords[MAX_VAR_AXES];
-  memset(coords, 0, (size_t)e->naxis * sizeof(int16_t));
-  int n = read_norm_coords(ctx, coords);
-  if (n < 0) return NULL;
+  if (e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return NULL;
+  if (!pFT_Set_Var_Blend_Coords && !pFT_Set_Var_Design_Coords) return NULL;
+
+  int count = e->naxis;
+  int32_t fixed32[MAX_VAR_AXES];
+  int use_design = 0;
   int lifted = 0;
-  // In a browser's own UI process with ui_weight set (e.g. 500), lift Regular variable
-  // UI fonts (wght near 0) to ui_weight while leaving Bold/Light instances untouched.
-  if (ui_weight > 0 && !e->is_icon && e->wght_idx >= 0 && e->wght_idx < MAX_VAR_AXES) {
-    int cur = (e->wght_idx < n) ? coords[e->wght_idx] : 0;
-    if (cur > -1024 && cur < 1024) {
-      if (n <= e->wght_idx) n = e->wght_idx + 1;
-      coords[e->wght_idx] = e->wght_ui_coord;
-      lifted = 1;
+
+  // Prefer user-space design coordinates via FT_Set_Var_Design_Coordinates so FreeType
+  // performs fvar/avar normalization in full 16.16 precision (matching Firefox/GTK/Qt
+  // and avoiding skrifa's F2Dot14 quantization / avar rounding drift).
+  if (pFT_Set_Var_Design_Coords && read_design_coords(e, ctx, fixed32)) {
+    use_design = 1;
+    if (ui_weight > 0 && !e->is_icon && e->wght_idx >= 0 && e->wght_idx < count) {
+      int32_t diff = fixed32[e->wght_idx] - e->axis_defs[e->wght_idx];
+      if (diff > -(32 << 16) && diff < (32 << 16)) {
+        fixed32[e->wght_idx] = e->wght_ui_design;
+        lifted = 1;
+      }
     }
+  } else {
+    if (!pFT_Set_Var_Blend_Coords) return NULL;
+    int16_t coords[MAX_VAR_AXES];
+    memset(coords, 0, (size_t)count * sizeof(int16_t));
+    int n = read_norm_coords(ctx, coords);
+    if (n < 0 || n > count) return NULL;
+    // In a browser's own UI process with ui_weight set (e.g. 500), lift Regular variable
+    // UI fonts (wght near 0) to ui_weight while leaving Bold/Light instances untouched.
+    if (ui_weight > 0 && !e->is_icon && e->wght_idx >= 0 && e->wght_idx < count) {
+      int cur = (e->wght_idx < n) ? coords[e->wght_idx] : 0;
+      if (cur > -1024 && cur < 1024) {
+        coords[e->wght_idx] = e->wght_ui_coord;
+        lifted = 1;
+      }
+    }
+    for (int i = 0; i < count; i++) fixed32[i] = ((int32_t)coords[i]) << 2;   // F2Dot14 -> 16.16
   }
+
   if (out_lifted) *out_lifted = lifted;
   VarFace *vf = (lifted && e->nodark.face) ? &e->nodark : &e->primary;
-  // Always pass explicit coordinates for every axis of the face (padding with 0s)
-  // rather than calling FT_Set_Var_Blend_Coordinates(face, 0, NULL) or passing fewer
-  // coords than naxis. In FreeType's tt_set_mm_blend, (0, NULL) clears face->doblend
-  // without zeroing blend->normalizedcoords, so the next call with the previous
-  // non-zero coords hits FreeType's "unchanged" early exit and silently renders the
-  // default weight (which also breaks generateImage's w/h match against bold metrics).
-  int count = e->naxis;
-  if (n > count) return NULL;
-  int all_zero = 1;
-  for (int i = 0; i < count; i++)
-    if (coords[i] != 0) { all_zero = 0; break; }
-  if (vf->cur_ncoords < 0 && all_zero) {
+  // Always pass explicit coordinates for every axis of the face rather than calling
+  // FT_Set_Var_*_Coordinates(face, 0, NULL). In FreeType's tt_set_mm_blend, (0, NULL)
+  // clears face->doblend without zeroing blend->normalizedcoords, causing the next
+  // non-zero call to hit FreeType's "unchanged" early exit and render the default weight.
+  int all_default = 1;
+  for (int i = 0; i < count; i++) {
+    int32_t def = use_design ? e->axis_defs[i] : 0;
+    if (fixed32[i] != def) { all_default = 0; break; }
+  }
+  if (vf->cur_ncoords < 0 && all_default) {
     vf->cur_ncoords = count;
-    memset(vf->cur_coords, 0, (size_t)count * sizeof(int16_t));
+    vf->cur_is_design = use_design;
+    memcpy(vf->cur_coords, fixed32, (size_t)count * sizeof(int32_t));
     return vf;
   }
-  if (count == vf->cur_ncoords && !memcmp(coords, vf->cur_coords, (size_t)count * sizeof(int16_t)))
+  if (count == vf->cur_ncoords && use_design == vf->cur_is_design &&
+      !memcmp(fixed32, vf->cur_coords, (size_t)count * sizeof(int32_t)))
     return vf;
   FT_Fixed fixed[MAX_VAR_AXES];
-  for (int i = 0; i < count; i++) fixed[i] = ((FT_Fixed)coords[i]) << 2;   // F2Dot14 -> 16.16
-  if (pFT_Set_Var_Blend_Coords(vf->face, (FT_UInt)count, fixed) != 0)
-    return NULL;
+  for (int i = 0; i < count; i++) fixed[i] = (FT_Fixed)fixed32[i];
+  FT_Error err = use_design
+      ? pFT_Set_Var_Design_Coords(vf->face, (FT_UInt)count, fixed)
+      : pFT_Set_Var_Blend_Coords(vf->face, (FT_UInt)count, fixed);
+  if (err != 0) return NULL;
   vf->cur_ncoords = count;
+  vf->cur_is_design = use_design;
   vf->cur_cw = -1;
   vf->cur_ch = -1;
-  memcpy(vf->cur_coords, coords, (size_t)count * sizeof(int16_t));
+  memcpy(vf->cur_coords, fixed32, (size_t)count * sizeof(int32_t));
   return vf;
 }
 
@@ -1112,10 +1216,14 @@ static FT_Pos compute_hintless_darken(double ppem, const int p[8], int weight_cl
                                       int has_mm, int wght_idx, const VarFace *vf) {
   int eff_w = weight_class;
   if (has_mm && wght_idx >= 0 && vf && wght_idx < vf->cur_ncoords) {
-    // Positive normalized wght (0..16384) maps ~400..900; negative maps ~400..100.
-    int16_t c = vf->cur_coords[wght_idx];
-    if (c > 0) eff_w = 400 + (int)((double)c * 500.0 / 16384.0);
-    else if (c < 0) eff_w = 400 + (int)((double)c * 300.0 / 16384.0);
+    if (vf->cur_is_design) {
+      eff_w = (int)((vf->cur_coords[wght_idx] + 32768) >> 16);
+    } else {
+      // Positive normalized wght (0..16384) maps ~400..900; negative maps ~400..100.
+      int16_t c = (int16_t)(vf->cur_coords[wght_idx] >> 2);
+      if (c > 0) eff_w = 400 + (int)((double)c * 500.0 / 16384.0);
+      else if (c < 0) eff_w = 400 + (int)((double)c * 300.0 / 16384.0);
+    }
   }
   if (eff_w >= 800) return 0;
   double w_att = (eff_w <= 400) ? 1.0 : (double)(800 - eff_w) / 400.0;
