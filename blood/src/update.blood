@@ -1,0 +1,41 @@
+namespace fontlab.update
+
+pub const UPSTREAM_REMOTE: str = "origin"
+pub const UPSTREAM_BRANCH: str = "master"
+
+pub struct UpdateError {
+    pub message: str
+}
+
+pub struct UpdateStatus {
+    pub available: bool
+    pub local_sha: str
+    pub remote_sha: str
+    pub branch: str
+    pub checked_at: i64
+    pub from_cache: bool
+}
+
+pub fn UpdateStatus.notice(u: UpdateStatus) -> str {
+    let l = if u.local_sha.len() >= 7 { u.local_sha[0..7].clone() } else { u.local_sha.clone() }
+    let r = if u.remote_sha.len() >= 7 { u.remote_sha[0..7].clone() } else { u.remote_sha.clone() }
+    "update available ($l → $r): press u to update"
+}
+
+pub struct PullResult {
+    pub updated: bool
+    pub old_sha: str
+    pub new_sha: str
+    pub commits: Vec<str>
+}
+
+pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Option<str>, now_override: Option<i64>) -> Option<UpdateStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    let _ = p; let _ = force; let _ = repo_override; let _ = now_override
+    .None
+}
+
+pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progress: (str) -> ()) -> PullResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    let _ = p
+    let _ = repo_override
+    fail UpdateError { message: "not implemented yet" }
+}

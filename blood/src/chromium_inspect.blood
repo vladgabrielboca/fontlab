@@ -1,0 +1,54 @@
+namespace fontlab.chromium_inspect
+
+pub struct ExcludeError {
+    pub message: str
+}
+
+pub struct DiscoveredApp {
+    pub label: str
+    pub binary: str
+}
+
+pub struct ProbeResult {
+    pub ok: bool
+    pub detail: str
+}
+
+pub struct ShimStatus {
+    pub pid: i32
+    pub hooked: bool
+    pub use_ft: bool
+    pub ft_darken: bool
+    pub nc_layout: u8
+    pub ui_weight: u16
+    pub bref_off: u16
+    pub ncoords_off: u16
+    pub nc_base: u16
+    pub exe: str
+    pub role: str
+    pub ft_glyphs: u64
+    pub skia_fallback: u64
+    pub ui_var_glyphs: u64
+    pub passthrough: u64
+    pub stale_shim: bool
+}
+
+pub struct RunningApp {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<DiscoveredApp> needs { std.sys.Fs } { let _ = p; let _ = roots; [] }
+pub fn probe_app(p: fontlab.paths.Paths, binary: str, shim_override: Option<str>) -> ProbeResult needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = binary; let _ = shim_override; ProbeResult { ok: false, detail: "not implemented" } }
+pub fn normalize_exclude_entry(entry: str) -> str fails { ExcludeError } { entry.trim() }
+pub fn load_excluded(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } { let _ = p; [] }
+pub fn save_excluded(p: fontlab.paths.Paths, entries: Vec<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entries; false }
+pub fn add_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entry; false }
+pub fn remove_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entry; false }
+pub fn matching_exclude_entries(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = name; let _ = binary; let _ = excluded; [] }
+pub fn is_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> bool needs { std.sys.Fs } { !matching_exclude_entries(p, name, binary, excluded).is_empty() }
+pub fn toggle_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = name; let _ = binary; false }
+pub fn default_status_dir() -> Option<str> needs { std.sys.Env } { .None }
+pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimStatus> needs { std.sys.Env, std.sys.Fs } { let _ = status_dir; let _ = proc_root; [] }
+pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool, status_dir: Option<str>, proc_root: str, excluded: Option<Vec<str>>) -> Vec<RunningApp> needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = ft_expected; let _ = ui_expected; let _ = status_dir; let _ = proc_root; let _ = excluded; [] }

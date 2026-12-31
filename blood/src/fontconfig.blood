@@ -1,0 +1,11 @@
+namespace fontlab.fontconfig
+
+pub fn freetype_darkening_on(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } { let _ = p; let _ = st; false }
+pub fn darkening_on(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } { let _ = p; let _ = st; false }
+pub fn darkening_rejects_xml() -> str { "" }
+pub fn icon_rules() -> str { "" }
+pub fn hint_edits(style: str, indent: str) -> str { let _ = style; let _ = indent; "" }
+pub fn render_conf(p: fontlab.paths.Paths, st: Map<str, str>, rejects: Vec<str>, google_sans: bool) -> str needs { std.sys.Fs } { let _ = p; let _ = st; let _ = rejects; let _ = google_sans; "" }
+pub fn system_sans_rewrites(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } { let _ = p; [] }
+pub fn web_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
+pub fn confs(p: fontlab.paths.Paths, st: Map<str, str>, sets: Vec<fontlab.fonts.FontSet>) -> (str, Option<str>) needs { std.sys.Fs } { let _ = p; let _ = st; let _ = sets; ("", .None) }

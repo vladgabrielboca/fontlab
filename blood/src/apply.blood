@@ -1,0 +1,30 @@
+namespace fontlab.apply
+
+pub struct ApplyError {
+    pub message: str
+}
+
+pub struct Report {
+    pub changed: Vec<str>
+    pub notices: Vec<str>
+}
+
+pub fn Report.summary(r: Report) -> str {
+    if r.changed.is_empty() {
+        "already applied"
+    } else {
+        "applied: ${std.text.join(r.changed, ", ")}"
+    }
+}
+
+pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } { let _ = p; () }
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progress: (str) -> ()) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { ApplyError } {
+    let _ = p
+    let _ = st
+    let _ = system
+    Report { changed: [], notices: [] }
+}
+pub fn uninstall(p: fontlab.paths.Paths, purge: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ApplyError } {
+    let _ = p; let _ = purge
+    []
+}

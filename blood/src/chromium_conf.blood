@@ -1,0 +1,38 @@
+namespace fontlab.chromium_conf
+
+pub struct ShimBuildError {
+    pub message: str
+}
+
+pub fn browsers() -> Vec<str> {
+    [
+        "chromium", "chromium-browser", "google-chrome-stable", "google-chrome",
+        "brave", "brave-browser", "brave-origin", "vivaldi-stable", "microsoft-edge-stable",
+    ]
+}
+
+pub fn browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } { .None }
+pub fn freetype_curve(properties: Option<str>) -> Option<[i32; 8]> { let _ = properties; .None }
+pub fn darkening_curve(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<[i32; 8]> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
+pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
+pub fn text_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = st; .None }
+pub fn gtk_ui_family(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; .None }
+pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; let _ = st; "" }
+pub fn hint_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
+pub fn grayscale_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
+pub fn darkening_shields(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } { let _ = p; let _ = st; "" }
+pub fn fonts_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = p; let _ = st; .None }
+pub fn private_fonts_conf(p: fontlab.paths.Paths, rules: str, user_confs: Vec<str>, preview_fonts: str) -> str needs { std.sys.Fs } { let _ = p; let _ = rules; let _ = user_confs; let _ = preview_fonts; "" }
+pub fn environment_d_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> { let _ = p; let _ = on; let _ = qml_native; .None }
+pub fn session_env_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> Option<str> { let _ = p; let _ = on; let _ = qml_native; .None }
+pub fn merged_ld_preload(current: Option<str>, shim: Option<str>) -> Option<str> { let _ = current; let _ = shim; .None }
+pub fn session_shim_active() -> bool needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } { false }
+pub fn uwsm_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
+pub fn session_qml_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
+pub fn session_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } { let _ = p; false }
+pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; let _ = on; let _ = qml_native; false }
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; let _ = st; let _ = shim; false }
+pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { let _ = p; false }
+pub fn shim_source_hash(src_dir: str) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys } { let _ = src_dir; .None }
+pub fn shim_stale(p: fontlab.paths.Paths, src_dir: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = src_dir; false }
+pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { ShimBuildError } { let _ = p; let _ = src_dir; let _ = force; false }

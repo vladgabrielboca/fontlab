@@ -1,0 +1,19 @@
+namespace fontlab.ttf
+
+pub struct TtfError {
+    pub message: str
+}
+
+pub struct AxisCoord {
+    pub tag: str
+    pub value: f64
+}
+
+pub fn at_weight(base_bytes: [u8], variable_bytes: [u8], method: str, axes: Vec<AxisCoord>, wght: f64) -> Vec<u8> fails { TtfError } {
+    let _ = base_bytes
+    let _ = variable_bytes
+    let _ = method
+    let _ = axes
+    let _ = wght
+    fail TtfError { message: "not implemented yet" }
+}

@@ -1,0 +1,93 @@
+namespace fontlab.paths
+
+pub struct Paths {
+    pub home: str
+    pub config_root: str
+    pub data_root: str
+    pub cache_root: str
+    pub environment_file: str = "/etc/environment"
+    pub system_fontconfig_dir: str = "/etc/fonts/conf.d"
+    pub repo_dir: str = ""
+    pub is_test_home: bool = false
+}
+
+priv fn xdg_or(var_name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(var_name) is .Some(v) {
+        if v.starts_with("/") {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+priv fn detect_repo_dir() -> str needs { std.sys.Process, std.sys.Fs } {
+    let self_p = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+    let resolved = std.sys.Fs.resolve(self_p) catch { std.sys.IoError { .. } => self_p }
+    let cur = std.path.parent(resolved) catch { NotFound => return "" }
+    // Walk up up to 4 levels looking for chromium/text-shim.c
+    for _ in 0..4 {
+        let probe = std.path.join(cur, "chromium/text-shim.c")
+        let ok = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return cur
+        }
+        cur = std.path.parent(cur) catch { NotFound => break }
+    }
+    ""
+}
+
+pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let cfg = xdg_or("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+    let data = xdg_or("XDG_DATA_HOME", std.path.join(home, ".local/share"))
+    let cache = xdg_or("XDG_CACHE_HOME", std.path.join(home, ".cache"))
+    let repo = detect_repo_dir()
+    Paths {
+        home: home,
+        config_root: cfg,
+        data_root: data,
+        cache_root: cache,
+        environment_file: "/etc/environment",
+        system_fontconfig_dir: "/etc/fonts/conf.d",
+        repo_dir: repo,
+        is_test_home: false,
+    }
+}
+
+pub fn for_home(home: str) -> Paths {
+    Paths {
+        home: home.clone(),
+        config_root: std.path.join(home, ".config"),
+        data_root: std.path.join(home, ".local/share"),
+        cache_root: std.path.join(home, ".cache"),
+        environment_file: std.path.join(home, "etc/environment"),
+        system_fontconfig_dir: std.path.join(home, "etc/fonts/conf.d"),
+        repo_dir: "",
+        is_test_home: true,
+    }
+}
+
+pub fn Paths.sources(p: Paths) -> str { std.path.join(p.data_root, "fontlab/sources") }
+pub fn Paths.config_dir(p: Paths) -> str { std.path.join(p.config_root, "fontlab") }
+pub fn Paths.state_file(p: Paths) -> str { std.path.join(p.config_dir(), "state.toml") }
+pub fn Paths.presets_dir(p: Paths) -> str { std.path.join(p.config_dir(), "presets") }
+pub fn Paths.installed_fonts(p: Paths) -> str { std.path.join(p.data_root, "fonts/fontlab") }
+pub fn Paths.fontconfig_dir(p: Paths) -> str { std.path.join(p.config_root, "fontconfig/conf.d") }
+pub fn Paths.render_conf(p: Paths) -> str { std.path.join(p.fontconfig_dir(), "70-fontlab-render.conf") }
+pub fn Paths.web_conf(p: Paths) -> str { std.path.join(p.fontconfig_dir(), "71-fontlab-web.conf") }
+pub fn Paths.chromium_text_conf(p: Paths) -> str { std.path.join(p.config_dir(), "chromium-text.conf") }
+pub fn Paths.chromium_fonts_conf(p: Paths) -> str { std.path.join(p.config_dir(), "chromium-fonts.conf") }
+pub fn Paths.chromium_exclude(p: Paths) -> str { std.path.join(p.config_dir(), "chromium-exclude") }
+pub fn Paths.environment_d_conf(p: Paths) -> str { std.path.join(p.config_root, "environment.d/90-fontlab.conf") }
+pub fn Paths.session_env_conf(p: Paths) -> str { std.path.join(p.config_root, "uwsm/env") }
+pub fn Paths.gtk4_settings(p: Paths) -> str { std.path.join(p.config_root, "gtk-4.0/settings.ini") }
+pub fn Paths.runtime_dir(p: Paths) -> str { std.path.join(p.data_root, "fontlab/runtime") }
+pub fn Paths.shim(p: Paths) -> str { std.path.join(p.runtime_dir(), "fontlab-text-shim.so") }
+pub fn Paths.shim_stamp(p: Paths) -> str { std.path.join(p.runtime_dir(), ".shim-source.sha256") }
+pub fn Paths.cache_dir(p: Paths) -> str { std.path.join(p.cache_root, "fontlab") }
+pub fn Paths.builds_dir(p: Paths) -> str { std.path.join(p.cache_dir(), "builds") }
+pub fn Paths.preview_dir(p: Paths) -> str { std.path.join(p.cache_dir(), "preview") }
+pub fn Paths.update_cache(p: Paths) -> str { std.path.join(p.cache_dir(), "update-check.json") }
+pub fn Paths.chromium_src_dir(p: Paths) -> str {
+    if p.repo_dir.is_empty() { "" } else { std.path.join(p.repo_dir, "chromium") }
+}

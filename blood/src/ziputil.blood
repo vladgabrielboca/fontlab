@@ -1,0 +1,11 @@
+namespace fontlab.ziputil
+
+pub struct ZipError {
+    pub message: str
+}
+
+pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails { ZipError } {
+    let _ = data
+    let _ = dest_dir
+    fail ZipError { message: "not implemented yet" }
+}

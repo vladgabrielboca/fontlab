@@ -1,0 +1,103 @@
+namespace fontlab.posix
+
+pub shareable extern service Sys {
+    fn chmod_c(path: std.ffi.CStr, mode: u32) -> i32 = "fontlab_chmod"
+    fn getuid_c() -> u32 = "fontlab_getuid"
+    fn stat_uid_c(path: std.ffi.CStr) -> i64 = "fontlab_stat_uid"
+    fn access_w_c(path: std.ffi.CStr) -> i32 = "fontlab_access_w"
+    fn arch_is_x86_64_c() -> i32 = "fontlab_arch_is_x86_64"
+    fn probe_shim_c(so_path: std.ffi.CStr, elf_path: std.ffi.CStr) -> i32 = "fontlab_probe_shim"
+    fn killpg_c(pid: i32, sig: i32) -> i32 = "fontlab_killpg"
+    fn isatty_c(fd: i32) -> i32 = "fontlab_isatty"
+    fn term_enter_raw_c() -> i32 = "fontlab_term_enter_raw"
+    fn term_leave_raw_c() -> i32 = "fontlab_term_leave_raw"
+    fn term_size_c(mut rows: i32, mut cols: i32) -> i32 = "fontlab_term_size"
+    fn term_read_key_c(timeout_ms: i32) -> i32 = "fontlab_term_read_key"
+    fn exec_self_c(path: std.ffi.CStr, msg: std.ffi.CStr) -> i32 = "fontlab_exec_self"
+}
+
+pub const KEY_NONE: i32 = -1
+pub const KEY_RESIZE: i32 = -2
+pub const KEY_UP: i32 = 1001
+pub const KEY_DOWN: i32 = 1002
+pub const KEY_LEFT: i32 = 1003
+pub const KEY_RIGHT: i32 = 1004
+pub const KEY_BTAB: i32 = 1005
+pub const KEY_DELETE: i32 = 1006
+pub const KEY_HOME: i32 = 1007
+pub const KEY_END: i32 = 1008
+pub const KEY_PGUP: i32 = 1009
+pub const KEY_PGDN: i32 = 1010
+
+pub fn chmod(path: str, mode: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Sys.chmod_c(cs, mode) == 0
+    }
+}
+
+pub fn getuid() -> u32 needs { Sys } {
+    Sys.getuid_c()
+}
+
+pub fn stat_uid(path: str) -> Option<u32> needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let r = Sys.stat_uid_c(cs)
+        if r < 0 { .None } else { .Some(r.to_u32()) }
+    }
+}
+
+pub fn access_writable(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Sys.access_w_c(cs) != 0
+    }
+}
+
+pub fn arch_is_x86_64() -> bool needs { Sys } {
+    Sys.arch_is_x86_64_c() != 0
+}
+
+pub fn probe_shim(so_path: str, elf_path: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let so = std.ffi.CStr.from_str(so_path) catch { std.Malformed { .. } => return -100 }
+        let elf = std.ffi.CStr.from_str(elf_path) catch { std.Malformed { .. } => return -1 }
+        Sys.probe_shim_c(so, elf)
+    }
+}
+
+pub fn killpg(pid: i32, sig: i32) -> bool needs { Sys } {
+    Sys.killpg_c(pid, sig) == 0
+}
+
+pub fn isatty(fd: i32) -> bool needs { Sys } {
+    Sys.isatty_c(fd) != 0
+}
+
+pub fn term_enter_raw() -> bool needs { Sys } {
+    Sys.term_enter_raw_c() == 0
+}
+
+pub fn term_leave_raw() -> bool needs { Sys } {
+    Sys.term_leave_raw_c() == 0
+}
+
+pub fn term_size() -> (i32, i32) needs { Sys } {
+    let rows: i32 = 24
+    let cols: i32 = 80
+    let _ = Sys.term_size_c(mut rows, mut cols)
+    (rows, cols)
+}
+
+pub fn term_read_key(timeout_ms: i32) -> i32 needs { Sys } {
+    Sys.term_read_key_c(timeout_ms)
+}
+
+pub fn exec_self(path: str, updated_msg: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        let m = std.ffi.CStr.from_str(updated_msg) catch { std.Malformed { .. } => return false }
+        Sys.exec_self_c(p, m) == 0
+    }
+}

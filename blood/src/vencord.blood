@@ -1,0 +1,5 @@
+namespace fontlab.vencord
+
+pub fn css_files(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } { let _ = p; [] }
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let _ = p; let _ = st; false }
+pub fn remove(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { let _ = p; false }

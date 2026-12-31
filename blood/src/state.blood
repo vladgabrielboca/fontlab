@@ -1,0 +1,240 @@
+namespace fontlab.state
+
+pub struct StateError {
+    pub message: str
+}
+
+pub fn is_removed_key(key: str) -> bool {
+    match key {
+        "session_shim" | "sf_weight" | "darkening" | "hint_darkening" |
+        "antialias" | "lcdfilter" | "chromium_lcd_filter" |
+        "chromium_gray_gamma" | "chromium_gray_contrast" => true
+        _ => false
+    }
+}
+
+pub fn removed_choice(key: str, value: str) -> Option<str> {
+    if key == "web_fonts" {
+        return match value {
+            "ubuntu" | "sf" => .Some("system")
+            "windows" => .Some("inter")
+            _ => .None
+        }
+    }
+    if key == "chromium_darkening" {
+        return match value {
+            "light" | "medium" | "strong" => .Some("off")
+            _ => .None
+        }
+    }
+    .None
+}
+
+pub fn normalize(key: str, value: str) -> str {
+    let s_opt = fontlab.settings.by_key(key)
+    let choices: Vec<str> = match s_opt {
+        .Some(s) => s.choices
+        .None => []
+    }
+    for c in choices {
+        if c == value {
+            return value.clone()
+        }
+    }
+    if removed_choice(key, value) is .Some(mapped) {
+        return mapped
+    }
+    let parsed = std.num.parse_f64(value) catch { std.Malformed { .. } => return value.clone() }
+    for c in choices {
+        let cn = std.num.parse_f64(c) catch { std.Malformed { .. } => continue }
+        let diff = if cn >= parsed { cn - parsed } else { parsed - cn }
+        if diff < 1e-9 {
+            return c.clone()
+        }
+    }
+    value.clone()
+}
+
+pub fn validate(key: str, value: str) fails { StateError } {
+    let .Some(s) = fontlab.settings.by_key(key) else {
+        let keys: Vec<str> = []
+        for item in fontlab.settings.all() {
+            keys.push(item.key.clone())
+        }
+        fail StateError { message: "unknown setting '$key'. Known: ${std.text.join(keys, ", ")}" }
+    }
+    for c in s.choices {
+        if c == value {
+            return ()
+        }
+    }
+    fail StateError { message: "$key: '$value' is not allowed. Choices: ${std.text.join(s.choices, " ")}" }
+}
+
+priv fn parse_toml_value(raw_val: str) -> str {
+    let v = raw_val.trim()
+    // Strip inline comment outside quotes
+    if v.len() >= 2 && v.byte(0) == '"' {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 1
+        while i < v.len() {
+            let b = v.byte(i)
+            if b == '\\' && i + 1 < v.len() {
+                let nxt = v.byte(i + 1)
+                if nxt == 'n' { out.push_byte('\n') }
+                else if nxt == 't' { out.push_byte('\t') }
+                else if nxt == '"' { out.push_byte('"') }
+                else if nxt == '\\' { out.push_byte('\\') }
+                else { out.push_byte(nxt) }
+                i += 2
+                continue
+            }
+            if b == '"' {
+                break
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return out.into_str_lossy()
+    }
+    if v.len() >= 2 && v.byte(0) == '\'' {
+        let end = v.find_from("'", 1) catch { NotFound => v.len() }
+        return v[1..end].clone()
+    }
+    let hash = v.find("#") catch { NotFound => v.len() }
+    v[0..hash].trim().clone()
+}
+
+pub fn parse_state_text(text: str) -> Map<str, str> fails { StateError } {
+    let st = fontlab.settings.defaults()
+    for line in text.lines() {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") {
+            continue
+        }
+        let eq = s.find("=") catch { NotFound => fail StateError { message: "malformed line in state file: $s" } }
+        let key = s[0..eq].trim()
+        let raw_val = s[(eq + 1)..s.len()]
+        if is_removed_key(key) {
+            continue
+        }
+        let val = normalize(key, parse_toml_value(raw_val))
+        validate(key, val)?
+        st.insert(key, val)
+    }
+    st
+}
+
+pub fn read(path: str) -> Map<str, str> needs { std.sys.Fs } fails { StateError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail StateError { message: "could not read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail StateError { message: "invalid UTF-8 in $path" }
+    }
+    parse_state_text(text)?
+}
+
+pub fn format_state(st: Map<str, str>, header: str) -> str {
+    let lines: Vec<str> = ["# $header"]
+    let group = ""
+    for s in fontlab.settings.all() {
+        if s.group != group {
+            group = s.group.clone()
+            lines.push("")
+            lines.push("# $group")
+        }
+        let val = st.get(s.key) ?? s.default
+        lines.push("${s.key} = \"$val\"")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn write(path: str, st: Map<str, str>, header: str) needs { std.sys.Fs } fails { StateError } {
+    let body = format_state(st, header)
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { kind, .. } => fail StateError { message: "mkdir $parent failed: ${kind.message()}" }
+    }
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, std.bytes.of_str(body)) catch {
+        std.sys.IoError { kind, .. } => fail StateError { message: "write $tmp failed: ${kind.message()}" }
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        std.sys.IoError { kind, .. } => fail StateError { message: "rename $path failed: ${kind.message()}" }
+    }
+}
+
+pub fn load(p: fontlab.paths.Paths) -> Map<str, str> needs { std.sys.Fs } fails { StateError } {
+    let f = p.state_file()
+    if fontlab.fsutil.file_exists(f) {
+        read(f)?
+    } else {
+        fontlab.settings.defaults()
+    }
+}
+
+pub fn save(p: fontlab.paths.Paths, st: Map<str, str>) needs { std.sys.Fs } fails { StateError } {
+    write(p.state_file(), st, "fontlab state. Edit freely, then run: fontlab apply")?
+}
+
+pub fn is_valid_preset_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !alnum { return false }
+        } else {
+            if !alnum && b != '.' && b != '_' && b != '-' { return false }
+        }
+    }
+    true
+}
+
+pub fn preset_path(p: fontlab.paths.Paths, name: str) -> str fails { StateError } {
+    if !is_valid_preset_name(name) {
+        fail StateError { message: "bad preset name '$name' (letters, digits, . _ -)" }
+    }
+    std.path.join(p.presets_dir(), "$name.toml")
+}
+
+pub fn list_presets(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } {
+    let d = p.presets_dir()
+    if !fontlab.fsutil.is_dir(d) {
+        return []
+    }
+    let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".toml") {
+            names.push(e.name[0..(e.name.len() - 5)].clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+pub fn save_preset(p: fontlab.paths.Paths, name: str, st: Map<str, str>) needs { std.sys.Fs } fails { StateError } {
+    let path = preset_path(p, name)?
+    write(path, st, "fontlab preset '$name'. Load with: fontlab preset load $name")?
+}
+
+pub fn load_preset(p: fontlab.paths.Paths, name: str) -> Map<str, str> needs { std.sys.Fs } fails { StateError } {
+    let path = preset_path(p, name)?
+    if !fontlab.fsutil.file_exists(path) {
+        let saved = list_presets(p)
+        let saved_str = if saved.is_empty() { "none" } else { std.text.join(saved, ", ") }
+        fail StateError { message: "no preset '$name'. Saved: $saved_str" }
+    }
+    read(path)?
+}
+
+pub fn delete_preset(p: fontlab.paths.Paths, name: str) needs { std.sys.Fs } fails { StateError } {
+    let path = preset_path(p, name)?
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => fail StateError { message: "could not delete preset '$name': ${kind.message()}" }
+    }
+}
+
+pub fn get_val(st: Map<str, str>, key: str) -> str {
+    st.get(key) ?? ""
+}

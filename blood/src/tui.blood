@@ -1,0 +1,6 @@
+namespace fontlab.tui
+
+pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, fontlab.posix.Sys } {
+    let _ = p
+    0
+}

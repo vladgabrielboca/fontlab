@@ -1,0 +1,18 @@
+namespace fontlab.availability
+
+pub struct Context {
+    pub manifests: Map<str, str>
+    pub shim: bool
+    pub vencord: bool
+    pub x86_64: bool
+}
+
+pub fn needs(s: fontlab.settings.Setting) -> Vec<str> { let _ = s; [] }
+pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; Context { manifests: Map.new(), shim: false, vencord: false, x86_64: true } }
+pub fn Context.has(ctx: Context, need: str) -> bool { let _ = ctx; let _ = need; false }
+pub fn Context.setting_blocker(ctx: Context, s: fontlab.settings.Setting) -> Option<str> { let _ = ctx; let _ = s; .None }
+pub fn Context.choice_blocker(ctx: Context, s: fontlab.settings.Setting, choice: str) -> Option<str> { let _ = ctx; let _ = s; let _ = choice; .None }
+pub fn Context.blocker(ctx: Context, key: str, value: str) -> Option<str> { let _ = ctx; let _ = key; let _ = value; .None }
+pub fn Context.choices(ctx: Context, s: fontlab.settings.Setting) -> Vec<str> { let _ = ctx; s.choices.clone() }
+pub fn Context.effective(ctx: Context, st: Map<str, str>) -> (Map<str, str>, Vec<str>) { let _ = ctx; (st.clone(), []) }
+pub fn unlocks(pkg_id: str) -> Vec<str> { let _ = pkg_id; [] }

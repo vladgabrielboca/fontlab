@@ -1,0 +1,24 @@
+namespace fontlab.fonts
+
+pub struct FontError {
+    pub message: str
+}
+
+pub struct FontSet {
+    pub family: fontlab.packages.PackageInfo
+    pub key: str
+    pub sources: Vec<str>
+    pub replaces: Vec<str>
+    pub weight: str
+    pub faces: Vec<fontlab.packages.WeightFace>
+}
+
+pub fn FontSet.is_empty(fs: FontSet) -> bool { fs.sources.is_empty() && fs.faces.is_empty() }
+pub fn FontSet.rejects(fs: FontSet) -> Vec<str> { if fs.is_empty() { [] } else { fs.replaces.clone() } }
+pub fn FontSet.has_builds(fs: FontSet) -> bool { !fs.faces.is_empty() }
+
+pub fn plan(p: fontlab.paths.Paths, st: Map<str, str>) -> Vec<FontSet> needs { std.sys.Fs } { let _ = p; let _ = st; [] }
+pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, _on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { FontError } { let _ = p; let _ = sets; Map.new() }
+pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, _on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Clock } fails { FontError } { let _ = p; let _ = st; (false, []) }
+pub fn newer_than(dir: str, old_ns: i64) needs { std.sys.Fs } { let _ = dir; let _ = old_ns; () }
+pub fn clean_cache(p: fontlab.paths.Paths) -> u64 needs { std.sys.Fs } { let _ = p; 0 }

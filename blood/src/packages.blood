@@ -1,0 +1,45 @@
+namespace fontlab.packages
+
+pub struct PackageError {
+    pub message: str
+}
+
+pub struct AxisPin {
+    pub tag: str
+    pub value: f64
+}
+
+pub struct WeightFace {
+    pub base: str
+    pub variable: str
+    pub method: str
+    pub axes: Vec<AxisPin>
+}
+
+pub struct PackageInfo {
+    pub id: str
+    pub name: str
+    pub summary: str
+    pub optional: bool
+    pub weight_key: Option<str>
+    pub variable_files: Vec<str>
+}
+
+pub fn all() -> Vec<PackageInfo> { [] }
+pub fn by_id(id: str) -> Option<PackageInfo> { let _ = id; .None }
+pub fn unlocking(key: str) -> Vec<PackageInfo> { let _ = key; [] }
+pub fn pkg_root(p: fontlab.paths.Paths, pkg_id: str) -> str { std.path.join(p.sources(), pkg_id) }
+pub fn manifest(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; .None }
+pub fn is_installed(p: fontlab.paths.Paths, pkg_id: str) -> bool needs { std.sys.Fs } { manifest(p, pkg_id).is_some() }
+pub fn fingerprint(path: str) -> str needs { std.sys.Fs } { let _ = path; "" }
+pub fn find_fonts(p: fontlab.paths.Paths, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = patterns; [] }
+pub fn base_files(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
+pub fn weight_faces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<WeightFace> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
+pub fn replaces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
+pub fn blocker(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; .None }
+pub fn install(p: fontlab.paths.Paths, pkg_id: str, _on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, fontlab.posix.Sys } fails { PackageError } {
+    let _ = p
+    let _ = pkg_id
+    fail PackageError { message: "not implemented yet" }
+}
+pub fn remove(p: fontlab.paths.Paths, pkg_id: str) needs { std.sys.Fs } { let _ = p; let _ = pkg_id; () }

@@ -1,0 +1,14 @@
+namespace fontlab.preview
+
+pub struct PreviewHandle {
+    pub name: str
+    pub pid: Option<i32>
+}
+
+pub fn page(st: Map<str, str>, label: str) -> str { let _ = st; let _ = label; "" }
+pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } { let _ = p; let _ = st; Map.new() }
+pub fn new_handle(name: str) -> PreviewHandle { PreviewHandle { name: name.clone(), pid: .None } }
+pub fn PreviewHandle.is_running(h: PreviewHandle) -> bool needs { std.sys.Fs } { let _ = h; false }
+pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str, env_override: Option<Map<str, str>>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } { let _ = h; let _ = p; let _ = st; let _ = label; let _ = env_override; .None }
+pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } { let _ = h; let _ = p; let _ = st; let _ = label; .None }
+pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, fontlab.posix.Sys } { h.pid = .None }
