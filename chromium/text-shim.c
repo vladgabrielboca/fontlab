@@ -76,11 +76,18 @@ static char fc_env[600];     // "FONTCONFIG_FILE=<path>" when the shim set it, e
 // darken_params defaults to FreeType's own autofitter curve; kept in sync with settings.py.
 static int use_ft = 0;          // enable FreeType glyph rasterization in all Chromium processes
 static int ft_darken = 0;       // enable autofitter + CFF stem darkening in FreeType
+static int ft_hint_none = 0;    // honor chromium_hinting=none with hintless stem darkening
+static int ft_identity_lut = 0; // FREETYPE=1 + GAMMA=1.0 + CONTRAST=0.0: skip Skia fPreBlend & argv/pickle hooks
+static int ft_has_tt_darken = 0;// 1 if system libfreetype.so.6 supports native truetype:no-stem-darkening
 static int darken_params[8] = {500, 400, 1000, 275, 1667, 275, 2333, 0};
 static int ui_weight_cfg = 0;   // requested browser UI weight (e.g. 475/500/550) from conf
 static int ui_weight = 0;       // active in a browser process (no --type=), else 0
 static char ui_var_font_path[512];  // optional variable companion font for static UI families
 static const int UI_STRONG_PARAMS[8] = {500, 500, 1000, 500, 2500, 400, 4000, 0};
+
+// Process-wide claim sentinel shared across LD_PRELOAD and OS-wide DT_NEEDED libpango proxy
+// via ELF global symbol interposition. Prevents double-hooking during transition logins.
+SHIM_EXPORT int fontlab_shim_claimed = 0;
 
 // Live runtime telemetry mapped MAP_SHARED in $XDG_RUNTIME_DIR/fontlab/status-<pid>.bin
 // during shim_init() (before Chromium's seccomp sandbox starts). After mmap + close(fd),
@@ -269,9 +276,12 @@ static void load_conf(void) {
   have_extra = 0;
   use_ft = 0;
   ft_darken = 0;
+  ft_hint_none = 0;
+  ft_identity_lut = 0;
   ui_weight_cfg = 0;
   ui_var_font_path[0] = 0;
-  char path[512], buf[4096], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "";
+  char path[512], buf[4096], c[32] = "", g[32] = "", d[32] = "", u[32] = "", ft[32] = "", uw[32] = "", hn[16] = "";
+  double c_val = -1.0, g_val = -1.0;
   const char *own = getenv("FONTLAB_TEXT_CONF");
   if (own && *own) snprintf(path, sizeof path, "%s", own);
   else {
@@ -288,13 +298,15 @@ static void load_conf(void) {
     while (*p == '\r' || *p == '\n') *p++ = 0;
     int q[8];
     if (!strncmp(line, "CONTRAST=", 9)) {
-      if (parse_nonneg_double(line + 9, &dv)) copy_field(c, sizeof c, line + 9);
-      else c[0] = 0;
+      if (parse_nonneg_double(line + 9, &dv)) { copy_field(c, sizeof c, line + 9); c_val = dv; }
+      else { c[0] = 0; c_val = -1.0; }
     } else if (!strncmp(line, "GAMMA=", 6)) {
-      if (parse_nonneg_double(line + 6, &dv)) copy_field(g, sizeof g, line + 6);
-      else g[0] = 0;
+      if (parse_nonneg_double(line + 6, &dv)) { copy_field(g, sizeof g, line + 6); g_val = dv; }
+      else { g[0] = 0; g_val = -1.0; }
     } else if (!strncmp(line, "FREETYPE=", 9)) {
       copy_field(ft, sizeof ft, line + 9);
+    } else if (!strncmp(line, "HINT_NONE=", 10)) {
+      copy_field(hn, sizeof hn, line + 10);
     } else if (!strncmp(line, "DARKEN=", 7)) {
       copy_field(d, sizeof d, line + 7);
     } else if (!strncmp(line, "UI_DARKEN=", 10)) {
@@ -314,16 +326,24 @@ static void load_conf(void) {
       }
     }
   }
-  if (*c && *g) {
-    snprintf(extra[0], sizeof extra[0], "--text-contrast=%s", c);
-    snprintf(extra[1], sizeof extra[1], "--text-gamma=%s", g);
-    have_extra = 1;
-  }
   int iv = 0;
   if (*ft && parse_nonneg_int(ft, &iv) && iv > 0) use_ft = 1;
+  if (*hn && parse_nonneg_int(hn, &iv) && iv > 0) ft_hint_none = 1;
   if (*d && parse_nonneg_double(d, &dv) && dv > 0.0) {
     use_ft = 1;
     ft_darken = 1;
+  }
+  if (*c && *g) {
+    if (use_ft && c_val == 0.0 && g_val == 1.0) {
+      // Direct identity fast path: skip Skia fPreBlend LUT in copy_mask_with_preblend()
+      // and avoid __libc_start_main/sendmsg/exec* argv+pickle rewriting altogether.
+      ft_identity_lut = 1;
+      have_extra = 0;
+    } else {
+      snprintf(extra[0], sizeof extra[0], "--text-contrast=%s", c);
+      snprintf(extra[1], sizeof extra[1], "--text-gamma=%s", g);
+      have_extra = 1;
+    }
   }
   if (*uw && parse_nonneg_int(uw, &iv)) {
     if (iv > 400 && iv <= 900) ui_weight_cfg = iv;
@@ -466,6 +486,8 @@ typedef struct {
   uint64_t lru;
   int has_mm;
   int is_icon;            // icon font family: skip autofitter darkening
+  int is_cff;             // OpenType CFF ('OTTO'): FreeType cff driver darkens natively
+  int weight_class;       // OS/2 usWeightClass (default 400) for hintless weight attenuation
   int ui_static_embolden; // static Regular browser UI face without a variable companion
   int naxis;              // number of variation axes on this face (0 if unknown / > MAX_VAR_AXES)
   int wght_idx;           // index of 'wght' axis in FT_MM_Var, or -1
@@ -563,12 +585,18 @@ static int configure_ft_library(FT_Library lib, int want_dark, const int *params
   pFT_Property_Set(lib, "cff",        "no-stem-darkening", &no_dark);
   pFT_Property_Set(lib, "type1",      "no-stem-darkening", &no_dark);
   pFT_Property_Set(lib, "t1cid",      "no-stem-darkening", &no_dark);
+  // Interoperate cleanly if system FreeType supports native truetype stem darkening.
+  FT_Error tt_err = pFT_Property_Set(lib, "truetype", "no-stem-darkening", &no_dark);
+  if (want_dark && tt_err == 0)
+    __atomic_store_n(&ft_has_tt_darken, 1, __ATOMIC_RELEASE);
   if (err != 0 && want_dark) return 0;
   if (want_dark && params) {
     err = pFT_Property_Set(lib, "autofitter", "darkening-parameters", params);
     pFT_Property_Set(lib, "cff",        "darkening-parameters", params);
     pFT_Property_Set(lib, "type1",      "darkening-parameters", params);
     pFT_Property_Set(lib, "t1cid",      "darkening-parameters", params);
+    if (tt_err == 0)
+      pFT_Property_Set(lib, "truetype", "darkening-parameters", params);
     if (err != 0) return 0;
   }
   return 1;
@@ -706,7 +734,8 @@ static FT_Library get_thread_ft_nodark(ThreadFT *t) {
 
 static void init_freetype(void) {
   if (ft_ready) return;
-  void *h = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
+  void *h = dlopen("libfreetype.so.6", RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+  if (!h) h = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
   if (!h) return;
   pFT_Init_FreeType        = dlsym(h, "FT_Init_FreeType");
   pFT_Done_FreeType        = dlsym(h, "FT_Done_FreeType");
@@ -728,18 +757,9 @@ static void init_freetype(void) {
   if (!pFT_Init_FreeType || !pFT_New_Memory_Face || !pFT_Done_Face ||
       !pFT_Set_Char_Size || !pFT_Set_Transform || !pFT_Load_Glyph ||
       !pFT_Render_Glyph) return;
-  // Probe once that FT_Init_FreeType + autofitter darkening properties are supported on this
-  // libfreetype.so.6, then release the probe library so zygotes hold zero FreeType heap until
-  // a forked renderer thread actually renders its first glyph.
-  FT_Library probe = NULL;
-  if (pFT_Init_FreeType(&probe) != 0 || !probe) return;
-  int ok = configure_ft_library(probe, ft_darken, darken_params);
-  if (pFT_Done_FreeType) pFT_Done_FreeType(probe);
-  if (!ok) {
-    if (shim_debug)
-      fprintf(stderr, "[fontlab-shim] skip pid=%d: FT_Property_Set failed for autofitter darkening\n", (int)getpid());
-    return;
-  }
+  if (ft_darken && !pFT_Property_Set) return;
+  // Defer FT_Init_FreeType + FT_Property_Set to lazy per-thread get_thread_ft() so zygotes,
+  // GPU processes, and startup pay zero FreeType heap allocation/teardown.
   if (!ft_tls_key_ready && pthread_key_create(&ft_tls_key, thread_ft_destroy) == 0)
     ft_tls_key_ready = 1;
   ft_ready = 1;
@@ -907,7 +927,18 @@ static FaceEntry *get_face_tls(ThreadFT *t, const uint8_t *data, size_t len, uin
   e->nodark.cur_ch = -1;
   e->nodark.cur_xform_set = 0;
   e->lru = ++t->lru_tick;
+  int wclass = 400;
+  if (pFT_Get_Sfnt_Table) {
+    const uint8_t *os2 = (const uint8_t *)pFT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    if (os2) {
+      uint16_t wc = 0;
+      memcpy(&wc, os2 + FT_OS2_WEIGHT_OFF, 2);
+      if (wc >= 100 && wc <= 1000) wclass = (int)wc;
+    }
+  }
   e->is_icon = icon;
+  e->is_cff = (len >= 4 && !memcmp(data, "OTTO", 4));
+  e->weight_class = wclass;
   e->ui_static_embolden = icon ? 0 : static_embolden;
   inspect_face_mm_locked(e);
   // For native variable UI fonts (e.g. Adwaita Sans), open a companion un-darkened face so
@@ -1073,6 +1104,42 @@ static int extract_font_ref(const uint8_t *ctx, const uint8_t **data_out, size_t
   return 1;
 }
 
+// Piecewise-linear Adobe/FreeType stem darkening curve for hintless TrueType mode
+// (HINT_NONE=1). FreeType's darkening-parameters x-values are scaled stem widths in
+// 1/1000 px (~0.085 em nominal stem), and y-values are darkening amounts in 1/1000 px.
+// Attenuated on bolder faces so Bold stays crisp and tapers to 0 at large sizes.
+static FT_Pos compute_hintless_darken(double ppem, const int p[8], int weight_class,
+                                      int has_mm, int wght_idx, const VarFace *vf) {
+  int eff_w = weight_class;
+  if (has_mm && wght_idx >= 0 && vf && wght_idx < vf->cur_ncoords) {
+    // Positive normalized wght (0..16384) maps ~400..900; negative maps ~400..100.
+    int16_t c = vf->cur_coords[wght_idx];
+    if (c > 0) eff_w = 400 + (int)((double)c * 500.0 / 16384.0);
+    else if (c < 0) eff_w = 400 + (int)((double)c * 300.0 / 16384.0);
+  }
+  if (eff_w >= 800) return 0;
+  double w_att = (eff_w <= 400) ? 1.0 : (double)(800 - eff_w) / 400.0;
+  double sp = ppem * 85.0;  // nominal 0.085 em stem width in 1/1000 px
+  double amt = 0.0;
+  if (sp <= (double)p[0]) {
+    amt = (double)p[1];
+  } else if (sp < (double)p[2]) {
+    amt = (double)p[1] + ((double)(p[3] - p[1]) * (sp - (double)p[0])) / (double)(p[2] - p[0]);
+  } else if (sp < (double)p[4]) {
+    amt = (double)p[3] + ((double)(p[5] - p[3]) * (sp - (double)p[2])) / (double)(p[4] - p[2]);
+  } else if (sp < (double)p[6]) {
+    amt = (double)p[5] + ((double)(p[7] - p[5]) * (sp - (double)p[4])) / (double)(p[6] - p[4]);
+  } else {
+    amt = (double)p[7];
+  }
+  if (amt <= 0.0) return 0;
+  // Convert 1/1000 px stem widening to 26.6 fixed-point FT_Outline_EmboldenXY strength.
+  FT_Pos str = (FT_Pos)((amt / 1000.0) * 64.0 * w_att + 0.5);
+  if (str < 0) str = 0;
+  if (str > 40) str = 40;
+  return str;
+}
+
 // Returns 1 on FreeType render, -1 on intentional passthrough (non-A8/stroked/rotated/
 // bitmap/huge), or 0 on FreeType/ABI failure (counted as skia_fallback in ShimStatus).
 static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *glyph,
@@ -1128,8 +1195,13 @@ static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *g
 
   unsigned hint = (flags >> 7) & 3u;
   FT_Int32 lflags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL;
+  int hintless_tt_darken = 0;
   if (fe->is_icon) {
     lflags |= FT_LOAD_NO_HINTING;
+  } else if (ft_darken && ft_hint_none && !fe->ui_static_embolden) {
+    lflags |= FT_LOAD_NO_HINTING;
+    if (!fe->is_cff && !__atomic_load_n(&ft_has_tt_darken, __ATOMIC_ACQUIRE))
+      hintless_tt_darken = 1;
   } else if (ft_darken || fe->ui_static_embolden) {
     // FreeType's autofitter only applies stem darkening in LIGHT mode. Chromium forces
     // hint=0 on HiDPI (device_scale_factor > 1) and text-rendering: geometricPrecision,
@@ -1181,6 +1253,11 @@ static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *g
     if (xstr < 4) xstr = 4;
     if (xstr > 28) xstr = 28;
     pFT_Outline_EmboldenXY(slot + FT_SLOT_OUTLINE_OFF, xstr, 0);
+  } else if (hintless_tt_darken && pFT_Outline_EmboldenXY) {
+    FT_Pos str = compute_hintless_darken(sy, darken_params, fe->weight_class,
+                                         fe->has_mm, fe->wght_idx, vf);
+    if (str > 0)
+      pFT_Outline_EmboldenXY(slot + FT_SLOT_OUTLINE_OFF, str, str / 2);
   }
   if (pFT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) return 0;
 
@@ -1226,7 +1303,7 @@ static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *g
 
 static void copy_mask_with_preblend(uint8_t *dst, int dst_stride, const uint8_t *src,
                                     int w, int h, int pitch, const uint8_t *ctx) {
-  const uint8_t *lut = *(const uint8_t *const *)(ctx + 0x68);   // fPreBlend.fG
+  const uint8_t *lut = ft_identity_lut ? NULL : *(const uint8_t *const *)(ctx + 0x68);   // fPreBlend.fG
   if (lut && ((uintptr_t)lut < 0x10000 || (uintptr_t)lut >= ((uintptr_t)1 << 47))) lut = NULL;
   if (pitch == w && dst_stride == w) {
     size_t n = (size_t)w * (size_t)h;
@@ -2824,6 +2901,9 @@ static int shared_dir(const char *dir) {
 }
 
 static void strip_ld_preload(void) {
+#ifdef FONTLAB_PANGO_PROXY
+  return;
+#else
   const char *lp = getenv("LD_PRELOAD");
   if (!lp) return;
   char keep[4096] = "", item[1024];
@@ -2840,6 +2920,7 @@ static void strip_ld_preload(void) {
     p += k; if (*p) p++;
   }
   if (*keep) setenv("LD_PRELOAD", keep, 1); else unsetenv("LD_PRELOAD");
+#endif
 }
 
 // Check ~/.config/fontlab/chromium-exclude (one executable basename or full path per line,
@@ -2934,6 +3015,9 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
     strip_ld_preload();
     return;
   }
+  // Claim this process once across both LD_PRELOAD and OS-wide libpango proxy instances.
+  if (__atomic_exchange_n(&fontlab_shim_claimed, 1, __ATOMIC_ACQ_REL) != 0)
+    return;
   resolve_exec_syms();
   is_chromium = 1;
   const char *dbg = getenv("FONTLAB_SHIM_DEBUG");

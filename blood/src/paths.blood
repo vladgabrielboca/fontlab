@@ -7,6 +7,8 @@ pub struct Paths {
     pub cache_root: str
     pub environment_file: str = "/etc/environment"
     pub system_fontconfig_dir: str = "/etc/fonts/conf.d"
+    pub system_proxy_dir: str = "/usr/lib/fontlab"
+    pub ld_so_conf_d_file: str = "/etc/ld.so.conf.d/00-fontlab.conf"
     pub repo_dir: str = ""
     pub is_test_home: bool = false
 }
@@ -49,6 +51,8 @@ pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
         cache_root: cache,
         environment_file: "/etc/environment",
         system_fontconfig_dir: "/etc/fonts/conf.d",
+        system_proxy_dir: "/usr/lib/fontlab",
+        ld_so_conf_d_file: "/etc/ld.so.conf.d/00-fontlab.conf",
         repo_dir: repo,
         is_test_home: false,
     }
@@ -62,6 +66,8 @@ pub fn for_home(home: str) -> Paths {
         cache_root: std.path.join(home, ".cache"),
         environment_file: std.path.join(home, "etc/environment"),
         system_fontconfig_dir: std.path.join(home, "etc/fonts/conf.d"),
+        system_proxy_dir: std.path.join(home, "usr/lib/fontlab"),
+        ld_so_conf_d_file: std.path.join(home, "etc/ld.so.conf.d/00-fontlab.conf"),
         repo_dir: "",
         is_test_home: true,
     }
@@ -83,6 +89,8 @@ pub fn Paths.session_env_conf(p: Paths) -> str { std.path.join(p.config_root, "u
 pub fn Paths.gtk4_settings(p: Paths) -> str { std.path.join(p.config_root, "gtk-4.0/settings.ini") }
 pub fn Paths.runtime_dir(p: Paths) -> str { std.path.join(p.data_root, "fontlab/runtime") }
 pub fn Paths.shim(p: Paths) -> str { std.path.join(p.runtime_dir(), "fontlab-text-shim.so") }
+pub fn Paths.runtime_proxy_so(p: Paths) -> str { std.path.join(p.runtime_dir(), "libpango-1.0.so.0") }
+pub fn Paths.system_proxy_so(p: Paths) -> str { std.path.join(p.system_proxy_dir, "libpango-1.0.so.0") }
 pub fn Paths.shim_stamp(p: Paths) -> str { std.path.join(p.runtime_dir(), ".shim-source.sha256") }
 pub fn Paths.cache_dir(p: Paths) -> str { std.path.join(p.cache_root, "fontlab") }
 pub fn Paths.builds_dir(p: Paths) -> str { std.path.join(p.cache_dir(), "builds") }

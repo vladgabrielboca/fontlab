@@ -3,6 +3,7 @@ namespace fontlab.availability
 pub struct Context {
     pub manifests: Map<str, str>
     pub shim: bool
+    pub system_proxy: bool = false
     pub x86_64: bool
 }
 
@@ -39,11 +40,13 @@ pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.pos
             manifests.insert(pkg.id.clone(), version)
         }
     }
-    let shim = fontlab.fsutil.file_exists(p.shim())
+    let sys_proxy = fontlab.chromium_conf.system_proxy_installed(p)
+    let shim = fontlab.fsutil.file_exists(p.shim()) || sys_proxy
     let x86_64 = fontlab.posix.arch_is_x86_64()
     Context {
         manifests: manifests,
         shim: shim,
+        system_proxy: sys_proxy,
         x86_64: x86_64,
     }
 }

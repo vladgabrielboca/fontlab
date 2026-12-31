@@ -240,6 +240,50 @@ pub fn gsettings_get(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, s
     .None
 }
 
+pub fn gsettings_parse_all(stdout: str) -> Map<str, str> {
+    let prefix = "${SCHEMA} "
+    let out: Map<str, str> = Map.new()
+    for line in stdout.lines() {
+        if !line.starts_with(prefix) {
+            continue
+        }
+        let rest = line[prefix.len()..line.len()]
+        let sp = rest.find(" ") catch { NotFound => continue }
+        let key = rest[0..sp].clone()
+        let val = strip_single_quotes(rest[(sp + 1)..rest.len()].trim())
+        out.insert(key, val)
+    }
+    out
+}
+
+pub fn gsettings_all_start() -> i32 needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } {
+    if fontlab.fsutil.which("gsettings").is_none() {
+        return -1
+    }
+    fontlab.posix.bg_spawn3("gsettings", "list-recursively", SCHEMA)
+}
+
+pub fn gsettings_all_collect(slot: i32) -> Option<Map<str, str>> needs { fontlab.posix.Sys } {
+    match fontlab.posix.bg_collect(slot) {
+        .Some(stdout) => .Some(gsettings_parse_all(stdout)),
+        .None => .None,
+    }
+}
+
+pub fn gsettings_avail_start() -> i32 needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } {
+    if fontlab.fsutil.which("gsettings").is_none() {
+        return -1
+    }
+    fontlab.posix.bg_spawn3("gsettings", "list-keys", SCHEMA)
+}
+
+pub fn gsettings_avail_collect(slot: i32) -> bool needs { fontlab.posix.Sys } {
+    match fontlab.posix.bg_collect(slot) {
+        .Some(stdout) => stdout.contains("font-hinting"),
+        .None => false,
+    }
+}
+
 pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if fontlab.fsutil.which("gsettings").is_none() {
         return .None
@@ -251,19 +295,7 @@ pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs,
     if !exit_ok(r.status) {
         return .None
     }
-    let prefix = "${SCHEMA} "
-    let out: Map<str, str> = Map.new()
-    for line in r.stdout.lines() {
-        if !line.starts_with(prefix) {
-            continue
-        }
-        let rest = line[prefix.len()..line.len()]
-        let sp = rest.find(" ") catch { NotFound => continue }
-        let key = rest[0..sp].clone()
-        let val = strip_single_quotes(rest[(sp + 1)..rest.len()].trim())
-        out.insert(key, val)
-    }
-    .Some(out)
+    .Some(gsettings_parse_all(r.stdout))
 }
 
 pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>>) -> bool needs { std.sys.Process } fails { DesktopError } {

@@ -39,11 +39,20 @@ if command -v cc >/dev/null; then
   cp "$PWD/chromium/fontlab-text-shim.so" "$tmp"
   chmod 755 "$tmp"
   mv -f "$tmp" "$RUNTIME/fontlab-text-shim.so"
+  if [ -f "$PWD/chromium/libpango-1.0.so.0" ]; then
+    ptmp="$RUNTIME/.libpango-1.0.so.0.$$"
+    cp "$PWD/chromium/libpango-1.0.so.0" "$ptmp"
+    chmod 755 "$ptmp"
+    mv -f "$ptmp" "$RUNTIME/libpango-1.0.so.0"
+  fi
   rm -f "$RUNTIME/.shim-source.sha256"
   echo "shim: $RUNTIME/fontlab-text-shim.so"
 else
   echo "note: no C compiler (cc), skipping the Chromium shim. Install gcc and run this again."
 fi
 
-./blood/fontlab apply
+./blood/fontlab apply "$@"
+if [ ! -f /usr/lib/fontlab/libpango-1.0.so.0 ] && [ -f "$RUNTIME/libpango-1.0.so.0" ]; then
+  echo "tip: run 'fontlab apply --system' for zero-LD_PRELOAD OS-wide mode (0 ms CLI overhead, no logout needed)."
+fi
 echo "done. Run: fontlab"

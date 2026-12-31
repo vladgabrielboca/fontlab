@@ -123,7 +123,7 @@ priv fn rejects_entry(entry: str) -> bool {
 }
 
 test "discover_apps finds CEF and large ELF layouts, skipping helpers and ignored dirs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-discover-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let home = tmp.path()
@@ -254,7 +254,7 @@ test "probe_app reports missing shim and unavailable shim" {
 }
 
 test "read_status_files parses FLST, prunes dead PIDs, skips helpers and checks exe" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, fontlab.posix.Sys } {
         let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-status-")?
         defer tmp.close() catch { std.sys.IoError { .. } => () }
         let work = tmp.path()
@@ -613,5 +613,28 @@ test "running_apps reports excluded running and untracked apps using saved exclu
         }
         assert saw_banned
         assert saw_one
+    }
+}
+
+test "running_apps detects OS-wide libpango proxy mapping and tags [os-proxy]" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-osproxy-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+        let sdir = std.path.join(work, "status")
+        let proc = std.path.join(work, "proc")
+
+        write_status(sdir, proc, work, 500, TestStatus {
+            exe: "brave",
+            role: "browser",
+            ft_glyphs: 420,
+            maps: "7f0000000000-7f000000f000 r-xp 00000000 00:00 1 /usr/lib/fontlab/libpango-1.0.so.0\n",
+        })?
+
+        let apps = fontlab.chromium_inspect.running_apps(p, true, false, .Some(sdir), proc, .None)
+        assert apps.len() == 1
+        assert apps[0].ok
+        assert apps[0].detail.contains("[os-proxy]")
     }
 }

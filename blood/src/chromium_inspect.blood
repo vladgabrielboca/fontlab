@@ -31,6 +31,7 @@ pub struct ShimStatus {
     pub ui_var_glyphs: u64
     pub passthrough: u64
     pub stale_shim: bool
+    pub via_proxy: bool
 }
 
 pub struct RunningApp {
@@ -95,39 +96,6 @@ priv fn is_helper_exe(name: str) -> bool {
     name.ends_with("_crashpad_handler")
 }
 
-priv fn skip_discover_dir(name: str) -> bool {
-    if name.starts_with("python") || name.starts_with("perl") || name.starts_with("gcc-") ||
-        name.starts_with("llvm") || name.starts_with("qt") || name.starts_with("gtk-") ||
-        name.starts_with("kf") || name.starts_with("gstreamer") || name.starts_with("perl") {
-        return true
-    }
-    match name {
-        "icons" | "locale" | "locales" | "man" | "doc" | "docs" | "info" | "fonts" |
-        "terminfo" | "zoneinfo" | "modules" | "firmware" | "kbd" | "i18n" | "vim" |
-        "nvim" | "help" | "mime" | "sounds" | "themes" | "backgrounds" | "wallpapers" |
-        "texlive" | "texmf" | "gtk-doc" | "gir-1.0" | "gettext" | "groff" | "perl5" |
-        "ruby" | "go" | "rustlib" | "gcc" | "clang" | "node_modules" | "__pycache__" |
-        ".git" | ".cache" | "Trash" | "Cache" | "Code Cache" | "GPUCache" | "IndexedDB" |
-        "Local Storage" | "Session Storage" | "Service Worker" | "blob_storage" |
-        "DawnCache" | "GrShaderCache" | "ShaderCache" | "GraphiteDawnCache" |
-        "Extensions" | "Crash Reports" | "BrowserMetrics" | "Safe Browsing" |
-        "Default" | "Profile 1" | "Profile 2" | "SingletonSocket" | "WidevineCdm" |
-        "applications" | "appdata" | "metainfo" | "licenses" | "bash-completion" |
-        "zsh" | "fish" | "aclocal" | "pkgconfig" | "cmake" | "meson" | "vala" |
-        "gconv" | "dri" | "vdpau" | "va" | "gio" | "gdk-pixbuf-2.0" | "systemd" |
-        "udev" | "dbus-1" | "polkit-1" | "alsa" | "pipewire" | "wireplumber" |
-        "vulkan" | "mesa_shader_cache" | "mesa_shader_cache_db" | "GLCache" |
-        "mise" | "Steam" | "steam" | "flatpak" | "containers" | "fontlab" |
-        "fontconfig" | "BraveSoftware" | "google-chrome" | "mozilla" | "zen" |
-        "ca-certificates" | "hwdata" | "iso-codes" | "xml" | "sgml" | "hunspell" |
-        "myspell" | "aspell" | "dict" | "X11" | "wayland-sessions" | "xsessions" |
-        "qml" | "qml2" | "site-packages" | "dist-packages" | "uv" | "pip" |
-        "cargo" | "rustup" | "npm" | "pnpm" | "yarn" | "jvm" | "java" |
-        "emacs" | "git-core" | "gnupg" | "openssh" | "ssl" | "grub" | "initcpio" => true
-        _ => false
-    }
-}
-
 priv fn str_vec_contains(xs: [str], needle: str) -> bool {
     for x in xs {
         if x == needle {
@@ -145,22 +113,6 @@ priv fn parent_or_empty(path: str) -> str {
     std.path.parent(path) catch { NotFound => "" }
 }
 
-priv fn elf_head_ok(path: str) -> bool needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
-    let head = std.bytes.Bytes.with_capacity(4)
-    let got = std.sys.Fs.read_at(fd, 0, 4, mut head) catch { std.sys.IoError { .. } => 0 }
-    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
-    if got < 4 {
-        return false
-    }
-    let b = head.view_of()
-    b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'
-}
-
-priv fn is_shared_lib_name(name: str) -> bool {
-    name.ends_with(".so") || name.contains(".so.")
-}
-
 priv fn cmp_ascii_ci(a: str, b: str) -> std.Ordering {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     for i in 0..n {
@@ -174,92 +126,7 @@ priv fn cmp_ascii_ci(a: str, b: str) -> std.Ordering {
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
-priv fn lib_name_matches(name: str) -> bool {
-    name.starts_with("libcef.so") || name.starts_with("libelectron") || name.starts_with("libskia.so")
-}
-
-priv fn discover_in_root(root: str, max_depth: u64, mut seen_real: Vec<str>, mut found: Vec<DiscoveredApp>) needs { std.sys.Fs } {
-    if !path_is_dir(root) {
-        return
-    }
-    discover_walk(root, 0, max_depth, mut seen_real, mut found)
-}
-
-priv fn discover_walk(dir: str, depth: u64, max_depth: u64, mut seen_real: Vec<str>, mut found: Vec<DiscoveredApp>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
-    let has_icu = false
-    for entry in entries {
-        if entry.name == "icudtl.dat" && !(entry.kind is .Dir) {
-            has_icu = true
-            break
-        }
-    }
-    if has_icu {
-        let targets: Vec<str> = []
-        for entry in entries {
-            if entry.kind is .Dir || entry.kind is .Symlink {
-                continue
-            }
-            if lib_name_matches(entry.name) {
-                let p = std.path.join(dir, entry.name)
-                let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
-                if st.kind is .File {
-                    targets.push(entry.name.clone())
-                }
-            }
-        }
-        if targets.is_empty() {
-            for entry in entries {
-                if entry.kind is .Dir || entry.kind is .Symlink {
-                    continue
-                }
-                let f = entry.name
-                if f == "chromedriver" || is_helper_exe(f) || is_shared_lib_name(f) {
-                    continue
-                }
-                let p = std.path.join(dir, f)
-                let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
-                if !(st.kind is .File) || st.len < MIN_ELF_SIZE {
-                    continue
-                }
-                if elf_head_ok(p) {
-                    targets.push(f.clone())
-                }
-            }
-        }
-        targets.sort()
-        let dir_base = basename(dir)
-        for f in targets {
-            let p = std.path.join(dir, f)
-            let rp = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => continue }
-            if str_vec_contains(seen_real, rp) {
-                continue
-            }
-            seen_real.push(rp)
-            let label = if f.starts_with("lib") { dir_base.clone() } else { f.clone() }
-            found.push(DiscoveredApp { label: label, binary: p })
-        }
-        return
-    }
-    if depth >= max_depth {
-        return
-    }
-    for entry in entries {
-        if entry.kind is .File || entry.kind is .Symlink {
-            continue
-        }
-        if skip_discover_dir(entry.name) {
-            continue
-        }
-        let child = std.path.join(dir, entry.name)
-        let is_dir = if entry.kind is .Dir { true } else { path_is_dir(child) }
-        if is_dir {
-            discover_walk(child, depth + 1, max_depth, mut seen_real, mut found)
-        }
-    }
-}
-
-pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<DiscoveredApp> needs { std.sys.Fs } {
+pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<DiscoveredApp> needs { std.sys.Fs, fontlab.posix.Sys } {
     let raw_roots: Vec<str> = match roots {
         .Some(rs) => rs.clone(),
         .None => {
@@ -307,18 +174,42 @@ pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<Dis
         }
     } else {
         for r in raw_roots {
-            roots_use.push(r.clone())
+            if path_is_dir(r) {
+                roots_use.push(r.clone())
+            }
         }
     }
-    let seen_real: Vec<str> = []
-    let found: Vec<DiscoveredApp> = []
+    let spec = std.bytes.Bytes.new()
     for root in roots_use {
         let max_depth: u64 = if root == "/usr/share" || root == "/usr/lib" || root == "/usr/lib64" {
             2
         } else {
             4
         }
-        discover_in_root(root, max_depth, mut seen_real, mut found)
+        spec.push_str(root)
+        spec.push_byte('\t')
+        spec.push_u64(max_depth)
+        spec.push_byte('\n')
+    }
+    let raw = fontlab.posix.discover_apps_native(spec.into_str_lossy())
+    let seen_real: Vec<str> = []
+    let found: Vec<DiscoveredApp> = []
+    for line in raw.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() < 3 {
+            continue
+        }
+        let label = parts[0].clone()
+        let binary = parts[1].clone()
+        let rp = parts[2].clone()
+        if str_vec_contains(seen_real, rp) {
+            continue
+        }
+        seen_real.push(rp)
+        found.push(DiscoveredApp { label: label, binary: binary })
     }
     found.sort_by { a, b =>
         match cmp_ascii_ci(a.label, b.label) {
@@ -347,10 +238,23 @@ pub fn probe_rc_result(rc: i32) -> ProbeResult {
     ProbeResult { ok: false, detail: detail }
 }
 
+priv fn active_probe_so(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs } {
+    if path_exists_follow(p.shim()) {
+        return .Some(p.shim())
+    }
+    if path_exists_follow(p.system_proxy_so()) {
+        return .Some(p.system_proxy_so())
+    }
+    .None
+}
+
 pub fn probe_app(p: fontlab.paths.Paths, binary: str, shim_override: Option<str>) -> ProbeResult needs { std.sys.Fs, fontlab.posix.Sys } {
     let so: str = match shim_override {
         .Some(s) => s.clone(),
-        .None => p.shim(),
+        .None => match active_probe_so(p) {
+            .Some(s) => s,
+            .None => return ProbeResult { ok: false, detail: "shim not installed" },
+        },
     }
     if !path_exists_follow(so) {
         return ProbeResult { ok: false, detail: "shim not installed" }
@@ -359,8 +263,7 @@ pub fn probe_app(p: fontlab.paths.Paths, binary: str, shim_override: Option<str>
 }
 
 pub fn probe_apps(p: fontlab.paths.Paths, binaries: [str]) -> Vec<ProbeResult> needs { std.sys.Fs, fontlab.posix.Sys } {
-    let so = p.shim()
-    if !path_exists_follow(so) {
+    let .Some(so) = active_probe_so(p) else {
         let out: Vec<ProbeResult> = []
         for _ in 0..binaries.len() {
             out.push(ProbeResult { ok: false, detail: "shim not installed" })
@@ -373,6 +276,26 @@ pub fn probe_apps(p: fontlab.paths.Paths, binaries: [str]) -> Vec<ProbeResult> n
         out.push(probe_rc_result(rc))
     }
     out
+}
+
+pub fn warm_shim_cache(p: fontlab.paths.Paths) needs { std.sys.Fs, fontlab.posix.Sys } {
+    if p.is_test_home {
+        return
+    }
+    let .Some(so) = active_probe_so(p) else {
+        return
+    }
+    let excluded = load_excluded(p)
+    let apps = discover_apps(p, .None)
+    let to_probe: Vec<str> = []
+    for app in apps {
+        if !is_excluded(p, app.label, .Some(app.binary.clone()), .Some(excluded.clone())) {
+            to_probe.push(app.binary.clone())
+        }
+    }
+    if !to_probe.is_empty() {
+        let _ = fontlab.posix.probe_shim_batch(so, to_probe, true)
+    }
 }
 
 pub fn normalize_exclude_entry(entry: str) -> str fails { ExcludeError } {
@@ -541,57 +464,13 @@ priv fn strip_deleted_suffix(path: str) -> str {
     path.clone()
 }
 
-priv fn bytes_contains(hay: [u8], start: u64, end: u64, needle: [u8]) -> bool {
-    let nlen = needle.len()
-    if nlen == 0 || end < start || end - start < nlen {
-        return false
-    }
-    let last = end - nlen
-    let first = needle[0]
-    let i = start
-    while i <= last {
-        if hay[i] == first {
-            let ok = true
-            for j in 1..nlen {
-                if hay[i + j] != needle[j] {
-                    ok = false
-                    break
-                }
-            }
-            if ok {
-                return true
-            }
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn pid_maps_shim(pid_dir: str) -> (bool, bool) needs { std.sys.Fs } {
+priv fn pid_maps_shim(pid_dir: str) -> (bool, bool, bool) needs { fontlab.posix.Sys } {
     let maps_path = std.path.join(pid_dir, "maps")
-    let raw = std.sys.Fs.read(maps_path) catch { std.sys.IoError { .. } => return (false, false) }
-    let bytes = raw.view_of()
-    let shim_pat = std.bytes.of_str("fontlab-text-shim.so")
-    let del_pat = std.bytes.of_str("(deleted)")
-    let has_shim = false
-    let deleted = false
-    let line_start: u64 = 0
-    let n = bytes.len()
-    while line_start < n {
-        let line_end = line_start
-        while line_end < n && bytes[line_end] != '\n' {
-            line_end += 1
-        }
-        if bytes_contains(bytes, line_start, line_end, shim_pat.view_of()) {
-            has_shim = true
-            if bytes_contains(bytes, line_start, line_end, del_pat.view_of()) {
-                deleted = true
-                return (true, true)
-            }
-        }
-        line_start = line_end + 1
-    }
-    (has_shim, deleted)
+    let f = fontlab.posix.pid_maps_shim_flags(maps_path)
+    let has_any = (f & 3) != 0
+    let via_proxy = (f & 2) != 0
+    let deleted = (f & 4) != 0
+    (has_any, deleted, via_proxy)
 }
 
 priv fn decode_c_field(bytes: [u8], start: u64, end: u64) -> str {
@@ -608,7 +487,7 @@ priv fn decode_c_field(bytes: [u8], start: u64, end: u64) -> str {
     out.into_str_lossy()
 }
 
-pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimStatus> needs { std.sys.Env, std.sys.Fs } {
+pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimStatus> needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } {
     let chosen: Option<str> = match status_dir {
         .Some(d) => .Some(d.clone()),
         .None => default_status_dir(),
@@ -683,6 +562,7 @@ pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimSta
                 ui_var_glyphs: ui_var_glyphs,
                 passthrough: passthrough,
                 stale_shim: false,
+                via_proxy: false,
             }
             ns_zygotes.push((path, st))
             continue
@@ -700,7 +580,7 @@ pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimSta
                 continue
             }
         }
-        let (_, deleted) = pid_maps_shim(pid_dir)
+        let (_, deleted, via_proxy) = pid_maps_shim(pid_dir)
         out.push(ShimStatus {
             pid: pid,
             hooked: hooked,
@@ -718,6 +598,7 @@ pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimSta
             ui_var_glyphs: ui_var_glyphs,
             passthrough: passthrough,
             stale_shim: deleted,
+            via_proxy: via_proxy,
         })
     }
     let live_exes: Vec<str> = []
@@ -841,7 +722,7 @@ priv fn untracked_chromium_procs(tracked_exes: [str], proc_root: str) -> Vec<Unt
         if cmdline_has_type_flag(cmdline.view_of()) {
             continue
         }
-        let (has_shim, deleted) = pid_maps_shim(entry_path)
+        let (has_shim, deleted, _) = pid_maps_shim(entry_path)
         found.push(UntrackedProc { name: name, exe: exe, has_shim: has_shim, deleted: deleted })
     }
     found.sort_by { a, b =>
@@ -922,6 +803,7 @@ pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool
             continue
         }
         let stale = false
+        let any_proxy = false
         let any_use_ft = false
         let any_ui = false
         let hooked_any = false
@@ -929,6 +811,7 @@ pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool
         let total_fb: u64 = 0
         for s in group.items {
             if s.stale_shim { stale = true }
+            if s.via_proxy { any_proxy = true }
             if s.use_ft { any_use_ft = true }
             if s.ui_weight > 0 { any_ui = true }
             if s.hooked { hooked_any = true }
@@ -936,6 +819,7 @@ pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool
             total_fb += s.skia_fallback
         }
         let layout = format_layout(group.items)
+        let mode_tag = if any_proxy { " [os-proxy]" } else { "" }
         let stale_note = if stale { "; older shim mapped — restart app" } else { "" }
         if !any_use_ft && !any_ui {
             if ft_expected || ui_expected {
@@ -1014,14 +898,14 @@ pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool
             results.push(RunningApp {
                 name: exe.clone(),
                 ok: !stale,
-                detail: "FreeType hooked (0 glyphs yet)${layout}${stale_note}",
+                detail: "FreeType hooked (0 glyphs yet)${layout}${mode_tag}${stale_note}",
             })
         } else {
             let fb_note = if total_fb > 0 { ", ${format_commas(total_fb)} fallback" } else { "" }
             results.push(RunningApp {
                 name: exe.clone(),
                 ok: !stale,
-                detail: "FreeType active — ${counts}${fb_note}${layout}${stale_note}",
+                detail: "FreeType active — ${counts}${fb_note}${layout}${mode_tag}${stale_note}",
             })
         }
     }

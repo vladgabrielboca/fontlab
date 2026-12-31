@@ -227,13 +227,14 @@ priv fn glob_match_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
 
 pub fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if name.contains("/") {
-        return if is_file(name) { .Some(name.clone()) } else { .None }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name)) catch { std.sys.IoError { .. } => return .None }
+        return if st.kind is .File && (st.mode & 0o111u16) != 0u16 { .Some(name.clone()) } else { .None }
     }
     let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
     for dir in path_env.split(":") {
         if dir.is_empty() { continue }
         let cand = std.path.join(dir, name)
-        let st = std.sys.Fs.stat(cand) catch { std.sys.IoError { .. } => continue }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand)) catch { std.sys.IoError { .. } => continue }
         if st.kind is .File && (st.mode & 0o111u16) != 0u16 {
             return .Some(cand)
         }

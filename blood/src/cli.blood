@@ -33,7 +33,8 @@ commands:
   doctor                check this system
   preview [--compare PRESET]
                         open the preview window once
-  uninstall [--purge]   remove everything fontlab wrote
+  uninstall [--purge] [--system]
+                        remove everything fontlab wrote (use --system to remove OS-wide proxy)
   clean-cache           delete cached font builds
   update [--check] [--system]
                         pull latest master, rebuild shim if needed, and apply
@@ -430,32 +431,49 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     let ok = "✓"
     let warn = "!"
 
+    // Overlap `gsettings list-keys` (~2 ms) with state/context detection and app discovery.
+    let gs_slot = fontlab.desktop.gsettings_avail_start()
+    let has_fc = fontlab.fsutil.which("fc-cache").is_some()
+    let ctx = fontlab.availability.detect(p)
+    let st = fontlab.state.load(p)?
+    let excluded = if ctx.shim { fontlab.chromium_inspect.load_excluded(p) } else { [] }
+    let apps = if ctx.shim { fontlab.chromium_inspect.discover_apps(p, .None) } else { [] }
+
     doctor_line(true, "fontlab native Blood build")
     doctor_line(true, "TTF builder: pure Blood (no Python/fontTools needed)")
-
-    let has_fc = fontlab.fsutil.which("fc-cache").is_some()
     doctor_line(has_fc, "fontconfig (fc-cache)")
-    doctor_line(fontlab.desktop.gsettings_available(), "gsettings (GNOME interface schema; optional)")
+    doctor_line(fontlab.desktop.gsettings_avail_collect(gs_slot), "gsettings (GNOME interface schema; optional)")
 
-    let ctx = fontlab.availability.detect(p)
     let src_file = if p.chromium_src_dir().is_empty() {
         "chromium/text-shim.c"
     } else {
         std.path.join(p.chromium_src_dir(), "text-shim.c")
     }
-    if ctx.shim && fontlab.chromium_conf.shim_stale(p, p.chromium_src_dir()) {
+    if ctx.system_proxy {
+        if fontlab.chromium_conf.system_proxy_pending(p) {
+            doctor_line(false, "OS-wide Chromium proxy ${p.system_proxy_so()} is older than staged build: run fontlab apply --system")
+        } else {
+            doctor_line(true, "OS-wide Chromium proxy ${p.system_proxy_so()} (zero LD_PRELOAD)")
+        }
+    } else if ctx.shim && fontlab.chromium_conf.shim_stale(p, p.chromium_src_dir()) {
         doctor_line(false, "Chromium shim ${p.shim()} is older than $src_file: run fontlab apply")
     } else {
         doctor_line(ctx.shim, "Chromium shim ${p.shim()} (install.sh)")
     }
 
-    let st = fontlab.state.load(p)?
     if ctx.shim {
-        if !fontlab.chromium_conf.session_env_enabled(p) {
+        if ctx.system_proxy {
+            let preload_left = fontlab.chromium_conf.session_env_enabled(p)
+            doctor_line(!preload_left, if preload_left {
+                "LD_PRELOAD still configured in ${p.environment_d_conf()}: run fontlab apply to clean up"
+            } else {
+                "LD_PRELOAD not set (0 ms CLI process overhead)"
+            })
+        } else if !fontlab.chromium_conf.session_env_enabled(p) {
             doctor_line(false, "shim not in session env (${p.environment_d_conf()}): run fontlab apply")
         } else {
             let active = fontlab.chromium_conf.session_shim_active()
-            doctor_line(active, if active { "shim preloaded in this login" } else { "shim configured in ${p.environment_d_conf()}: log out and back in" })
+            doctor_line(active, if active { "shim preloaded in this login (tip: fontlab apply --system switches to zero-LD_PRELOAD OS-wide proxy)" } else { "shim configured in ${p.environment_d_conf()}: log out and back in" })
             let env_dir = std.path.parent(p.environment_d_conf()) catch { NotFound => "" }
             if !env_dir.is_empty() && fontlab.fsutil.is_dir(env_dir) {
                 let conf_name = fontlab.fsutil.basename(p.environment_d_conf())
@@ -490,8 +508,6 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
         if std.sys.Env.var("FONTCONFIG_FILE") is .Some(fc) {
             doctor_line(false, "FONTCONFIG_FILE is set ($fc): bypasses fontlab's chromium-fonts.conf grayscale rule")
         }
-        let excluded = fontlab.chromium_inspect.load_excluded(p)
-        let apps = fontlab.chromium_inspect.discover_apps(p, .None)
         if !apps.is_empty() {
             let excl_flags: Vec<bool> = Vec.with_capacity(apps.len())
             let to_probe: Vec<str> = []
@@ -608,16 +624,22 @@ priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.E
 
 priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UsageError } {
     let purge = false
+    let system = false
     for a in args {
         if a == "--purge" {
             purge = true
+        } else if a == "--system" {
+            system = true
         } else {
             fail UsageError { message: "unrecognized arguments: $a" }
         }
     }
-    let removed = fontlab.apply.uninstall(p, purge)
+    let removed = fontlab.apply.uninstall_with(p, purge, system)
     for path in removed {
         println("removed $path")
+    }
+    if !system && fontlab.chromium_conf.system_proxy_installed(p) {
+        println("note: OS-wide Chromium proxy is still installed; remove with: fontlab uninstall --system")
     }
     println("Restart apps to see the change.")
 }

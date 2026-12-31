@@ -509,3 +509,57 @@ test "chromium_conf shim hash, stale and atomic build" {
         assert !ok
     }
 }
+
+test "chromium_conf truetype curve, HINT_NONE, and OS-wide libpango proxy drop LD_PRELOAD" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-os-proxy-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // truetype:no-stem-darkening=0 matches too (Clearstem FREETYPE_PROPERTIES interop)
+        let tt = fontlab.chromium_conf.freetype_curve(.Some("truetype:no-stem-darkening=0 truetype:darkening-parameters=500,325,1000,250,1667,200,2333,0"))
+        assert tt is .Some(_)
+        if tt is .Some(c) {
+            assert c[1] == 325
+            assert c[3] == 250
+        }
+
+        // chromium_hinting=none + darkening emits HINT_NONE=1
+        let st = fontlab.settings.defaults()
+        st.insert("gamma", "1.0")
+        st.insert("contrast", "0.0")
+        st.insert("chromium_darkening", "freetype")
+        st.insert("chromium_hinting", "none")
+        let tc = fontlab.chromium_conf.text_conf(p, st) ?? ""
+        assert tc.contains("FREETYPE=1\n")
+        assert tc.contains("HINT_NONE=1\n")
+
+        // Stage a proxy .so and install OS-wide proxy in isolated temp home
+        std.sys.Fs.make_dir_all(p.runtime_dir())?
+        write_text(p.shim(), "dummy-preload")?
+        write_text(p.runtime_proxy_so(), "dummy-proxy-v1")?
+        assert !fontlab.chromium_conf.system_proxy_installed(p)
+        assert fontlab.chromium_conf.system_proxy_pending(p)
+
+        // Before proxy install, apply writes LD_PRELOAD into environment.d
+        assert fontlab.chromium_conf.apply(p, st, true)?
+        assert fontlab.chromium_conf.session_env_enabled(p)
+
+        // Install OS-wide proxy -> availability sees system_proxy, apply removes LD_PRELOAD!
+        assert fontlab.chromium_conf.install_system_proxy(p, true)
+        assert fontlab.chromium_conf.system_proxy_installed(p)
+        assert !fontlab.chromium_conf.system_proxy_pending(p)
+        let ctx = fontlab.availability.detect(p)
+        assert ctx.shim
+        assert ctx.system_proxy
+        assert fontlab.chromium_conf.apply(p, st, true)?
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+        // Idempotent second apply
+        assert !fontlab.chromium_conf.apply(p, st, true)?
+
+        // Remove OS-wide proxy cleanly
+        assert fontlab.chromium_conf.remove_system_proxy(p, true)
+        assert !fontlab.chromium_conf.system_proxy_installed(p)
+    }
+}

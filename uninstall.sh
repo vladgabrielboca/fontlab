@@ -1,6 +1,7 @@
 #!/bin/bash
 # Remove fontlab: its fonts and configs, the shim and the command.
 #   --purge   also delete downloaded font packages, presets, state and cache
+#   --system  also remove the OS-wide /usr/lib/fontlab/libpango-1.0.so.0 proxy (sudo)
 # /etc/environment is left as it is; set freetype_darkening=off and qt_no_synth_bold=off first to reset it.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"

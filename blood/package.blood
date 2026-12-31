@@ -18,6 +18,11 @@ Package {
             "fontlab_term_size",
             "fontlab_term_read_key",
             "fontlab_exec_self",
+            "fontlab_pid_maps_shim",
+            "fontlab_real_pango_path",
+            "fontlab_discover_apps",
+            "fontlab_bg_spawn3",
+            "fontlab_bg_collect",
         ]
         linux: Link {
             c_sources: ["c/sys.c"]
