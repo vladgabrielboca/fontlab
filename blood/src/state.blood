@@ -8,7 +8,7 @@ pub fn is_removed_key(key: str) -> bool {
     match key {
         "session_shim" | "sf_weight" | "darkening" | "hint_darkening" |
         "antialias" | "lcdfilter" | "chromium_lcd_filter" |
-        "chromium_gray_gamma" | "chromium_gray_contrast" => true
+        "chromium_gray_gamma" | "chromium_gray_contrast" | "vencord_fonts" => true
         _ => false
     }
 }

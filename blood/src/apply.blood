@@ -147,14 +147,6 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
         report.notices.push("Qt Quick native text changed: restart Qt Quick / QML apps or log out and back in")
     }
 
-    _on_progress("vencord")
-    let vencord_changed = fontlab.vencord.apply(p, eff.clone()) catch {
-        std.sys.IoError { .. } => false
-    }
-    if vencord_changed {
-        report.changed.push("vencord")
-    }
-
     _on_progress("gsettings")
     if !p.is_test_home {
         let gsettings_changed = fontlab.desktop.apply_gsettings(eff.clone()) catch {
@@ -196,9 +188,6 @@ pub fn uninstall(p: fontlab.paths.Paths, purge: bool) -> Vec<str> needs { std.sy
     }
     if had_uwsm {
         removed.push("fontlab block in ${p.session_env_conf()}")
-    }
-    let _ = fontlab.vencord.remove(p) catch {
-        std.sys.IoError { .. } => false
     }
     if fontlab.fsutil.remove_file(p.render_conf()) {
         removed.push(p.render_conf())

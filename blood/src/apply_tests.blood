@@ -95,7 +95,6 @@ test "apply runs orchestration in temp home and is idempotent" {
         assert steps.contains("fonts")
         assert steps.contains("fontconfig")
         assert steps.contains("chromium")
-        assert steps.contains("vencord")
         assert steps.contains("gsettings")
         assert steps.contains("gtk4")
         assert first.changed.contains("fontconfig")

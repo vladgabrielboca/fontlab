@@ -10,7 +10,6 @@ priv fn fresh_ctx() -> fontlab.availability.Context {
     fontlab.availability.Context {
         manifests: Map.new(),
         shim: false,
-        vencord: false,
         x86_64: true,
     }
 }
@@ -36,10 +35,6 @@ test "needs maps settings to packages and special needs" {
         assert false
         return
     }
-    let .Some(vencord) = fontlab.settings.by_key("vencord_fonts") else {
-        assert false
-        return
-    }
 
     let ui_needs = fontlab.availability.needs(ui)
     assert ui_needs.len() == 1 && ui_needs[0] == "inter"
@@ -50,8 +45,6 @@ test "needs maps settings to packages and special needs" {
     let dark_needs = fontlab.availability.needs(darkening)
     assert dark_needs.len() == 1 && dark_needs[0] == "shim"
     assert fontlab.availability.needs(hinting).is_empty()
-    let vencord_needs = fontlab.availability.needs(vencord)
-    assert vencord_needs.len() == 1 && vencord_needs[0] == "vencord"
 }
 
 test "Context.has checks flags and installed manifests" {
@@ -60,13 +53,11 @@ test "Context.has checks flags and installed manifests" {
     let ctx = fontlab.availability.Context {
         manifests: manifests,
         shim: true,
-        vencord: false,
         x86_64: true,
     }
     assert ctx.has("inter")
     assert !ctx.has("jbm")
     assert ctx.has("shim")
-    assert !ctx.has("vencord")
     assert !ctx.has("googlesans")
 }
 
@@ -80,10 +71,6 @@ test "blockers on a fresh machine and after installing dependencies" {
         return
     }
     let .Some(hinting) = fontlab.settings.by_key("hinting") else {
-        assert false
-        return
-    }
-    let .Some(vencord) = fontlab.settings.by_key("vencord_fonts") else {
         assert false
         return
     }
@@ -109,7 +96,6 @@ test "blockers on a fresh machine and after installing dependencies" {
     assert fresh.setting_blocker(ui).unwrap_or("") == "needs Inter"
     assert fresh.setting_blocker(gamma).unwrap_or("") == "needs the Chromium shim (run install.sh)"
     assert fresh.setting_blocker(chromium_hinting).unwrap_or("") == "needs the Chromium shim (run install.sh)"
-    assert fresh.setting_blocker(vencord).unwrap_or("") == "needs a Vencord client (Vesktop, Vencord or Equibop)"
     assert fresh.setting_blocker(chromium_darkening).unwrap_or("") == "needs the Chromium shim (run install.sh)"
 
     let fresh_web_choices = fresh.choices(web_fonts)
@@ -131,12 +117,10 @@ test "blockers on a fresh machine and after installing dependencies" {
     let installed = fontlab.availability.Context {
         manifests: manifests,
         shim: true,
-        vencord: true,
         x86_64: true,
     }
     assert installed.setting_blocker(ui).is_none()
     assert installed.setting_blocker(gamma).is_none()
-    assert installed.setting_blocker(vencord).is_none()
     assert installed.setting_blocker(chromium_darkening).is_none()
     assert installed.choice_blocker(ui, "450").is_none()
     assert installed.choice_blocker(web_fonts, "inter").is_none()
@@ -165,7 +149,6 @@ test "non-x86_64 blocks only the FreeType shim hook settings" {
     let ctx = fontlab.availability.Context {
         manifests: Map.new(),
         shim: true,
-        vencord: false,
         x86_64: false,
     }
     assert ctx.setting_blocker(hinting).is_none()
@@ -195,7 +178,6 @@ test "effective replaces blocked non-default values with notices" {
     let ctx = fontlab.availability.Context {
         manifests: manifests,
         shim: true,
-        vencord: true,
         x86_64: true,
     }
     let st2 = fontlab.settings.defaults()
@@ -224,7 +206,6 @@ test "detect reads shim presence and host architecture in TempDir" {
         let ctx = fontlab.availability.detect(p)
         assert ctx.manifests.is_empty()
         assert !ctx.shim
-        assert !ctx.vencord
         assert ctx.x86_64 == fontlab.posix.arch_is_x86_64()
 
         write_file(p.shim(), "not really a shared object")?

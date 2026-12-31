@@ -322,7 +322,7 @@ priv fn Screen.lock_reason(s: Screen, setting: fontlab.settings.Setting) -> Opti
             let needs_list = fontlab.availability.needs(setting)
             let tab_hint = true
             for n in needs_list {
-                if n == "shim" || n == "vencord" {
+                if n == "shim" {
                     tab_hint = false
                 }
             }

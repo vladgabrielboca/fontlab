@@ -2,7 +2,7 @@ namespace fontlab.foundation_tests
 
 test "settings defaults and lookup" {
     let all = fontlab.settings.all()
-    assert all.len() == 15
+    assert all.len() == 14
     let defs = fontlab.settings.defaults()
     assert (defs.get("hinting") ?? "") == "slight"
     assert (defs.get("contrast") ?? "") == "0.2"
@@ -19,7 +19,7 @@ test "state normalize, removed keys, and round-trip" {
     assert fontlab.state.normalize("web_fonts", "ubuntu") == "system"
     assert fontlab.state.normalize("chromium_darkening", "strong") == "off"
 
-    let text = "# old state\nsession_shim = \"on\"\nweb_fonts = \"windows\"\ngamma = \"1.00\"\n"
+    let text = "# old state\nsession_shim = \"on\"\nvencord_fonts = \"on\"\nweb_fonts = \"windows\"\ngamma = \"1.00\"\n"
     let st = fontlab.state.parse_state_text(text)?
     assert (st.get("web_fonts") ?? "") == "inter"
     assert (st.get("gamma") ?? "") == "1.0"

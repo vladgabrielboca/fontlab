@@ -3,7 +3,6 @@ namespace fontlab.availability
 pub struct Context {
     pub manifests: Map<str, str>
     pub shim: bool
-    pub vencord: bool
     pub x86_64: bool
 }
 
@@ -41,12 +40,10 @@ pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.pos
         }
     }
     let shim = fontlab.fsutil.file_exists(p.shim())
-    let vencord = !fontlab.vencord.css_files(p).is_empty()
     let x86_64 = fontlab.posix.arch_is_x86_64()
     Context {
         manifests: manifests,
         shim: shim,
-        vencord: vencord,
         x86_64: x86_64,
     }
 }
@@ -55,18 +52,12 @@ pub fn Context.has(ctx: Context, need: str) -> bool {
     if need == "shim" {
         return ctx.shim
     }
-    if need == "vencord" {
-        return ctx.vencord
-    }
     ctx.manifests.contains(need)
 }
 
 priv fn need_name(need: str) -> str {
     if need == "shim" {
         return "the Chromium shim (run install.sh)"
-    }
-    if need == "vencord" {
-        return "a Vencord client (Vesktop, Vencord or Equibop)"
     }
     if fontlab.packages.by_id(need) is .Some(pkg) {
         if !pkg.name.is_empty() {

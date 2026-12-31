@@ -136,16 +136,6 @@ pub fn all() -> Vec<Setting> {
             needs: [],
         },
         Setting {
-            key: "vencord_fonts",
-            group: "Fonts",
-            label: "Discord font (Vencord)",
-            choices: ["off", "on"],
-            default: "on",
-            help: "on: replaces Discord's gg sans with your sans-serif and monospace via a marked block in Vencord's quickCss.css.",
-            affects: "Vesktop, Vencord, Equibop; restart the client",
-            needs: ["vencord"],
-        },
-        Setting {
             key: "chromium_hinting",
             group: "Chromium",
             label: "Chromium hinting",
