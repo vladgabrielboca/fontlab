@@ -1,0 +1,617 @@
+namespace fontlab.chromium_inspect_tests
+
+priv struct TestStatus {
+    exe: str
+    role: str = "browser"
+    hooked: u8 = 1
+    use_ft: u8 = 1
+    ft_darken: u8 = 1
+    nc_layout: u8 = 1
+    ui_weight: u16 = 0
+    bref_off: u16 = 0xb8
+    ncoords_off: u16 = 0xc0
+    nc_base: u16 = 0x18
+    ft_glyphs: u64 = 0
+    skia_fallback: u64 = 0
+    ui_var_glyphs: u64 = 0
+    passthrough: u64 = 0
+    alive: bool = true
+    maps: str = "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so\n"
+    link_exe: str = ""
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn write_sparse_elf(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head: [u8] = [0x7f, 'E', 'L', 'F']
+    let _ = std.sys.Fs.write_at(fd, 0, head)?
+    if size > 4 {
+        let tail: [u8] = [0]
+        let _ = std.sys.Fs.write_at(fd, size - 1, tail)?
+    }
+}
+
+priv fn push_fixed(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let n = if s.len() < width { s.len() } else { width }
+    for i in 0..n {
+        b.push_byte(s.byte(i))
+    }
+    let z = n
+    while z < width {
+        b.push_byte(0)
+        z += 1
+    }
+}
+
+priv fn status_packet(pid: i32, spec: TestStatus) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(104)
+    b.push_str("FLST")
+    b.push_u32_le(1)
+    b.push_u32_le(pid.to_u32())
+    b.push_byte(spec.hooked)
+    b.push_byte(spec.use_ft)
+    b.push_byte(spec.ft_darken)
+    b.push_byte(spec.nc_layout)
+    b.push_u16_le(spec.ui_weight)
+    b.push_u16_le(spec.bref_off)
+    b.push_u16_le(spec.ncoords_off)
+    b.push_u16_le(spec.nc_base)
+    push_fixed(mut b, spec.exe, 32)
+    push_fixed(mut b, spec.role, 16)
+    b.push_u64_le(spec.ft_glyphs)
+    b.push_u64_le(spec.skia_fallback)
+    b.push_u64_le(spec.ui_var_glyphs)
+    b.push_u64_le(spec.passthrough)
+    b.into_vec()
+}
+
+priv fn write_status(sdir: str, proc: str, work: str, pid: i32, spec: TestStatus) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(sdir)?
+    let status_path = std.path.join(sdir, "status-${pid}.bin")
+    std.sys.Fs.write(status_path, status_packet(pid, spec))?
+    if spec.alive {
+        let link_name = if spec.link_exe.is_empty() { spec.exe.clone() } else { spec.link_exe.clone() }
+        let pdir = std.path.join(proc, std.text.show(pid))
+        std.sys.Fs.make_dir_all(pdir)?
+        let target = std.path.join(work, "opt/${link_name}/${link_name}")
+        let target_parent = std.path.parent(target) catch { NotFound => work.clone() }
+        std.sys.Fs.make_dir_all(target_parent)?
+        write_text_file(target, "")?
+        write_text_file(std.path.join(target_parent, "icudtl.dat"), "")?
+        let link = std.path.join(pdir, "exe")
+        if std.sys.Fs.exists(link) catch { std.sys.IoError { .. } => false } {
+            std.sys.Fs.remove(link)?
+        }
+        std.sys.Fs.symlink(target, link)?
+        write_text_file(std.path.join(pdir, "maps"), spec.maps)?
+        let cmdline = std.bytes.Bytes.new()
+        cmdline.push_str(target)
+        cmdline.push_byte(0)
+        std.sys.Fs.write(std.path.join(pdir, "cmdline"), cmdline.into_vec())?
+    }
+}
+
+priv fn write_untracked(proc: str, work: str, pid: i32, exe: str, maps: str, extra_arg: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pdir = std.path.join(proc, std.text.show(pid))
+    std.sys.Fs.make_dir_all(pdir)?
+    let target = std.path.join(work, "opt/${exe}/${exe}")
+    let target_parent = std.path.parent(target) catch { NotFound => work.clone() }
+    std.sys.Fs.make_dir_all(target_parent)?
+    write_text_file(target, "")?
+    write_text_file(std.path.join(target_parent, "icudtl.dat"), "")?
+    std.sys.Fs.symlink(target, std.path.join(pdir, "exe"))?
+    write_text_file(std.path.join(pdir, "maps"), maps)?
+    let cmdline = std.bytes.Bytes.new()
+    cmdline.push_str(target)
+    cmdline.push_byte(0)
+    if !extra_arg.is_empty() {
+        cmdline.push_str(extra_arg)
+        cmdline.push_byte(0)
+    }
+    std.sys.Fs.write(std.path.join(pdir, "cmdline"), cmdline.into_vec())?
+}
+
+priv fn rejects_entry(entry: str) -> bool {
+    let _ = fontlab.chromium_inspect.normalize_exclude_entry(entry) catch {
+        fontlab.chromium_inspect.ExcludeError { .. } => return true
+    }
+    false
+}
+
+test "discover_apps finds CEF and large ELF layouts, skipping helpers and ignored dirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-discover-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let home = tmp.path()
+        let p = fontlab.paths.for_home(home)
+        let root = std.path.join(home, "opt")
+
+        let spot = std.path.join(root, "spotify")
+        std.sys.Fs.make_dir_all(std.path.join(spot, "nested"))?
+        write_text_file(std.path.join(spot, "icudtl.dat"), "")?
+        write_text_file(std.path.join(spot, "spotify"), "not an elf")?
+        write_text_file(std.path.join(spot, "libcef.so"), "cef")?
+        write_text_file(std.path.join(spot, "nested/icudtl.dat"), "")?
+        write_text_file(std.path.join(spot, "nested/libcef.so"), "nested")?
+
+        let hel = std.path.join(root, "helium")
+        std.sys.Fs.make_dir_all(hel)?
+        write_text_file(std.path.join(hel, "icudtl.dat"), "")?
+        let big: u64 = 20 * 1024 * 1024 + 1
+        write_sparse_elf(std.path.join(hel, "helium"), big)?
+        write_sparse_elf(std.path.join(hel, "chromedriver"), big)?
+        write_sparse_elf(std.path.join(hel, "helium_crashpad_handler"), big)?
+        write_sparse_elf(std.path.join(hel, "nacl_helper"), big)?
+        write_sparse_elf(std.path.join(hel, "small_tool"), 4096)?
+
+        let elec = std.path.join(root, "electronapp")
+        std.sys.Fs.make_dir_all(elec)?
+        write_text_file(std.path.join(elec, "icudtl.dat"), "")?
+        write_text_file(std.path.join(elec, "libelectron.so"), "electron")?
+
+        let skip = std.path.join(root, "icons/app")
+        std.sys.Fs.make_dir_all(skip)?
+        write_text_file(std.path.join(skip, "icudtl.dat"), "")?
+        write_text_file(std.path.join(skip, "libcef.so"), "ignored")?
+
+        let found = fontlab.chromium_inspect.discover_apps(p, .Some([root]))
+        assert found.len() == 3
+        assert found[0].label == "electronapp"
+        assert found[0].binary == std.path.join(elec, "libelectron.so")
+        assert found[1].label == "helium"
+        assert found[1].binary == std.path.join(hel, "helium")
+        assert found[2].label == "spotify"
+        assert found[2].binary == std.path.join(spot, "libcef.so")
+
+        let empty_root = std.path.join(home, "empty-opt")
+        std.sys.Fs.make_dir_all(empty_root)?
+        let none = fontlab.chromium_inspect.discover_apps(p, .Some([empty_root]))
+        assert none.is_empty()
+    }
+}
+
+test "exclude CRUD, matching, validation and toggle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-exclude-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        assert fontlab.chromium_inspect.load_excluded(p).is_empty()
+        assert fontlab.chromium_inspect.normalize_exclude_entry("  1password  ")? == "1password"
+        assert fontlab.chromium_inspect.normalize_exclude_entry("/opt/app/app")? == "/opt/app/app"
+        assert rejects_entry("")
+        assert rejects_entry("   ")
+        assert rejects_entry("#comment")
+        assert rejects_entry("relative/path")
+        assert rejects_entry("a\nb")
+        assert rejects_entry("a\rb")
+        assert rejects_entry("a\0b")
+
+        assert fontlab.chromium_inspect.add_excluded(p, "1password")?
+        assert !fontlab.chromium_inspect.add_excluded(p, "1password")?
+        assert fontlab.fsutil.file_exists(p.chromium_exclude())
+        let text = std.sys.Fs.read_text(p.chromium_exclude())?
+        assert text == "# Chromium/Electron/CEF apps excluded from the fontlab shim.\n# One executable name (e.g. 1password) or full path per line.\n1password\n"
+        assert fontlab.chromium_inspect.load_excluded(p) == ["1password"]
+        let some_name: Option<Vec<str>> = .None
+        assert fontlab.chromium_inspect.is_excluded(p, "1password", .Some("/opt/1Password/1password"), some_name)
+        let empty_opt: Option<Vec<str>> = .Some([])
+        assert !fontlab.chromium_inspect.is_excluded(p, "1password", .Some("/opt/1Password/1password"), empty_opt)
+
+        assert fontlab.chromium_inspect.add_excluded(p, "/opt/spotify/spotify")?
+        assert fontlab.chromium_inspect.load_excluded(p) == ["1password", "/opt/spotify/spotify"]
+        let spot_matches = fontlab.chromium_inspect.matching_exclude_entries(p, "spotify", .Some("/opt/spotify/libcef.so"), .None)
+        assert spot_matches == ["/opt/spotify/spotify"]
+        let one_matches = fontlab.chromium_inspect.matching_exclude_entries(p, "1password", .Some("/opt/1Password/1password"), .None)
+        assert one_matches == ["1password"]
+        assert fontlab.chromium_inspect.is_excluded(p, "spotify", .Some("/opt/spotify/libcef.so"), .None)
+
+        assert !fontlab.chromium_inspect.toggle_excluded(p, "spotify", .Some("/opt/spotify/libcef.so"))?
+        assert fontlab.chromium_inspect.load_excluded(p) == ["1password"]
+        assert fontlab.chromium_inspect.remove_excluded(p, "1password")?
+        assert !fontlab.fsutil.file_exists(p.chromium_exclude())
+        assert !fontlab.chromium_inspect.remove_excluded(p, "1password")?
+
+        assert fontlab.chromium_inspect.save_excluded(p, ["x", " x ", "y"])?
+        assert fontlab.chromium_inspect.load_excluded(p) == ["x", "y"]
+        let again = fontlab.chromium_inspect.save_excluded(p, ["x", "y"])?
+        assert !again
+        assert fontlab.chromium_inspect.save_excluded(p, [])?
+        assert !fontlab.fsutil.file_exists(p.chromium_exclude())
+        assert !fontlab.chromium_inspect.save_excluded(p, [])?
+
+        assert fontlab.chromium_inspect.toggle_excluded(p, "brave", .Some("/opt/brave-origin-bin/brave"))?
+        assert fontlab.chromium_inspect.load_excluded(p) == ["brave"]
+        assert !fontlab.chromium_inspect.toggle_excluded(p, "brave", .Some("/opt/brave-origin-bin/brave"))?
+        assert !fontlab.fsutil.file_exists(p.chromium_exclude())
+    }
+}
+
+test "probe_app reports missing shim and unavailable shim" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-probe-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let missing = fontlab.chromium_inspect.probe_app(p, "/bin/true", .None)
+        assert !missing.ok
+        assert missing.detail == "shim not installed"
+
+        let missing2 = fontlab.chromium_inspect.probe_app(p, "/bin/true", .Some(std.path.join(tmp.path(), "nope.so")))
+        assert !missing2.ok
+        assert missing2.detail == "shim not installed"
+
+        std.sys.Fs.make_dir_all(p.runtime_dir())?
+        write_text_file(p.shim(), "not a shared object")?
+        let unavailable = fontlab.chromium_inspect.probe_app(p, "/bin/true", .None)
+        assert !unavailable.ok
+        assert unavailable.detail == "shim probe unavailable"
+    }
+}
+
+test "read_status_files parses FLST, prunes dead PIDs, skips helpers and checks exe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-status-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let sdir = std.path.join(work, "status")
+        let proc = std.path.join(work, "proc")
+
+        write_status(sdir, proc, work, 100, TestStatus {
+            exe: "brave",
+            role: "browser",
+            ui_weight: 550,
+            ft_glyphs: 412,
+            ui_var_glyphs: 198,
+            passthrough: 7,
+        })?
+        write_status(sdir, proc, work, 101, TestStatus {
+            exe: "brave",
+            role: "zygote",
+            ft_glyphs: 2841,
+        })?
+        write_status(sdir, proc, work, 200, TestStatus {
+            exe: "vesktop",
+            role: "zygote",
+            nc_layout: 0,
+            nc_base: 0,
+            ft_glyphs: 0,
+            skia_fallback: 318,
+        })?
+        write_status(sdir, proc, work, 300, TestStatus {
+            exe: "staleapp",
+            maps: "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so (deleted)\n",
+        })?
+        write_status(sdir, proc, work, 999, TestStatus {
+            exe: "oldapp",
+            alive: false,
+        })?
+        write_status(sdir, proc, work, 250, TestStatus {
+            exe: "helium_crashpad_handler",
+        })?
+        write_status(sdir, proc, work, 260, TestStatus {
+            exe: "claimed",
+            link_exe: "other",
+        })?
+        write_status(sdir, proc, work, 1, TestStatus {
+            exe: "orphan",
+            alive: false,
+        })?
+        write_text_file(std.path.join(sdir, "status-050.bin"), "short")?
+        write_text_file(std.path.join(sdir, "status-051.bin"), "not-a-status-file-but-long-enough-00000000000000000000000000000000000000000000000000000000000000000000")?
+
+        let statuses = fontlab.chromium_inspect.read_status_files(.Some(sdir.clone()), proc)
+        let saw100 = false
+        let saw101 = false
+        let saw200 = false
+        let saw300 = false
+        let saw_orphan = false
+        let saw_helper = false
+        let saw_dead = false
+        let saw_claimed = false
+        for s in statuses {
+            if s.pid == 100 {
+                saw100 = true
+                assert s.exe == "brave"
+                assert s.role == "browser"
+                assert s.hooked
+                assert s.use_ft
+                assert s.ft_darken
+                assert s.nc_layout == 1
+                assert s.ui_weight == 550
+                assert s.bref_off == 0xb8
+                assert s.ncoords_off == 0xc0
+                assert s.nc_base == 0x18
+                assert s.ft_glyphs == 412
+                assert s.skia_fallback == 0
+                assert s.ui_var_glyphs == 198
+                assert s.passthrough == 7
+                assert !s.stale_shim
+            } else if s.pid == 101 {
+                saw101 = true
+                assert s.exe == "brave"
+                assert s.role == "zygote"
+                assert s.ft_glyphs == 2841
+                assert !s.stale_shim
+            } else if s.pid == 200 {
+                saw200 = true
+                assert s.exe == "vesktop"
+                assert s.nc_layout == 0
+                assert s.skia_fallback == 318
+            } else if s.pid == 300 {
+                saw300 = true
+                assert s.stale_shim
+            } else if s.pid == 1 {
+                saw_orphan = true
+            } else if s.exe == "helium_crashpad_handler" {
+                saw_helper = true
+            } else if s.pid == 999 {
+                saw_dead = true
+            } else if s.pid == 260 {
+                saw_claimed = true
+            }
+        }
+        assert saw100
+        assert saw101
+        assert saw200
+        assert saw300
+        assert !saw_orphan
+        assert !saw_helper
+        assert !saw_dead
+        assert !saw_claimed
+        assert !(fontlab.fsutil.file_exists(std.path.join(sdir, "status-999.bin")))
+        assert !(fontlab.fsutil.file_exists(std.path.join(sdir, "status-1.bin")))
+        assert fontlab.fsutil.file_exists(std.path.join(sdir, "status-250.bin"))
+        assert fontlab.fsutil.file_exists(std.path.join(sdir, "status-260.bin"))
+
+        // A PID-namespace zygote is kept when its exe has a live host process.
+        write_status(sdir, proc, work, 1, TestStatus {
+            exe: "brave",
+            role: "zygote",
+            alive: false,
+            ft_glyphs: 9,
+        })?
+        let statuses2 = fontlab.chromium_inspect.read_status_files(.Some(sdir.clone()), proc)
+        let saw_ns_zygote = false
+        for s in statuses2 {
+            if s.pid == 1 && s.exe == "brave" {
+                saw_ns_zygote = true
+                assert s.role == "zygote"
+                assert s.ft_glyphs == 9
+                assert !s.stale_shim
+            }
+        }
+        assert saw_ns_zygote
+        assert fontlab.fsutil.file_exists(std.path.join(sdir, "status-1.bin"))
+    }
+}
+
+test "running_apps reports active, fallback, partial and untracked states" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-running-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+        let sdir = std.path.join(work, "status")
+        let proc = std.path.join(work, "proc")
+
+        write_status(sdir, proc, work, 100, TestStatus {
+            exe: "brave",
+            role: "browser",
+            ui_weight: 550,
+            ft_glyphs: 412,
+            ui_var_glyphs: 198,
+        })?
+        write_status(sdir, proc, work, 101, TestStatus {
+            exe: "brave",
+            role: "zygote",
+            ft_glyphs: 2841,
+        })?
+        write_status(sdir, proc, work, 200, TestStatus {
+            exe: "vesktop",
+            role: "zygote",
+            nc_layout: 0,
+            nc_base: 0,
+            ft_glyphs: 0,
+            skia_fallback: 318,
+        })?
+        write_status(sdir, proc, work, 210, TestStatus {
+            exe: "partialapp",
+            role: "zygote",
+            ft_glyphs: 100,
+            skia_fallback: 20,
+        })?
+        write_status(sdir, proc, work, 999, TestStatus {
+            exe: "oldapp",
+            alive: false,
+        })?
+        write_untracked(proc, work, 300, "spotify", "/usr/lib/libc.so.6\n", "")?
+        write_untracked(proc, work, 301, "oldship", "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so\n", "")?
+        write_untracked(proc, work, 302, "childapp", "/usr/lib/libc.so.6\n", "--type=zygote")?
+        write_untracked(proc, work, 303, "oldmap", "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so (deleted)\n", "")?
+
+        let none: Option<Vec<str>> = .Some([])
+        let apps = fontlab.chromium_inspect.running_apps(p, true, true, .Some(sdir.clone()), proc, none)
+        let saw_brave = false
+        let saw_vesktop = false
+        let saw_partial = false
+        let saw_spotify = false
+        let saw_oldship = false
+        let saw_oldmap = false
+        let saw_oldapp = false
+        let saw_child = false
+        for r in apps {
+            if r.name == "brave" {
+                saw_brave = true
+                assert r.ok
+                assert r.detail.contains("FreeType active")
+                assert r.detail.contains("UI: 412 glyphs (weight 550: 198)")
+                assert r.detail.contains("pages: 2,841 glyphs")
+                assert r.detail.contains("[smallvec+0x18]")
+            } else if r.name == "vesktop" {
+                saw_vesktop = true
+                assert !r.ok
+                assert r.detail.contains("Skia (Fontations) fallback")
+                assert r.detail.contains("318 fallback glyphs")
+                assert r.detail.contains("[enum+0x0]")
+            } else if r.name == "partialapp" {
+                saw_partial = true
+                assert !r.ok
+                assert r.detail.contains("FreeType partial — 100 glyphs, 20 Skia fallback")
+            } else if r.name == "spotify" {
+                saw_spotify = true
+                assert !r.ok
+                assert r.detail.contains("shim not loaded")
+            } else if r.name == "oldship" {
+                saw_oldship = true
+                assert !r.ok
+                assert r.detail.contains("older shim loaded — restart app for live status")
+            } else if r.name == "oldmap" {
+                saw_oldmap = true
+                assert !r.ok
+                assert r.detail.contains("older shim mapped — restart app for live status")
+            } else if r.name == "oldapp" {
+                saw_oldapp = true
+            } else if r.name == "childapp" {
+                saw_child = true
+            }
+        }
+        assert saw_brave
+        assert saw_vesktop
+        assert saw_partial
+        assert saw_spotify
+        assert saw_oldship
+        assert saw_oldmap
+        assert !saw_oldapp
+        assert !saw_child
+        assert apps.len() == 6
+        assert !(fontlab.fsutil.file_exists(std.path.join(sdir, "status-999.bin")))
+    }
+}
+
+test "running_apps reports off, stale, pre-enable, no-hook and idle states" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-states-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+        let none: Option<Vec<str>> = .Some([])
+
+        let sdir1 = std.path.join(work, "s1")
+        let proc1 = std.path.join(work, "p1")
+        write_status(sdir1, proc1, work, 110, TestStatus {
+            exe: "brave",
+            role: "browser",
+            hooked: 0,
+            use_ft: 0,
+            ft_darken: 0,
+        })?
+        let off = fontlab.chromium_inspect.running_apps(p, false, false, .Some(sdir1), proc1, none)
+        assert off.len() == 1
+        assert off[0].ok
+        assert off[0].detail.contains("FreeType is off")
+
+        let sdir2 = std.path.join(work, "s2")
+        let proc2 = std.path.join(work, "p2")
+        write_status(sdir2, proc2, work, 111, TestStatus {
+            exe: "staleapp",
+            role: "browser",
+            ft_glyphs: 50,
+            maps: "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so (deleted)\n",
+        })?
+        let stale = fontlab.chromium_inspect.running_apps(p, true, false, .Some(sdir2), proc2, none)
+        assert stale.len() == 1
+        assert !stale[0].ok
+        assert stale[0].detail.contains("FreeType active — UI: 50 glyphs")
+        assert stale[0].detail.contains("older shim mapped — restart app")
+
+        let sdir3 = std.path.join(work, "s3")
+        let proc3 = std.path.join(work, "p3")
+        write_status(sdir3, proc3, work, 120, TestStatus {
+            exe: "preapp",
+            role: "zygote",
+            hooked: 1,
+            use_ft: 0,
+            ft_darken: 0,
+        })?
+        let pre = fontlab.chromium_inspect.running_apps(p, true, false, .Some(sdir3), proc3, none)
+        assert pre.len() == 1
+        assert !pre[0].ok
+        assert pre[0].detail.contains("started before FreeType was enabled")
+
+        let sdir4 = std.path.join(work, "s4")
+        let proc4 = std.path.join(work, "p4")
+        write_status(sdir4, proc4, work, 121, TestStatus {
+            exe: "nohook",
+            role: "browser",
+            hooked: 0,
+            use_ft: 1,
+            ft_glyphs: 10,
+        })?
+        write_status(sdir4, proc4, work, 122, TestStatus {
+            exe: "idleapp",
+            role: "browser",
+            hooked: 1,
+            use_ft: 1,
+            ft_glyphs: 0,
+        })?
+        let mixed = fontlab.chromium_inspect.running_apps(p, true, false, .Some(sdir4), proc4, none)
+        assert mixed.len() == 2
+        for r in mixed {
+            if r.name == "nohook" {
+                assert !r.ok
+                assert r.detail.contains("FreeType hook failed to attach")
+            } else if r.name == "idleapp" {
+                assert r.ok
+                assert r.detail.contains("FreeType hooked (0 glyphs yet)")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "running_apps reports excluded running and untracked apps using saved exclude file" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-group6-excluded-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+        let sdir = std.path.join(work, "status")
+        let proc = std.path.join(work, "proc")
+
+        assert fontlab.chromium_inspect.add_excluded(p, "banned")?
+        assert fontlab.chromium_inspect.add_excluded(p, "1password")?
+
+        write_status(sdir, proc, work, 400, TestStatus {
+            exe: "banned",
+            role: "browser",
+            ft_glyphs: 100,
+        })?
+        write_untracked(proc, work, 401, "1password", "/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so\n", "")?
+
+        let apps = fontlab.chromium_inspect.running_apps(p, true, false, .Some(sdir), proc, .None)
+        assert apps.len() == 2
+        let saw_banned = false
+        let saw_one = false
+        for r in apps {
+            if r.name == "banned" {
+                saw_banned = true
+                assert !r.ok
+                assert r.detail == "excluded — shim still active from before exclusion; restart app"
+            } else if r.name == "1password" {
+                saw_one = true
+                assert r.ok
+                assert r.detail == "excluded — shim inactive"
+            } else {
+                assert false
+            }
+        }
+        assert saw_banned
+        assert saw_one
+    }
+}

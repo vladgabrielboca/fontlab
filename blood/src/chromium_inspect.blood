@@ -39,16 +39,931 @@ pub struct RunningApp {
     pub detail: str
 }
 
-pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<DiscoveredApp> needs { std.sys.Fs } { let _ = p; let _ = roots; [] }
-pub fn probe_app(p: fontlab.paths.Paths, binary: str, shim_override: Option<str>) -> ProbeResult needs { std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = binary; let _ = shim_override; ProbeResult { ok: false, detail: "not implemented" } }
-pub fn normalize_exclude_entry(entry: str) -> str fails { ExcludeError } { entry.trim() }
-pub fn load_excluded(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } { let _ = p; [] }
-pub fn save_excluded(p: fontlab.paths.Paths, entries: Vec<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entries; false }
-pub fn add_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entry; false }
-pub fn remove_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = entry; false }
-pub fn matching_exclude_entries(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = name; let _ = binary; let _ = excluded; [] }
-pub fn is_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> bool needs { std.sys.Fs } { !matching_exclude_entries(p, name, binary, excluded).is_empty() }
-pub fn toggle_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } { let _ = p; let _ = name; let _ = binary; false }
-pub fn default_status_dir() -> Option<str> needs { std.sys.Env } { .None }
-pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimStatus> needs { std.sys.Env, std.sys.Fs } { let _ = status_dir; let _ = proc_root; [] }
-pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool, status_dir: Option<str>, proc_root: str, excluded: Option<Vec<str>>) -> Vec<RunningApp> needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } { let _ = p; let _ = ft_expected; let _ = ui_expected; let _ = status_dir; let _ = proc_root; let _ = excluded; [] }
+priv const EXCLUDE_HEADER: str = "# Chromium/Electron/CEF apps excluded from the fontlab shim.\n# One executable name (e.g. 1password) or full path per line.\n"
+priv const STATUS_STRUCT_SIZE: u64 = 104
+priv const MIN_ELF_SIZE: u64 = 20 * 1024 * 1024
+
+priv struct Group {
+    exe: str
+    items: Vec<ShimStatus>
+    exe_path: Option<str>
+}
+
+priv struct UntrackedProc {
+    name: str
+    exe: str
+    has_shim: bool
+    deleted: bool
+}
+
+priv fn path_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st)
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match path_stat_follow(path) {
+        .Some(st) => st.kind is .Dir
+        .None => false
+    }
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match path_stat_follow(path) {
+        .Some(st) => st.kind is .File
+        .None => false
+    }
+}
+
+priv fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    path_stat_follow(path).is_some()
+}
+
+priv fn path_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Symlink
+}
+
+priv fn path_exists_any(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+priv fn is_helper_exe(name: str) -> bool {
+    if name == "chrome_crashpad_handler" || name == "nacl_helper" || name == "nacl_helper_bootstrap" {
+        return true
+    }
+    name.ends_with("_crashpad_handler")
+}
+
+priv fn skip_discover_dir(name: str) -> bool {
+    if name.starts_with("python") || name.starts_with("perl") || name.starts_with("gcc-") || name.starts_with("llvm-") {
+        return true
+    }
+    match name {
+        "icons" | "locale" | "locales" | "man" | "doc" | "docs" | "info" | "fonts" |
+        "terminfo" | "zoneinfo" | "modules" | "firmware" | "kbd" | "i18n" | "vim" |
+        "nvim" | "help" | "mime" | "sounds" | "themes" | "backgrounds" | "wallpapers" |
+        "texlive" | "texmf" | "gtk-doc" | "gir-1.0" | "gettext" | "groff" | "perl5" |
+        "ruby" | "go" | "rustlib" | "gcc" | "clang" | "node_modules" | "__pycache__" |
+        ".git" | ".cache" | "Trash" | "Cache" | "Code Cache" | "GPUCache" | "IndexedDB" |
+        "Local Storage" | "Session Storage" | "Service Worker" | "blob_storage" |
+        "DawnCache" | "GrShaderCache" | "ShaderCache" | "GraphiteDawnCache" |
+        "Extensions" | "Crash Reports" | "BrowserMetrics" | "Safe Browsing" |
+        "Default" | "Profile 1" | "Profile 2" | "SingletonSocket" | "WidevineCdm" => true
+        _ => false
+    }
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn basename(path: str) -> str {
+    fontlab.fsutil.basename(path)
+}
+
+priv fn parent_or_empty(path: str) -> str {
+    std.path.parent(path) catch { NotFound => "" }
+}
+
+priv fn elf_head_ok(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    let head = std.bytes.Bytes.with_capacity(4)
+    let got = std.sys.Fs.read_at(fd, 0, 4, mut head) catch { std.sys.IoError { .. } => 0 }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+    if got < 4 {
+        return false
+    }
+    let b = head.view_of()
+    b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'
+}
+
+priv fn lib_name_matches(name: str) -> bool {
+    name.starts_with("libcef.so") || name.starts_with("libelectron") || name.starts_with("libskia.so")
+}
+
+priv fn discover_in_root(root: str, max_depth: u64, mut seen_real: Vec<str>, mut found: Vec<DiscoveredApp>) needs { std.sys.Fs } {
+    if !path_is_dir(root) {
+        return
+    }
+    discover_walk(root, 0, max_depth, mut seen_real, mut found)
+}
+
+priv fn discover_walk(dir: str, depth: u64, max_depth: u64, mut seen_real: Vec<str>, mut found: Vec<DiscoveredApp>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        let is_dir = if entry.kind is .Dir {
+            true
+        } else if entry.kind is .Symlink {
+            false
+        } else if entry.kind is .File {
+            false
+        } else {
+            let p = std.path.join(dir, name)
+            path_is_dir(p)
+        }
+        if is_dir {
+            dirs.push(name)
+        } else {
+            files.push(name)
+        }
+    }
+    let next_dirs: Vec<str> = []
+    if depth < max_depth {
+        for d in dirs {
+            if !skip_discover_dir(d) {
+                next_dirs.push(d.clone())
+            }
+        }
+    }
+    files.sort()
+    if str_vec_contains(files, "icudtl.dat") {
+        let targets: Vec<str> = []
+        for f in files {
+            if lib_name_matches(f) {
+                let p = std.path.join(dir, f)
+                if path_is_file(p) && !path_is_symlink(p) {
+                    targets.push(f.clone())
+                }
+            }
+        }
+        if targets.is_empty() {
+            for f in files {
+                if f == "chromedriver" || is_helper_exe(f) {
+                    continue
+                }
+                let p = std.path.join(dir, f)
+                if path_is_symlink(p) || !path_is_file(p) {
+                    continue
+                }
+                let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => continue }
+                if st.len < MIN_ELF_SIZE {
+                    continue
+                }
+                if elf_head_ok(p) {
+                    targets.push(f.clone())
+                }
+            }
+        }
+        let dir_base = basename(dir)
+        for f in targets {
+            let p = std.path.join(dir, f)
+            let rp = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => continue }
+            if str_vec_contains(seen_real, rp) {
+                continue
+            }
+            seen_real.push(rp)
+            let label = if f.starts_with("lib") { dir_base.clone() } else { f.clone() }
+            found.push(DiscoveredApp { label: label, binary: p })
+        }
+        next_dirs.clear()
+    }
+    if depth < max_depth {
+        for d in next_dirs {
+            let child = std.path.join(dir, d)
+            discover_walk(child, depth + 1, max_depth, mut seen_real, mut found)
+        }
+    }
+}
+
+pub fn discover_apps(p: fontlab.paths.Paths, roots: Option<Vec<str>>) -> Vec<DiscoveredApp> needs { std.sys.Fs } {
+    let raw_roots: Vec<str> = match roots {
+        .Some(rs) => rs.clone(),
+        .None => {
+            let list: Vec<str> = [
+                "/opt",
+                "/usr/lib",
+                "/usr/lib64",
+                "/usr/share",
+                p.data_root.clone(),
+                p.config_root.clone(),
+                std.path.join(p.home, ".local/share"),
+                std.path.join(p.home, ".local/opt"),
+            ]
+            if path_is_dir("/tmp") {
+                let tmp_entries = std.sys.Fs.list("/tmp") catch { std.sys.IoError { .. } => [] }
+                let mounts: Vec<str> = []
+                for entry in tmp_entries {
+                    if entry.name.starts_with(".mount_") {
+                        let cand = std.path.join("/tmp", entry.name)
+                        if path_is_dir(cand) {
+                            mounts.push(entry.name.clone())
+                        }
+                    }
+                }
+                mounts.sort()
+                for name in mounts {
+                    list.push(std.path.join("/tmp", name))
+                }
+            }
+            list
+        }
+    }
+    let roots_use: Vec<str> = []
+    if roots is .None {
+        let seen_roots: Vec<str> = []
+        for r in raw_roots {
+            if !path_is_dir(r) {
+                continue
+            }
+            let rr = std.sys.Fs.resolve(r) catch { std.sys.IoError { .. } => continue }
+            if !str_vec_contains(seen_roots, rr) {
+                seen_roots.push(rr)
+                roots_use.push(r.clone())
+            }
+        }
+    } else {
+        for r in raw_roots {
+            roots_use.push(r.clone())
+        }
+    }
+    let seen_real: Vec<str> = []
+    let found: Vec<DiscoveredApp> = []
+    for root in roots_use {
+        let max_depth: u64 = if root == "/usr/share" || root == "/usr/lib" || root == "/usr/lib64" {
+            2
+        } else {
+            4
+        }
+        discover_in_root(root, max_depth, mut seen_real, mut found)
+    }
+    found.sort_by { a, b =>
+        let la = std.text.lower(a.label)
+        let lb = std.text.lower(b.label)
+        let c = std.text.cmp(la, lb)
+        match c {
+            .Less => .Less
+            .Greater => .Greater
+            .Equal => std.text.cmp(a.binary, b.binary)
+        }
+    }
+    found
+}
+
+pub fn probe_app(p: fontlab.paths.Paths, binary: str, shim_override: Option<str>) -> ProbeResult needs { std.sys.Fs, fontlab.posix.Sys } {
+    let so: str = match shim_override {
+        .Some(s) => s.clone(),
+        .None => p.shim(),
+    }
+    if !path_exists_follow(so) {
+        return ProbeResult { ok: false, detail: "shim not installed" }
+    }
+    let rc = fontlab.posix.probe_shim(so, binary)
+    if rc > 0 {
+        return ProbeResult { ok: true, detail: "hookable, hop $rc" }
+    }
+    let detail = match rc {
+        -1 => "unreadable or not x86-64 ELF"
+        -2 => "Skia LCD table not found"
+        -3 => "Skia LCD table reference ambiguous"
+        -4 => "SkFontationsScalerContext::generateImage not found in 3 hops"
+        -5 => "SkFontationsScalerContext::generateImage prologue not patchable"
+        -101 => "rebuild shim with ./install.sh to probe apps"
+        -100 => "shim probe unavailable"
+        _ => "probe failed ($rc)"
+    }
+    ProbeResult { ok: false, detail: detail }
+}
+
+pub fn normalize_exclude_entry(entry: str) -> str fails { ExcludeError } {
+    let val = entry.trim()
+    if val.is_empty() || val.starts_with("#") || val.contains("\n") || val.contains("\r") || val.contains("\0") {
+        fail ExcludeError { message: "invalid exclude entry '$entry'" }
+    }
+    if val.contains("/") && !val.starts_with("/") {
+        fail ExcludeError { message: "exclude path must be an executable name or absolute path: '$entry'" }
+    }
+    val.clone()
+}
+
+pub fn load_excluded(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } {
+    let path = p.chromium_exclude()
+    let text = fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if str_vec_contains(out, line) {
+            continue
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+pub fn save_excluded(p: fontlab.paths.Paths, entries: Vec<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } {
+    let cleaned: Vec<str> = []
+    for e in entries {
+        let val = normalize_exclude_entry(e)?
+        if !str_vec_contains(cleaned, val) {
+            cleaned.push(val)
+        }
+    }
+    let path = p.chromium_exclude()
+    if cleaned.is_empty() {
+        if !path_exists_any(path)? {
+            return false
+        }
+        std.sys.Fs.remove(path)?
+        return true
+    }
+    let text = "${EXCLUDE_HEADER}${std.text.join(cleaned, "\n")}\n"
+    fontlab.fsutil.write_if_changed(path, text)?
+}
+
+pub fn add_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } {
+    let val = normalize_exclude_entry(entry)?
+    let entries = load_excluded(p)
+    if str_vec_contains(entries, val) {
+        return false
+    }
+    entries.push(val)
+    save_excluded(p, entries)?
+}
+
+pub fn remove_excluded(p: fontlab.paths.Paths, entry: str) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } {
+    let val = entry.trim()
+    let entries = load_excluded(p)
+    let before = entries.len()
+    let kept: Vec<str> = []
+    for e in entries {
+        if e != val {
+            kept.push(e.clone())
+        }
+    }
+    if kept.len() == before {
+        return false
+    }
+    save_excluded(p, kept)?
+}
+
+pub fn matching_exclude_entries(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> Vec<str> needs { std.sys.Fs } {
+    let items: Vec<str> = match excluded {
+        .Some(xs) => xs.clone(),
+        .None => load_excluded(p),
+    }
+    if items.is_empty() {
+        return []
+    }
+    let names: Vec<str> = [name.clone()]
+    let full_paths: Vec<str> = []
+    if binary is .Some(b) {
+        let bname = basename(b).clone()
+        if !str_vec_contains(names, bname) {
+            names.push(bname)
+        }
+        if !str_vec_contains(full_paths, b) {
+            full_paths.push(b.clone())
+        }
+        let resolved = std.sys.Fs.resolve(b) catch { std.sys.IoError { .. } => b.clone() }
+        if !str_vec_contains(full_paths, resolved) {
+            full_paths.push(resolved)
+        }
+        if basename(b).starts_with("lib") {
+            let parent = parent_or_empty(b)
+            if !parent.is_empty() {
+                let sibling = std.path.join(parent, name)
+                if !str_vec_contains(full_paths, sibling) {
+                    full_paths.push(sibling)
+                }
+            }
+        }
+    }
+    let hits: Vec<str> = []
+    for entry in items {
+        if entry.contains("/") {
+            if str_vec_contains(full_paths, entry) {
+                hits.push(entry.clone())
+            }
+        } else if str_vec_contains(names, entry) {
+            hits.push(entry.clone())
+        }
+    }
+    hits
+}
+
+pub fn is_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>, excluded: Option<Vec<str>>) -> bool needs { std.sys.Fs } {
+    !matching_exclude_entries(p, name, binary, excluded).is_empty()
+}
+
+pub fn toggle_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>) -> bool needs { std.sys.Fs } fails { ExcludeError, std.sys.IoError } {
+    let entries = load_excluded(p)
+    let excluded_opt: Option<Vec<str>> = .Some(entries.clone())
+    let matches = matching_exclude_entries(p, name, binary, excluded_opt)
+    if !matches.is_empty() {
+        let kept: Vec<str> = []
+        for e in entries {
+            if !str_vec_contains(matches, e) {
+                kept.push(e.clone())
+            }
+        }
+        let _ = save_excluded(p, kept)?
+        return false
+    }
+    let normalized = normalize_exclude_entry(name)?
+    entries.push(normalized)
+    let _ = save_excluded(p, entries)?
+    true
+}
+
+pub fn default_status_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("FONTLAB_STATUS_DIR") is .Some(override_dir) {
+        if !override_dir.is_empty() {
+            return .Some(override_dir)
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(xdg, "fontlab"))
+        }
+    }
+    .None
+}
+
+priv fn strip_deleted_suffix(path: str) -> str {
+    let suffix = " (deleted)"
+    if path.ends_with(suffix) {
+        let n = path.len() - suffix.len()
+        return path[0..n].clone()
+    }
+    path.clone()
+}
+
+priv fn pid_maps_shim(pid_dir: str) -> (bool, bool) needs { std.sys.Fs } {
+    let maps_path = std.path.join(pid_dir, "maps")
+    let maps = fontlab.fsutil.read_text_lossy(maps_path) catch { std.sys.IoError { .. } => return (false, false) }
+    let has_shim = false
+    let deleted = false
+    for line in maps.lines() {
+        if line.contains("fontlab-text-shim.so") {
+            has_shim = true
+            if line.contains("(deleted)") {
+                deleted = true
+            }
+        }
+    }
+    (has_shim, deleted)
+}
+
+priv fn decode_c_field(bytes: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let c = bytes[i]
+        if c == 0 {
+            break
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimStatus> needs { std.sys.Env, std.sys.Fs } {
+    let chosen: Option<str> = match status_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => default_status_dir(),
+    }
+    let .Some(sdir) = chosen else {
+        return []
+    }
+    if !path_is_dir(sdir) {
+        return []
+    }
+    let entries = std.sys.Fs.list(sdir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        let n = entry.name.clone()
+        if n.starts_with("status-") && n.ends_with(".bin") && n.len() >= 11 {
+            names.push(n)
+        }
+    }
+    names.sort()
+    let out: Vec<ShimStatus> = []
+    let ns_zygotes: Vec<(str, ShimStatus)> = []
+    for name in names {
+        let path = std.path.join(sdir, name)
+        let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        if raw.len() < STATUS_STRUCT_SIZE {
+            continue
+        }
+        let bytes = raw.view_of()
+        if !(bytes[0] == 0x46 && bytes[1] == 0x4c && bytes[2] == 0x53 && bytes[3] == 0x54) {
+            continue
+        }
+        let ver = std.bytes.load_u32_le(bytes, 4)
+        if ver != 1 {
+            continue
+        }
+        let pid = std.bytes.load_i32_le(bytes, 8)
+        if pid <= 0 {
+            continue
+        }
+        let hooked = bytes[12] != 0
+        let use_ft = bytes[13] != 0
+        let ft_darken = bytes[14] != 0
+        let nc_layout = bytes[15]
+        let ui_weight = std.bytes.load_u16_le(bytes, 16)
+        let bref_off = std.bytes.load_u16_le(bytes, 18)
+        let ncoords_off = std.bytes.load_u16_le(bytes, 20)
+        let nc_base = std.bytes.load_u16_le(bytes, 22)
+        let exe = decode_c_field(bytes, 24, 56)
+        let role = decode_c_field(bytes, 56, 72)
+        let ft_glyphs = std.bytes.load_u64_le(bytes, 72)
+        let skia_fallback = std.bytes.load_u64_le(bytes, 80)
+        let ui_var_glyphs = std.bytes.load_u64_le(bytes, 88)
+        let passthrough = std.bytes.load_u64_le(bytes, 96)
+        if is_helper_exe(exe) {
+            continue
+        }
+        if pid == 1 {
+            let st = ShimStatus {
+                pid: pid,
+                hooked: hooked,
+                use_ft: use_ft,
+                ft_darken: ft_darken,
+                nc_layout: nc_layout,
+                ui_weight: ui_weight,
+                bref_off: bref_off,
+                ncoords_off: ncoords_off,
+                nc_base: nc_base,
+                exe: exe,
+                role: role,
+                ft_glyphs: ft_glyphs,
+                skia_fallback: skia_fallback,
+                ui_var_glyphs: ui_var_glyphs,
+                passthrough: passthrough,
+                stale_shim: false,
+            }
+            ns_zygotes.push((path, st))
+            continue
+        }
+        let pid_dir = std.path.join(proc_root, std.text.show(pid))
+        if !path_is_dir(pid_dir) {
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+            continue
+        }
+        let exe_link = std.path.join(pid_dir, "exe")
+        let real_exe = std.sys.Fs.read_link(exe_link) catch { std.sys.IoError { .. } => "" }
+        if !real_exe.is_empty() && !exe.is_empty() {
+            let clean_exe = strip_deleted_suffix(real_exe)
+            if basename(clean_exe) != exe {
+                continue
+            }
+        }
+        let (_, deleted) = pid_maps_shim(pid_dir)
+        out.push(ShimStatus {
+            pid: pid,
+            hooked: hooked,
+            use_ft: use_ft,
+            ft_darken: ft_darken,
+            nc_layout: nc_layout,
+            ui_weight: ui_weight,
+            bref_off: bref_off,
+            ncoords_off: ncoords_off,
+            nc_base: nc_base,
+            exe: exe,
+            role: role,
+            ft_glyphs: ft_glyphs,
+            skia_fallback: skia_fallback,
+            ui_var_glyphs: ui_var_glyphs,
+            passthrough: passthrough,
+            stale_shim: deleted,
+        })
+    }
+    let live_exes: Vec<str> = []
+    for i in 0..out.len() {
+        let exe_i = out[i].exe.clone()
+        if !str_vec_contains(live_exes, exe_i) {
+            live_exes.push(exe_i)
+        }
+    }
+    for pair in move ns_zygotes {
+        let (path, st) = pair
+        if str_vec_contains(live_exes, st.exe) {
+            out.push(st)
+        } else {
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+        }
+    }
+    out
+}
+
+fn is_all_digits(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmdline_has_type_flag(cmdline: [u8]) -> bool {
+    let seen_first = false
+    let i: u64 = 0
+    while i < cmdline.len() {
+        if !seen_first {
+            if cmdline[i] == 0 {
+                seen_first = true
+            }
+            i += 1
+            continue
+        }
+        if cmdline[i] == 0 {
+            i += 1
+            continue
+        }
+        if cmdline[i] == '-' && i + 6 < cmdline.len() &&
+            cmdline[i + 1] == '-' && cmdline[i + 2] == 't' && cmdline[i + 3] == 'y' &&
+            cmdline[i + 4] == 'p' && cmdline[i + 5] == 'e' && cmdline[i + 6] == '=' {
+            return true
+        }
+        while i < cmdline.len() && cmdline[i] != 0 {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn chromium_dir(d: str) -> bool needs { std.sys.Fs } {
+    if path_exists_follow(std.path.join(d, "icudtl.dat")) {
+        return true
+    }
+    if d == "/usr/lib" || d == "/usr/lib64" || d == "/usr/lib32" || d == "/usr/libexec" ||
+        d == "/usr/bin" || d == "/usr/local/lib" || d == "/usr/local/lib64" ||
+        d == "/usr/local/libexec" || d == "/usr/local/bin" {
+        return false
+    }
+    path_exists_follow(std.path.join(d, "cef/icudtl.dat"))
+}
+
+priv fn untracked_chromium_procs(tracked_exes: [str], proc_root: str) -> Vec<UntrackedProc> needs { std.sys.Fs, fontlab.posix.Sys } {
+    if !path_is_dir(proc_root) {
+        return []
+    }
+    let uid = fontlab.posix.getuid()
+    let found: Vec<UntrackedProc> = []
+    let entries = std.sys.Fs.list(proc_root) catch { std.sys.IoError { .. } => return [] }
+    for entry in entries {
+        let pname = entry.name
+        if !is_all_digits(pname) {
+            continue
+        }
+        let entry_path = std.path.join(proc_root, pname)
+        let .Some(owner) = fontlab.posix.stat_uid(entry_path) else { continue }
+        if owner != uid { continue }
+        let exe_opt = std.sys.Fs.read_link(std.path.join(entry_path, "exe")) catch { std.sys.IoError { .. } => "" }
+        if exe_opt.is_empty() {
+            continue
+        }
+        let exe = strip_deleted_suffix(exe_opt).clone()
+        let name = basename(exe).clone()
+        if is_helper_exe(name) || str_vec_contains(tracked_exes, name) {
+            continue
+        }
+        let already = false
+        for f in found {
+            if f.name == name {
+                already = true
+                break
+            }
+        }
+        if already {
+            continue
+        }
+        let d = parent_or_empty(exe).clone()
+        if !chromium_dir(d) {
+            continue
+        }
+        let cmdline = std.sys.Fs.read(std.path.join(entry_path, "cmdline")) catch { std.sys.IoError { .. } => continue }
+        if cmdline_has_type_flag(cmdline.view_of()) {
+            continue
+        }
+        let (has_shim, deleted) = pid_maps_shim(entry_path)
+        found.push(UntrackedProc { name: name, exe: exe, has_shim: has_shim, deleted: deleted })
+    }
+    found.sort_by { a, b =>
+        std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    }
+    found
+}
+
+priv fn format_layout(items: Vec<ShimStatus>) -> str {
+    for s in items {
+        if s.hooked {
+            let kind = if s.nc_layout == 1 { "smallvec" } else { "enum" }
+            return " [${kind}+0x${std.text.fmt_hex_u64(s.nc_base.to_u64(), 1)}]"
+        }
+    }
+    ""
+}
+
+priv fn format_commas(n: u64) -> str {
+    let digits = std.text.show(n)
+    if digits.len() <= 3 {
+        return digits
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len() + digits.len() / 3)
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool, status_dir: Option<str>, proc_root: str, excluded: Option<Vec<str>>) -> Vec<RunningApp> needs { std.sys.Env, std.sys.Fs, fontlab.posix.Sys } {
+    let excl: Vec<str> = match excluded {
+        .Some(xs) => xs.clone(),
+        .None => load_excluded(p),
+    }
+    let excl_opt_all: Option<Vec<str>> = .Some(excl.clone())
+    let statuses = read_status_files(status_dir, proc_root)
+    let groups: Vec<Group> = []
+    for s in move statuses {
+        let key = if s.exe.is_empty() { "pid-${s.pid}" } else { s.exe.clone() }
+        let idx: i32 = -1
+        for i in 0..groups.len() {
+            if groups[i].exe == key {
+                idx = i.to_i32()
+                break
+            }
+        }
+        if idx < 0 {
+            groups.push(Group { exe: key.clone(), items: [], exe_path: .None })
+            idx = groups.len().to_i32() - 1
+        }
+        let gi = idx.to_u64()
+        if s.pid > 1 && groups[gi].exe_path.is_none() {
+            let link = std.path.join(std.path.join(proc_root, std.text.show(s.pid)), "exe")
+            let target = std.sys.Fs.read_link(link) catch { std.sys.IoError { .. } => "" }
+            if !target.is_empty() {
+                groups[gi].exe_path = .Some(strip_deleted_suffix(target))
+            }
+        }
+        groups[gi].items.push(s)
+    }
+    groups.sort_by { a, b =>
+        std.text.cmp(std.text.lower(a.exe), std.text.lower(b.exe))
+    }
+    let results: Vec<RunningApp> = []
+    for group in groups {
+        let exe = group.exe.clone()
+        let bin_opt = group.exe_path.clone()
+        if is_excluded(p, exe, bin_opt, excl_opt_all) {
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: false,
+                detail: "excluded — shim still active from before exclusion; restart app",
+            })
+            continue
+        }
+        let stale = false
+        let any_use_ft = false
+        let any_ui = false
+        let hooked_any = false
+        let total_ft: u64 = 0
+        let total_fb: u64 = 0
+        for s in group.items {
+            if s.stale_shim { stale = true }
+            if s.use_ft { any_use_ft = true }
+            if s.ui_weight > 0 { any_ui = true }
+            if s.hooked { hooked_any = true }
+            total_ft += s.ft_glyphs
+            total_fb += s.skia_fallback
+        }
+        let layout = format_layout(group.items)
+        let stale_note = if stale { "; older shim mapped — restart app" } else { "" }
+        if !any_use_ft && !any_ui {
+            if ft_expected || ui_expected {
+                results.push(RunningApp {
+                    name: exe.clone(),
+                    ok: false,
+                    detail: "Skia (Fontations) — started before FreeType was enabled; restart app${stale_note}",
+                })
+            } else {
+                results.push(RunningApp {
+                    name: exe.clone(),
+                    ok: true,
+                    detail: "Skia (Fontations) — FreeType is off${stale_note}",
+                })
+            }
+            continue
+        }
+        if !hooked_any {
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: false,
+                detail: "Skia (Fontations) — FreeType hook failed to attach${stale_note}",
+            })
+            continue
+        }
+        if total_ft == 0 && total_fb > 0 {
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: false,
+                detail: "Skia (Fontations) fallback — 0 FreeType, ${format_commas(total_fb)} fallback glyphs (ABI mismatch?)${layout}${stale_note}",
+            })
+            continue
+        }
+        let browser_count: u64 = 0
+        let ui_ft: u64 = 0
+        let ui_var: u64 = 0
+        let ui_w: u16 = 0
+        let page_ft: u64 = 0
+        for s in group.items {
+            if s.role == "browser" {
+                browser_count += 1
+                ui_ft += s.ft_glyphs
+                ui_var += s.ui_var_glyphs
+                if s.ui_weight > ui_w {
+                    ui_w = s.ui_weight
+                }
+            } else if s.role == "zygote" || s.role == "renderer" {
+                page_ft += s.ft_glyphs
+            }
+        }
+        let counts = ""
+        if browser_count > 0 {
+            let parts: Vec<str> = []
+            if ui_w > 0 {
+                parts.push("UI: ${format_commas(ui_ft)} glyphs (weight $ui_w: ${format_commas(ui_var)})")
+            } else {
+                parts.push("UI: ${format_commas(ui_ft)} glyphs")
+            }
+            if any_use_ft {
+                parts.push("pages: ${format_commas(page_ft)} glyphs")
+            } else {
+                parts.push("pages: Skia (web darkening off)")
+            }
+            counts = std.text.join(parts, ", ")
+        } else {
+            counts = "${format_commas(total_ft)} glyphs"
+        }
+        let partial = total_fb >= 10 && total_fb * 20 > (if total_ft > 1 { total_ft } else { 1 })
+        if partial {
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: false,
+                detail: "FreeType partial — ${counts}, ${format_commas(total_fb)} Skia fallback${layout}${stale_note}",
+            })
+        } else if total_ft == 0 {
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: !stale,
+                detail: "FreeType hooked (0 glyphs yet)${layout}${stale_note}",
+            })
+        } else {
+            let fb_note = if total_fb > 0 { ", ${format_commas(total_fb)} fallback" } else { "" }
+            results.push(RunningApp {
+                name: exe.clone(),
+                ok: !stale,
+                detail: "FreeType active — ${counts}${fb_note}${layout}${stale_note}",
+            })
+        }
+    }
+    let tracked: Vec<str> = []
+    for g in groups {
+        tracked.push(g.exe.clone())
+    }
+    for item in untracked_chromium_procs(tracked, proc_root) {
+        let name = item.name.clone()
+        let exe_opt: Option<str> = .Some(item.exe.clone())
+        if is_excluded(p, name, exe_opt, excl_opt_all) {
+            results.push(RunningApp { name: name, ok: true, detail: "excluded — shim inactive" })
+        } else if item.has_shim {
+            let reason = if item.deleted {
+                "older shim mapped — restart app for live status"
+            } else {
+                "older shim loaded — restart app for live status"
+            }
+            results.push(RunningApp { name: name, ok: false, detail: reason })
+        } else {
+            let ok = !(ft_expected || ui_expected)
+            results.push(RunningApp {
+                name: name,
+                ok: ok,
+                detail: "Skia (Fontations) — shim not loaded (restart app, or Flatpak/Snap)",
+            })
+        }
+    }
+    results.sort_by { a, b =>
+        std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    }
+    results
+}
