@@ -23,7 +23,10 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
   - Build or symlink only the font files needed for the test into `<tmp>/fonts/<family>/`.
   - Write `<tmp>/render.conf`, `<tmp>/web.conf`, and `<tmp>/fonts.conf` via `chromium.private_fonts_conf(rules, user_confs=[...], preview_fonts=font_dir)` (the way `preview.compare_setup()` does it).
   - Run `fc-cache <font_dir>` with `FONTCONFIG_FILE=<tmp>/fonts.conf`.
-  - Pop `LD_PRELOAD` and `FONTLAB_TEXT_CONF` from `env`. When testing non-default `contrast`/`gamma`, write `<tmp>/chromium-text.conf`, and set `FONTLAB_TEXT_CONF` and `LD_PRELOAD=~/.local/share/fontlab/runtime/fontlab-text-shim.so`. The shim adds `--text-contrast`/`--text-gamma` itself.
+- Pop `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `FONTLAB_TEXT_CONF` from `env`.
+  - To test the OS-wide `libpango-1.0.so.0` proxy without installing it system-wide, set `LD_LIBRARY_PATH=$PWD/chromium` (with `LD_PRELOAD` unset) and `FONTLAB_TEXT_CONF=<tmp>/chromium-text.conf`.
+  - To test the rootless `LD_PRELOAD` fallback, set `LD_PRELOAD=$PWD/chromium/fontlab-text-shim.so` and `FONTLAB_TEXT_CONF=<tmp>/chromium-text.conf`.
+- Launch with `start_new_session=True` and terminate the whole process group (`os.killpg(p.pid, signal.SIGTERM)` -> `SIGKILL`), because `/usr/bin/brave-origin` is a wrapper script. Confirm no `--headless` processes remain.
 - Pass `--headless=new --no-first-run --no-default-browser-check --disable-extensions --hide-scrollbars --force-device-scale-factor=1 --window-size=640,460 --user-data-dir=<tmp>/profile --remote-debugging-port=<port> about:blank` and capture via CDP `Page.captureScreenshot` (keep viewport height `>= 120px`; Brave's `--screenshot` hangs on `chrome://brave-origin-startup/`). Set `FONTLAB_SHIM_DEBUG=1` when verifying that the shim attached and rasterized glyphs.
 - Run a quick 3-config probe first (baseline, high gamma, heavier weight) to confirm the knobs actually change pixels before launching a large sweep.
 
