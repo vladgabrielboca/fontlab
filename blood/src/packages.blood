@@ -25,21 +25,522 @@ pub struct PackageInfo {
     pub variable_files: Vec<str>
 }
 
-pub fn all() -> Vec<PackageInfo> { [] }
-pub fn by_id(id: str) -> Option<PackageInfo> { let _ = id; .None }
-pub fn unlocking(key: str) -> Vec<PackageInfo> { let _ = key; [] }
-pub fn pkg_root(p: fontlab.paths.Paths, pkg_id: str) -> str { std.path.join(p.sources(), pkg_id) }
-pub fn manifest(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; .None }
-pub fn is_installed(p: fontlab.paths.Paths, pkg_id: str) -> bool needs { std.sys.Fs } { manifest(p, pkg_id).is_some() }
-pub fn fingerprint(path: str) -> str needs { std.sys.Fs } { let _ = path; "" }
-pub fn find_fonts(p: fontlab.paths.Paths, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = patterns; [] }
-pub fn base_files(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
-pub fn weight_faces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<WeightFace> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
-pub fn replaces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; [] }
-pub fn blocker(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } { let _ = p; let _ = pkg_id; .None }
-pub fn install(p: fontlab.paths.Paths, pkg_id: str, _on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, fontlab.posix.Sys } fails { PackageError } {
-    let _ = p
-    let _ = pkg_id
-    fail PackageError { message: "not implemented yet" }
+const INTER_URL: str = "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip"
+const INTER_SHA256: str = "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
+const INTER_VERSION: str = "4.1"
+
+const JBM_URL: str = "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip"
+const JBM_SHA256: str = "6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
+const JBM_VERSION: str = "2.304"
+
+const GOOGLESANS_URL: str = "https://raw.githubusercontent.com/google/fonts/fa826bb2a3e26df8c1bee99351fc0d039aeed7d2/ofl/googlesansflex/GoogleSansFlex%5BROND,opsz,slnt,wdth,wght%5D.ttf"
+const GOOGLESANS_SHA256: str = "a9ac770798857d5e8ac593ced42b22e40a7c08cec98319f92b0eccc2783a77ba"
+const GOOGLESANS_OFL_URL: str = "https://raw.githubusercontent.com/google/fonts/fa826bb2a3e26df8c1bee99351fc0d039aeed7d2/ofl/googlesansflex/OFL.txt"
+const GOOGLESANS_OFL_SHA256: str = "fc13d69f63e36d284b6e383d4d1463d8ad404f0aa065e57cf961252d51063137"
+const GOOGLESANS_VERSION: str = "5.000 fa826bb"
+const GOOGLESANS_FONT: str = "GoogleSansFlex[ROND,opsz,slnt,wdth,wght].ttf"
+
+priv struct FilePair {
+    regular: str
+    italic: str
 }
-pub fn remove(p: fontlab.paths.Paths, pkg_id: str) needs { std.sys.Fs } { let _ = p; let _ = pkg_id; () }
+
+pub fn all() -> Vec<PackageInfo> {
+    [
+        PackageInfo {
+            id: "inter",
+            name: "Inter",
+            summary: "UI and web font, with heavier weights. Downloaded from github.com/rsms/inter.",
+            optional: false,
+            weight_key: .Some("ui_weight"),
+            variable_files: ["InterVariable.ttf", "InterVariable-Italic.ttf"],
+        },
+        PackageInfo {
+            id: "jbm",
+            name: "JetBrains Mono",
+            summary: "Heavier JetBrains Mono (or its Nerd Font) built on your installed copy.",
+            optional: false,
+            weight_key: .Some("mono_weight"),
+            variable_files: ["JetBrainsMono[wght].ttf", "JetBrainsMono-Italic[wght].ttf"],
+        },
+        PackageInfo {
+            id: "googlesans",
+            name: "Google Sans Flex",
+            summary: "Fills in for Google Sans when Google's pages don't load it (search titles). Stock weight. Downloaded from github.com/google/fonts.",
+            optional: true,
+            weight_key: .None,
+            variable_files: [],
+        },
+    ]
+}
+
+pub fn by_id(id: str) -> Option<PackageInfo> {
+    for p in all() {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn unlocking(key: str) -> Vec<PackageInfo> {
+    let out: Vec<PackageInfo> = []
+    for p in all() {
+        if p.weight_key is .Some(k) {
+            if k == key {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn pkg_root(p: fontlab.paths.Paths, pkg_id: str) -> str {
+    std.path.join(p.sources(), pkg_id)
+}
+
+pub fn manifest(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(pkg_root(p, pkg_id), "manifest.json")
+    if !fontlab.fsutil.file_exists(path) {
+        return .None
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let raw_bytes = std.bytes.Bytes.from_vec(move raw)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let ver_cur = cur.field("version") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let version = ver_cur.as_str() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(version)
+}
+
+pub fn is_installed(p: fontlab.paths.Paths, pkg_id: str) -> bool needs { std.sys.Fs } {
+    manifest(p, pkg_id).is_some()
+}
+
+pub fn fingerprint(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    "${st.inode}:${st.len}:${st.modified.ns}"
+}
+
+priv fn font_dirs(p: fontlab.paths.Paths) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if !p.is_test_home {
+        dirs.push("/usr/share/fonts")
+        dirs.push("/usr/local/share/fonts")
+    }
+    dirs.push(std.path.join(p.data_root, "fonts"))
+    dirs.push(std.path.join(p.home, ".local/share/fonts"))
+    dirs.push(std.path.join(p.home, ".fonts"))
+    let out: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for d in dirs {
+        if !seen.contains(d) {
+            seen.insert(d.clone())
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn walk_fonts(dir: str, own: str, patterns: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    if dir == own {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let subdirs: Vec<str> = []
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            if full != own {
+                subdirs.push(full.clone())
+            }
+        } else if e.kind is .File {
+            let matched = false
+            for pat in patterns {
+                if fontlab.fsutil.glob_match(pat, e.name) {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                out.push(full.clone())
+            }
+        }
+    }
+    for sd in subdirs {
+        walk_fonts(sd, own, patterns, mut out)
+    }
+}
+
+pub fn find_fonts(p: fontlab.paths.Paths, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let own = p.installed_fonts()
+    let found: Vec<str> = []
+    for d in font_dirs(p) {
+        if fontlab.fsutil.is_dir(d) {
+            walk_fonts(d, own, patterns, mut found)
+        }
+    }
+    found.sort()
+    let uniq: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for f in found {
+        if !seen.contains(f) {
+            seen.insert(f.clone())
+            uniq.push(f.clone())
+        }
+    }
+    uniq
+}
+
+pub fn base_files(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(pkg_root(p, pkg_id), "400")
+    if !fontlab.fsutil.is_dir(dir) {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind is .File {
+            let match_ttf = fontlab.fsutil.glob_match("*.ttf", e.name)
+            let match_otf = fontlab.fsutil.glob_match("*.otf", e.name)
+            if match_ttf || match_otf {
+                out.push(std.path.join(dir, e.name))
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn system_file_pairs(p: fontlab.paths.Paths) -> Vec<FilePair> needs { std.sys.Fs } {
+    let regulars = ["JetBrainsMonoNerdFont-Regular.ttf", "JetBrainsMono-Regular.ttf"]
+    let italics = ["JetBrainsMonoNerdFont-Italic.ttf", "JetBrainsMono-Italic.ttf"]
+    let pairs: Vec<FilePair> = []
+    for idx in 0..2 {
+        let pats: Vec<str> = [regulars[idx].clone()]
+        for regular in find_fonts(p, pats) {
+            let parent = std.path.parent(regular) catch { NotFound => continue }
+            let italic = std.path.join(parent, italics[idx])
+            if fontlab.fsutil.is_file(italic) {
+                pairs.push(FilePair {
+                    regular: regular.clone(),
+                    italic: italic.clone(),
+                })
+            }
+        }
+    }
+    pairs
+}
+
+pub fn weight_faces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<WeightFace> needs { std.sys.Fs } {
+    if pkg_id == "inter" {
+        let root = pkg_root(p, "inter")
+        let dir400 = std.path.join(root, "400")
+        let var_dir = std.path.join(root, "variable")
+        let faces: Vec<WeightFace> = []
+        let reg = std.path.join(dir400, "Inter-Regular.ttf")
+        let reg_var = std.path.join(var_dir, "InterVariable.ttf")
+        if fontlab.fsutil.is_file(reg) && fontlab.fsutil.is_file(reg_var) {
+            faces.push(WeightFace {
+                base: reg,
+                variable: reg_var,
+                method: "instance",
+                axes: [AxisPin { tag: "opsz", value: 14.0 }],
+            })
+        }
+        let ital = std.path.join(dir400, "Inter-Italic.ttf")
+        let ital_var = std.path.join(var_dir, "InterVariable-Italic.ttf")
+        if fontlab.fsutil.is_file(ital) && fontlab.fsutil.is_file(ital_var) {
+            faces.push(WeightFace {
+                base: ital,
+                variable: ital_var,
+                method: "instance",
+                axes: [AxisPin { tag: "opsz", value: 14.0 }],
+            })
+        }
+        return faces
+    }
+    if pkg_id == "jbm" {
+        let root = pkg_root(p, "jbm")
+        let var_dir = std.path.join(root, "variable")
+        let reg_var = std.path.join(var_dir, "JetBrainsMono[wght].ttf")
+        let ital_var = std.path.join(var_dir, "JetBrainsMono-Italic[wght].ttf")
+        let seen = std.Set.new<str>()
+        let faces: Vec<WeightFace> = []
+        for pair in system_file_pairs(p) {
+            let base_name = fontlab.fsutil.basename(pair.regular)
+            if seen.contains(base_name) {
+                continue
+            }
+            seen.insert(base_name.clone())
+            if fontlab.fsutil.is_file(reg_var) {
+                faces.push(WeightFace {
+                    base: pair.regular.clone(),
+                    variable: reg_var.clone(),
+                    method: "graft",
+                    axes: [],
+                })
+            }
+            if fontlab.fsutil.is_file(ital_var) {
+                faces.push(WeightFace {
+                    base: pair.italic.clone(),
+                    variable: ital_var.clone(),
+                    method: "graft",
+                    axes: [],
+                })
+            }
+        }
+        return faces
+    }
+    []
+}
+
+pub fn replaces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<str> needs { std.sys.Fs } {
+    if pkg_id == "inter" {
+        let pats: Vec<str> = ["Inter-*.[ot]tf", "InterVariable*.ttf", "Inter.ttc", "Inter.var.ttf"]
+        return find_fonts(p, pats)
+    }
+    if pkg_id == "jbm" {
+        let out: Vec<str> = []
+        for pair in system_file_pairs(p) {
+            out.push(pair.regular.clone())
+            out.push(pair.italic.clone())
+        }
+        return out
+    }
+    []
+}
+
+pub fn blocker(p: fontlab.paths.Paths, pkg_id: str) -> Option<str> needs { std.sys.Fs } {
+    if pkg_id == "jbm" {
+        if system_file_pairs(p).is_empty() {
+            return .Some("JetBrains Mono (static Regular/Italic) is not installed")
+        }
+    }
+    .None
+}
+
+priv fn url_name(url: str) -> str {
+    let i = url.len()
+    while i > 0 {
+        i -= 1
+        if url.byte(i) == '/' {
+            return url[(i + 1)..url.len()].clone()
+        }
+    }
+    url.clone()
+}
+
+pub fn download_file(url: str, dest: str, expected_sha256: str, on_progress: (str) -> ()) -> () needs { std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let name = url_name(url)
+    on_progress("downloading $name")
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "fontlab")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, url)
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            fontlab.fsutil.remove_file(dest)
+            fail PackageError { message: "download failed: $url" }
+        }
+        std.sys.Nonzero { .. } => {
+            fontlab.fsutil.remove_file(dest)
+            fail PackageError { message: "download failed: $url" }
+        }
+    }
+    let _ = output
+    if !expected_sha256.is_empty() {
+        let data = std.sys.Fs.read(dest) catch {
+            std.sys.IoError { .. } => fail PackageError { message: "downloaded file missing: $dest" }
+        }
+        let got = fontlab.fsutil.sha256_hex(data)
+        if got != expected_sha256 {
+            fontlab.fsutil.remove_file(dest)
+            fail PackageError { message: "checksum mismatch for $name" }
+        }
+    }
+    ()
+}
+
+priv fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { PackageError } {
+    fontlab.fsutil.link_or_copy(src, dst) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not copy $src" }
+    }
+}
+
+priv fn build_inter(work: str, stage: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let zip_path = std.path.join(work, "inter.zip")
+    download_file(INTER_URL, zip_path, INTER_SHA256, on_progress)?
+    let release = std.path.join(work, "inter")
+    let data = std.sys.Fs.read(zip_path) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not read Inter archive" }
+    }
+    fontlab.ziputil.extract_zip_bytes(data, release) catch {
+        fontlab.ziputil.ZipError { .. } => fail PackageError { message: "could not extract Inter archive" }
+    }
+    let dir400 = std.path.join(stage, "400")
+    let dirvar = std.path.join(stage, "variable")
+    std.sys.Fs.make_dir_all(dir400) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $dir400" }
+    }
+    std.sys.Fs.make_dir_all(dirvar) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $dirvar" }
+    }
+    let ttf = std.path.join(release, "extras/ttf")
+    let entries = std.sys.Fs.list(ttf) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "Inter archive is missing extras/ttf" }
+    }
+    for e in entries {
+        if e.kind is .File {
+            if fontlab.fsutil.glob_match("Inter-*.ttf", e.name) {
+                copy_file(std.path.join(ttf, e.name), std.path.join(dir400, e.name))?
+            }
+        }
+    }
+    let var_files: Vec<str> = ["InterVariable.ttf", "InterVariable-Italic.ttf"]
+    for v in var_files {
+        copy_file(std.path.join(release, v), std.path.join(dirvar, v))?
+    }
+    copy_file(std.path.join(release, "LICENSE.txt"), std.path.join(stage, "LICENSE.txt"))?
+    INTER_VERSION
+}
+
+priv fn build_jbm(work: str, stage: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let zip_path = std.path.join(work, "jbm.zip")
+    download_file(JBM_URL, zip_path, JBM_SHA256, on_progress)?
+    let release = std.path.join(work, "jbm")
+    let data = std.sys.Fs.read(zip_path) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not read JetBrains Mono archive" }
+    }
+    fontlab.ziputil.extract_zip_bytes(data, release) catch {
+        fontlab.ziputil.ZipError { .. } => fail PackageError { message: "could not extract JetBrains Mono archive" }
+    }
+    let dirvar = std.path.join(stage, "variable")
+    std.sys.Fs.make_dir_all(dirvar) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $dirvar" }
+    }
+    let var_dir = std.path.join(release, "fonts/variable")
+    let var_files: Vec<str> = ["JetBrainsMono[wght].ttf", "JetBrainsMono-Italic[wght].ttf"]
+    for v in var_files {
+        copy_file(std.path.join(var_dir, v), std.path.join(dirvar, v))?
+    }
+    let ofl = std.path.join(release, "OFL.txt")
+    if fontlab.fsutil.file_exists(ofl) {
+        copy_file(ofl, std.path.join(stage, "OFL.txt"))?
+    }
+    JBM_VERSION
+}
+
+priv fn build_googlesans(stage: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process } fails { PackageError } {
+    let dir400 = std.path.join(stage, "400")
+    std.sys.Fs.make_dir_all(dir400) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $dir400" }
+    }
+    download_file(GOOGLESANS_URL, std.path.join(dir400, GOOGLESANS_FONT), GOOGLESANS_SHA256, on_progress)?
+    download_file(GOOGLESANS_OFL_URL, std.path.join(stage, "OFL.txt"), GOOGLESANS_OFL_SHA256, on_progress)?
+    GOOGLESANS_VERSION
+}
+
+priv fn build_package(work: str, stage: str, pkg_id: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process } fails { PackageError } {
+    if pkg_id == "inter" {
+        return build_inter(work, stage, on_progress)?
+    }
+    if pkg_id == "jbm" {
+        return build_jbm(work, stage, on_progress)?
+    }
+    if pkg_id == "googlesans" {
+        return build_googlesans(stage, on_progress)?
+    }
+    fail PackageError { message: "unknown package '$pkg_id'" }
+}
+
+priv fn chmod_tree(dir: str, mode: u32) needs { std.sys.Fs, fontlab.posix.Sys } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            chmod_tree(full, mode)
+        } else if e.kind is .File {
+            let _ = fontlab.posix.chmod(full, mode)
+        }
+    }
+}
+
+pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, fontlab.posix.Sys } fails { PackageError } {
+    let .Some(info) = by_id(pkg_id) else {
+        fail PackageError { message: "unknown package '$pkg_id'" }
+    }
+    if blocker(p, pkg_id) is .Some(reason) {
+        fail PackageError { message: "${info.name}: $reason" }
+    }
+    let sources = p.sources()
+    std.sys.Fs.make_dir_all(sources) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $sources" }
+    }
+    let stage = std.path.join(sources, ".${pkg_id}.stage")
+    fontlab.fsutil.remove_tree_ignore(stage)
+    std.sys.Fs.make_dir_all(stage) catch {
+        std.sys.IoError { .. } => fail PackageError { message: "could not create $stage" }
+    }
+    let cache = p.cache_dir()
+    std.sys.Fs.make_dir_all(cache) catch {
+        std.sys.IoError { .. } => {
+            fontlab.fsutil.remove_tree_ignore(stage)
+            fail PackageError { message: "could not create $cache" }
+        }
+    }
+    let work = std.path.join(cache, "${pkg_id}-work")
+    fontlab.fsutil.remove_tree_ignore(work)
+    std.sys.Fs.make_dir_all(work) catch {
+        std.sys.IoError { .. } => {
+            fontlab.fsutil.remove_tree_ignore(stage)
+            fail PackageError { message: "could not create $work" }
+        }
+    }
+    let version = build_package(work, stage, pkg_id, on_progress) catch {
+        e => {
+            fontlab.fsutil.remove_tree_ignore(stage)
+            fontlab.fsutil.remove_tree_ignore(work)
+            fail e
+        }
+    }
+    fontlab.fsutil.remove_tree_ignore(work)
+    let manifest_text = "{\n  \"version\": \"$version\"\n}\n"
+    let manifest_path = std.path.join(stage, "manifest.json")
+    std.sys.Fs.write(manifest_path, std.bytes.of_str(manifest_text)) catch {
+        std.sys.IoError { .. } => {
+            fontlab.fsutil.remove_tree_ignore(stage)
+            fail PackageError { message: "could not write manifest for $pkg_id" }
+        }
+    }
+    chmod_tree(stage, 0o444)
+    fontlab.fsutil.replace_dir(stage, pkg_root(p, pkg_id)) catch {
+        std.sys.IoError { .. } => {
+            fontlab.fsutil.remove_tree_ignore(stage)
+            fail PackageError { message: "could not install $pkg_id" }
+        }
+    }
+    version
+}
+
+pub fn remove(p: fontlab.paths.Paths, pkg_id: str) needs { std.sys.Fs } {
+    fontlab.fsutil.remove_tree_ignore(pkg_root(p, pkg_id))
+}

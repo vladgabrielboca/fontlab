@@ -1,0 +1,456 @@
+namespace fontlab.fonts_tests
+
+priv struct TestZipEntry {
+    name: str,
+    data: Vec<u8>,
+    method: u16,
+}
+
+priv fn make_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
+    let local = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for e in entries {
+        let comp: Vec<u8> = if e.method == 8u16 {
+            std.compress.deflate.deflate(e.data)
+        } else {
+            e.data.clone()
+        }
+        let offset = local.len()
+        local.push_u32_le(0x04034b50)
+        local.push_u16_le(20u16)
+        local.push_u16_le(0u16)
+        local.push_u16_le(e.method)
+        local.push_u16_le(0u16)
+        local.push_u16_le(0u16)
+        local.push_u32_le(0u32)
+        local.push_u32_le(comp.len().to_u32())
+        local.push_u32_le(e.data.len().to_u32())
+        local.push_u16_le(e.name.len().to_u16())
+        local.push_u16_le(0u16)
+        local.push_str(e.name)
+        local.push_bytes(comp)
+        central.push_u32_le(0x02014b50)
+        central.push_u16_le(0x031eu16)
+        central.push_u16_le(20u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(e.method)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u32_le(0u32)
+        central.push_u32_le(comp.len().to_u32())
+        central.push_u32_le(e.data.len().to_u32())
+        central.push_u16_le(e.name.len().to_u16())
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u32_le(0u32)
+        central.push_u32_le(offset.to_u32())
+        central.push_str(e.name)
+        count += 1
+    }
+    let cd_offset = local.len()
+    let cd_size = central.len()
+    local.push_bytes(central.view_of())
+    local.push_u32_le(0x06054b50)
+    local.push_u16_le(0u16)
+    local.push_u16_le(0u16)
+    local.push_u16_le(count.to_u16())
+    local.push_u16_le(count.to_u16())
+    local.push_u32_le(cd_size.to_u32())
+    local.push_u32_le(cd_offset.to_u32())
+    local.push_u16_le(0u16)
+    local.into_vec()
+}
+
+priv fn ignore_progress(_msg: str) {}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn fake_package(p: fontlab.paths.Paths, pkg_id: str, version: str, base_files: Vec<str>, variable_files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = fontlab.packages.pkg_root(p, pkg_id)
+    let dir400 = std.path.join(root, "400")
+    let dirvar = std.path.join(root, "variable")
+    for name in base_files {
+        write_file(std.path.join(dir400, name), "400 $name")?
+    }
+    for name in variable_files {
+        write_file(std.path.join(dirvar, name), "var $name")?
+    }
+    write_file(std.path.join(root, "manifest.json"), "{\n  \"version\": \"$version\"\n}\n")?
+}
+
+priv fn setup_fonts_packages(p: fontlab.paths.Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fake_package(p, "inter", "4.1", ["Inter-Regular.ttf", "Inter-Italic.ttf", "Inter-Bold.ttf"], ["InterVariable.ttf", "InterVariable-Italic.ttf"])?
+    fake_package(p, "jbm", "2.304", [], ["JetBrainsMono[wght].ttf", "JetBrainsMono-Italic[wght].ttf"])?
+    fake_package(p, "googlesans", "5.000", ["GoogleSansFlex.ttf"], [])?
+}
+
+test "ziputil extracts stored and deflated entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-zip-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let dest = std.path.join(tmp.path(), "out")
+        let entries: Vec<TestZipEntry> = [
+            TestZipEntry { name: "stored.txt", data: std.bytes.of_str("hello stored"), method: 0u16 },
+            TestZipEntry { name: "sub/deflated.txt", data: std.bytes.of_str("hello deflated world"), method: 8u16 },
+            TestZipEntry { name: "empty.txt", data: [], method: 0u16 },
+        ]
+        let zip_bytes = make_zip(entries)
+        fontlab.ziputil.extract_zip_bytes(zip_bytes, dest)?
+        assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "stored.txt")) ?? "") == "hello stored"
+        assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "sub/deflated.txt")) ?? "") == "hello deflated world"
+        assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "empty.txt")) ?? "") == ""
+    }
+}
+
+test "ziputil rejects path traversal and absolute paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-zip-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let dest = std.path.join(tmp.path(), "out")
+        let bad_entries: Vec<TestZipEntry> = [
+            TestZipEntry { name: "../escape.txt", data: std.bytes.of_str("bad"), method: 0u16 },
+        ]
+        let bad_zip = make_zip(bad_entries)
+        let failed = false
+        fontlab.ziputil.extract_zip_bytes(bad_zip, dest) catch {
+            fontlab.ziputil.ZipError { .. } => { failed = true }
+        }
+        assert failed
+        assert !fontlab.fsutil.file_exists(std.path.join(tmp.path(), "escape.txt"))
+
+        let abs_entries: Vec<TestZipEntry> = [
+            TestZipEntry { name: "/tmp/fontlab-abs-escape.txt", data: std.bytes.of_str("bad"), method: 0u16 },
+        ]
+        let abs_zip = make_zip(abs_entries)
+        let failed_abs = false
+        fontlab.ziputil.extract_zip_bytes(abs_zip, dest) catch {
+            fontlab.ziputil.ZipError { .. } => { failed_abs = true }
+        }
+        assert failed_abs
+    }
+}
+
+test "packages manifest, lookup and unlocking" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-pkg-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        assert fontlab.packages.all().len() == 3
+        assert fontlab.packages.manifest(p, "inter").is_none()
+        assert !fontlab.packages.is_installed(p, "inter")
+        fake_package(p, "inter", "4.1", ["Inter-Regular.ttf"], ["InterVariable.ttf"])?
+        assert (fontlab.packages.manifest(p, "inter") ?? "") == "4.1"
+        assert fontlab.packages.is_installed(p, "inter")
+        let manifest_path = std.path.join(fontlab.packages.pkg_root(p, "inter"), "manifest.json")
+        write_file(manifest_path, "{\"version\": \"2\", \"weights\": [\"400\", \"450\"]}\n")?
+        assert (fontlab.packages.manifest(p, "inter") ?? "") == "2"
+        let unlock = fontlab.packages.unlocking("ui_weight")
+        assert unlock.len() == 1 && unlock[0].id == "inter"
+        let mono_unlock = fontlab.packages.unlocking("mono_weight")
+        assert mono_unlock.len() == 1 && mono_unlock[0].id == "jbm"
+        assert fontlab.packages.by_id("googlesans").is_some()
+        assert fontlab.packages.by_id("missing").is_none()
+        let fp = fontlab.packages.fingerprint(manifest_path)
+        assert !fp.is_empty()
+        assert fontlab.packages.fingerprint(std.path.join(tmp.path(), "missing")).is_empty()
+    }
+}
+
+test "packages find_fonts prunes installed fonts and deduplicates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-find-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let user = std.path.join(p.home, ".local/share/fonts")
+        let regular = std.path.join(user, "Inter-Regular.ttf")
+        let italic = std.path.join(p.home, ".fonts/Inter-Italic.otf")
+        let hidden = std.path.join(p.installed_fonts(), "inter/Inter-Hidden.ttf")
+        write_file(regular, "a")?
+        write_file(italic, "b")?
+        write_file(hidden, "hidden")?
+        write_file(std.path.join(user, "DejaVuSans.ttf"), "d")?
+        let pats: Vec<str> = ["Inter-*.[ot]tf"]
+        let found = fontlab.packages.find_fonts(p, pats)
+        assert found.len() == 2
+        assert found[0] == italic
+        assert found[1] == regular
+        assert !found.contains(hidden)
+        assert !found.contains(std.path.join(user, "DejaVuSans.ttf"))
+    }
+}
+
+test "packages jbm pairs, blocker and replaces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-jbm-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        assert fontlab.packages.blocker(p, "jbm").is_some()
+        fake_package(p, "jbm", "2.304", [], ["JetBrainsMono[wght].ttf", "JetBrainsMono-Italic[wght].ttf"])?
+        let ttf_dir = std.path.join(p.home, ".local/share/fonts/TTF")
+        let nerd_reg = std.path.join(ttf_dir, "JetBrainsMonoNerdFont-Regular.ttf")
+        let nerd_ital = std.path.join(ttf_dir, "JetBrainsMonoNerdFont-Italic.ttf")
+        let plain_reg = std.path.join(ttf_dir, "JetBrainsMono-Regular.ttf")
+        let plain_ital = std.path.join(ttf_dir, "JetBrainsMono-Italic.ttf")
+        write_file(nerd_reg, "r")?
+        write_file(nerd_ital, "i")?
+        write_file(plain_reg, "r")?
+        write_file(plain_ital, "i")?
+        write_file(std.path.join(p.home, ".local/share/fonts/Other/JetBrainsMono-Regular.ttf"), "r")?
+        assert fontlab.packages.blocker(p, "jbm").is_none()
+        let faces = fontlab.packages.weight_faces(p, "jbm")
+        assert faces.len() == 4
+        for f in faces {
+            assert f.method == "graft"
+            assert f.axes.is_empty()
+        }
+        let reps = fontlab.packages.replaces(p, "jbm")
+        assert reps.len() == 4
+        assert reps.contains(nerd_reg)
+        assert reps.contains(plain_ital)
+    }
+}
+
+test "packages inter weight_faces, replaces and base_files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-inter-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        fake_package(p, "inter", "4.1", ["Inter-Regular.ttf", "Inter-Italic.ttf", "Inter-Bold.ttf", "README.txt"], ["InterVariable.ttf", "InterVariable-Italic.ttf"])?
+        let bases = fontlab.packages.base_files(p, "inter")
+        assert bases.len() == 3
+        assert fontlab.fsutil.basename(bases[0]) == "Inter-Bold.ttf"
+        assert fontlab.fsutil.basename(bases[2]) == "Inter-Regular.ttf"
+        let faces = fontlab.packages.weight_faces(p, "inter")
+        assert faces.len() == 2
+        assert faces[0].method == "instance"
+        assert fontlab.fsutil.basename(faces[0].base) == "Inter-Regular.ttf"
+        assert faces[0].axes.len() == 1 && faces[0].axes[0].tag == "opsz"
+        assert faces[0].axes[0].value == 14.0
+        assert fontlab.fsutil.basename(faces[1].base) == "Inter-Italic.ttf"
+        let reg_var = std.path.join(std.path.join(fontlab.packages.pkg_root(p, "inter"), "variable"), "InterVariable.ttf")
+        fontlab.fsutil.remove_file(reg_var)
+        let faces2 = fontlab.packages.weight_faces(p, "inter")
+        assert faces2.len() == 1
+        assert fontlab.fsutil.basename(faces2[0].base) == "Inter-Italic.ttf"
+
+        let user = std.path.join(p.home, ".local/share/fonts")
+        let sys_inter = std.path.join(user, "Inter-Display.ttf")
+        let sys_ttc = std.path.join(user, "Inter.ttc")
+        let sys_var = std.path.join(user, "InterVariable.ttf")
+        let sys_var_ttf = std.path.join(user, "Inter.var.ttf")
+        let other = std.path.join(user, "DejaVuSans.ttf")
+        write_file(sys_inter, "x")?
+        write_file(sys_ttc, "x")?
+        write_file(sys_var, "x")?
+        write_file(sys_var_ttf, "x")?
+        write_file(other, "x")?
+        let reps = fontlab.packages.replaces(p, "inter")
+        assert reps.len() == 4
+        assert reps.contains(sys_inter)
+        assert reps.contains(sys_ttc)
+        assert reps.contains(sys_var)
+        assert reps.contains(sys_var_ttf)
+        assert !reps.contains(other)
+    }
+}
+
+test "fonts plan stock and weighted sets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-plan-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        setup_fonts_packages(p)?
+        write_file(std.path.join(p.home, ".local/share/fonts/Inter-Regular.ttf"), "sys")?
+        let st = fontlab.settings.defaults()
+        let sets = fontlab.fonts.plan(p, st)
+        assert sets.len() == 3
+        let inter = sets[0].clone()
+        assert inter.family.id == "inter"
+        assert inter.weight == "400"
+        assert inter.sources.len() == 3
+        assert inter.faces.is_empty()
+        assert !inter.has_builds()
+        assert fontlab.fsutil.basename(inter.sources[0]) == "Inter-Bold.ttf"
+        assert inter.key.len() == 12
+        let gs = sets[2].clone()
+        assert gs.weight == "400"
+        assert gs.sources.len() == 1
+        assert !gs.is_empty()
+        assert !gs.has_builds()
+
+        st.insert("ui_weight", "450")
+        let wsets = fontlab.fonts.plan(p, st)
+        let winter = wsets[0].clone()
+        assert winter.weight == "450"
+        assert winter.sources.len() == 1
+        assert fontlab.fsutil.basename(winter.sources[0]) == "Inter-Bold.ttf"
+        assert winter.faces.len() == 2
+        assert winter.has_builds()
+        assert winter.key != inter.key
+        assert !winter.rejects().is_empty()
+
+        fontlab.fsutil.remove_tree_ignore(fontlab.packages.pkg_root(p, "googlesans"))
+        let msets = fontlab.fonts.plan(p, st)
+        let missing = msets[2].clone()
+        assert missing.is_empty()
+        assert missing.key.is_empty()
+        assert missing.rejects().is_empty()
+    }
+}
+
+test "fonts install stock, idempotent, restores files and removes orphans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-install-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        setup_fonts_packages(p)?
+        let installed = p.installed_fonts()
+        write_file(std.path.join(installed, "jbm/.fontlab-key"), "old")?
+        let st = fontlab.settings.defaults()
+        let (changed1, sets1) = fontlab.fonts.install(p, st, ignore_progress)?
+        assert changed1
+        let inter_dir = std.path.join(installed, "inter")
+        let reg_path = std.path.join(inter_dir, "Inter-Regular.ttf")
+        assert fontlab.fsutil.is_file(reg_path)
+        assert fontlab.fsutil.is_file(std.path.join(inter_dir, "Inter-Bold.ttf"))
+        assert fontlab.fsutil.is_file(std.path.join(installed, "googlesans/GoogleSansFlex.ttf"))
+        assert fontlab.fsutil.is_dir(std.path.join(installed, "jbm"))
+        let jbm_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(installed, "jbm")) catch {
+            std.sys.IoError { .. } => []
+        }
+        assert jbm_entries.is_empty()
+        let marker = std.path.join(inter_dir, ".fontlab-key")
+        assert fontlab.fsutil.is_file(marker)
+        assert (fontlab.fsutil.read_text_lossy(marker) ?? "").trim() == sets1[0].key
+
+        let (changed2, _sets2) = fontlab.fonts.install(p, st, ignore_progress)?
+        assert !changed2
+
+        assert fontlab.fsutil.remove_file(reg_path)
+        let (changed3, _sets3) = fontlab.fonts.install(p, st, ignore_progress)?
+        assert changed3
+        assert fontlab.fsutil.is_file(reg_path)
+
+        write_file(std.path.join(installed, "roboto/Roboto-Regular.ttf"), "old")?
+        let (changed4, _sets4) = fontlab.fonts.install(p, st, ignore_progress)?
+        assert changed4
+        assert !fontlab.fsutil.file_exists(std.path.join(installed, "roboto"))
+        let (changed5, _sets5) = fontlab.fonts.install(p, st, ignore_progress)?
+        assert !changed5
+    }
+}
+
+test "fonts newer_than bumps mtime only in the same whole second" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-mtime-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let dir = std.path.join(tmp.path(), "d")
+        std.sys.Fs.make_dir_all(dir)?
+        let t: i64 = 1_700_000_000_000_000_000
+        std.sys.Fs.set_times(dir, .At { value: std.time.Timestamp { ns: t } }, .At { value: std.time.Timestamp { ns: t } })?
+        let st0 = std.sys.Fs.stat(dir)?
+        assert st0.modified.ns == t
+        fontlab.fonts.newer_than(dir, t)
+        let st1 = std.sys.Fs.stat(dir)?
+        assert st1.modified.ns == t + 1_000_000_000
+        fontlab.fonts.newer_than(dir, t + 2_000_000_000)
+        let st2 = std.sys.Fs.stat(dir)?
+        assert st2.modified.ns == t + 1_000_000_000
+    }
+}
+
+test "fonts clean_cache counts and removes builds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cache-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let b = p.builds_dir()
+        std.sys.Fs.make_dir_all(std.path.join(b, "a"))?
+        write_file(std.path.join(b, "b"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(b, "c.tmp"))?
+        assert fontlab.fonts.clean_cache(p) == 3
+        assert !fontlab.fsutil.file_exists(b)
+        assert fontlab.fonts.clean_cache(p) == 0
+    }
+}
+
+test "fonts prune_builds keeps newest cache entries and drops tmp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-prune-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let b = p.builds_dir()
+        std.sys.Fs.make_dir_all(b)?
+        let base: i64 = 1_700_000_000_000_000_000
+        let total = fontlab.fonts.KEEP_BUILDS + 1
+        for i in 0..total {
+            let d = std.path.join(b, "x-${i}")
+            std.sys.Fs.make_dir_all(d)?
+            let t = base + (i.to_i64() * 1_000_000_000)
+            std.sys.Fs.set_times(d, .At { value: std.time.Timestamp { ns: t } }, .At { value: std.time.Timestamp { ns: t } })?
+        }
+        for i in 0..3 {
+            let d = std.path.join(b, "y-${i}.tmp")
+            std.sys.Fs.make_dir_all(d)?
+        }
+        fontlab.fonts.prune_builds(p)
+        let entries = std.sys.Fs.list(b)?
+        assert entries.len() == fontlab.fonts.KEEP_BUILDS
+        assert !fontlab.fsutil.is_dir(std.path.join(b, "x-0"))
+        assert fontlab.fsutil.is_dir(std.path.join(b, "x-${fontlab.fonts.KEEP_BUILDS}"))
+        for e in entries {
+            assert !e.name.ends_with(".tmp")
+        }
+    }
+}
+
+test "fonts realize uses cached build without rebuilding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-realize-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        setup_fonts_packages(p)?
+        let inter_root = fontlab.packages.pkg_root(p, "inter")
+        let face = fontlab.packages.WeightFace {
+            base: std.path.join(std.path.join(inter_root, "400"), "Inter-Regular.ttf"),
+            variable: std.path.join(std.path.join(inter_root, "variable"), "InterVariable.ttf"),
+            method: "instance",
+            axes: [fontlab.packages.AxisPin { tag: "opsz", value: 14.0 }],
+        }
+        let inst = fontlab.fonts.instance_dir(p, "inter", face.clone(), "450")
+        std.sys.Fs.make_dir_all(inst)?
+        let inst_name = fontlab.fsutil.basename(inst).clone()
+        write_file(std.path.join(inst, ".fontlab-key"), "${inst_name}\n")?
+        let out_file = std.path.join(inst, "Inter-Regular.ttf")
+        write_file(out_file, "built 450")?
+        let t: i64 = 1_700_000_000_000_000_000
+        std.sys.Fs.set_times(inst, .At { value: std.time.Timestamp { ns: t } }, .At { value: std.time.Timestamp { ns: t } })?
+        let all = fontlab.packages.all()
+        let fam = fontlab.packages.by_id("inter") ?? all[0].clone()
+        let fs = fontlab.fonts.FontSet {
+            family: fam,
+            key: "cache-key",
+            sources: [],
+            replaces: [],
+            weight: "450",
+            faces: [face.clone()],
+        }
+        let sets: Vec<fontlab.fonts.FontSet> = [fs]
+        let out_map = fontlab.fonts.realize(p, sets, ignore_progress)?
+        let files: Vec<str> = out_map.get("inter") catch { NotFound => [] }
+        assert files.len() == 1
+        assert files[0] == out_file
+        assert (fontlab.fsutil.read_text_lossy(out_file) ?? "") == "built 450"
+        let st_after = std.sys.Fs.stat(inst)?
+        assert st_after.modified.ns > t
+    }
+}
