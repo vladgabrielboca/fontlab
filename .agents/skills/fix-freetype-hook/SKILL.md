@@ -7,7 +7,19 @@ description: Diagnose and fix chromium/text-shim.c when a new Chromium, Electron
 
 Restore real `libfreetype.so.6` rendering inside Chromium, Electron, and CEF binaries after an upstream Skia, Fontations (`skrifa`), or compiler change.
 
-The loop:
+## How the route to `libfreetype.so.6` works
+
+Two independent layers live in the same `chromium/text-shim.c`:
+
+1. **Injection layer (getting loaded before `main()`):**
+   - **OS-wide proxy (default on `--system`):** `/usr/lib/fontlab/libpango-1.0.so.0` (`DT_NEEDED` → real `/usr/lib/libpango-1.0.so.0`) via `/etc/ld.so.conf.d/00-fontlab.conf`. Zero `LD_PRELOAD`, zero CLI overhead.
+   - **Rootless fallback / escape hatch:** `fontlab-text-shim.so` via session `LD_PRELOAD`. If a future Chromium drops `libpango-1.0.so.0` or Pango adds symbol versions, revert immediately with `fontlab uninstall --system && fontlab apply` (restores `LD_PRELOAD` with zero code changes), or retarget the 3-line stub in `chromium/Makefile` to another direct unversioned `DT_NEEDED` library before `libc.so.6` (e.g. `libcairo.so.2`).
+2. **Routing layer (Skia Fontations → `libfreetype.so.6`, identical in both binaries):**
+   - **Resolve FreeType before seccomp:** `init_freetype()` calls `dlopen("libfreetype.so.6", RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL)` (fallback `RTLD_LAZY | RTLD_LOCAL`) and `dlsym`s 17 `FT_*` functions, using stable x86-64 SysV struct offsets (no build-time `freetype2` headers). Per-thread `FT_Library` (`ThreadFT`) initializes lazily on first glyph inside renderers (zero syscalls in seccomp).
+   - **Find and hook Skia before threads start:** Locate unique `LCD_STOCK` in `PF_R` → find `SkFontationsScalerContext::generateImage` (1–3 hops) and vtable (`vt[2]` = `generateMetrics`, `vt[3]` = `generateImage`) → auto-detect `fBridgeFontRef` and `fBridgeNormalizedCoords` → install CET/IBT-safe inline trampolines on both.
+   - **Why BOTH `generateMetrics` and `generateImage` are hooked:** Skia allocates the glyph mask from `generateMetrics` bounds (hooking `generateImage` alone clips widened stems). `hook_gen_metrics()` calls `orig_gen_metrics()` first to filter grayscale outlines (`extra == 1 && mask_fmt == 1`; COLR/bitmaps pass through), reads font bytes (`fBridgeFontRef`) and variable axes (`fBridgeNormalizedCoords`) zero-copy from memory, renders via `FT_New_Memory_Face` + `FT_Load_Glyph` + `FT_Render_Glyph`, stores the bitmap in a per-thread 16-slot ring cache, returns FreeType's exact bounds with `computeFromPath = 0`, and tags `extraBits = FT_EXTRA_TAG (0x101)`. `hook_gen_image()` sees `0x101` and copies the cached bitmap into Skia's `img_buf` (skipping `fPreBlend.fG` at `gamma=1.0, contrast=0.0`).
+
+## The repair loop
 
 1. Classify the failure (`doctor` + `FONTLAB_SHIM_DEBUG=1`).
 2. Locate the shifted symbol, pattern, or struct offset in the binary and upstream source.
