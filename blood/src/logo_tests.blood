@@ -139,3 +139,44 @@ test "all four plates parse, pick responsive sizes, and render cleanly" {
         assert !rendered.contains("#")
     }
 }
+
+test "tui.toml persists logo and size independently of state presets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-logo-prefs-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // Defaults when tui.toml does not exist
+        let (k0, s0) = fontlab.logo.load_prefs_file(p)
+        assert fontlab.logo.id(k0) == "drop"
+        assert fontlab.logo.size_name(s0) == "auto"
+
+        // Save and reload Belfry + compact
+        assert fontlab.logo.save_prefs(p, .Belfry, .Compact)
+        assert fontlab.fsutil.file_exists(p.tui_prefs())
+        let (k1, s1) = fontlab.logo.load_prefs_file(p)
+        assert fontlab.logo.id(k1) == "belfry"
+        assert fontlab.logo.size_name(s1) == "compact"
+
+        // Save and reload Brimstone + full
+        assert fontlab.logo.save_prefs(p, .Brimstone, .Full)
+        let (k2, s2) = fontlab.logo.load_prefs_file(p)
+        assert fontlab.logo.id(k2) == "brimstone"
+        assert fontlab.logo.size_name(s2) == "full"
+
+        // Saving/loading a font preset does not touch tui.toml
+        let st = fontlab.state.load(p)?
+        let _ = fontlab.state.save_preset(p, "clean", st)?
+        let _ = fontlab.state.load_preset(p, "clean")?
+        let (k3, s3) = fontlab.logo.load_prefs_file(p)
+        assert fontlab.logo.id(k3) == "brimstone"
+        assert fontlab.logo.size_name(s3) == "full"
+
+        // Unknown values fall back gracefully without failing
+        let _ = fontlab.fsutil.write_if_changed(p.tui_prefs(), "# comment\nlogo = \"bogus\"\nlogo_size = \"weird\"\n")?
+        let (k4, s4) = fontlab.logo.load_prefs_file(p)
+        assert fontlab.logo.id(k4) == "drop"
+        assert fontlab.logo.size_name(s4) == "auto"
+    }
+}
+

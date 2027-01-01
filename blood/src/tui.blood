@@ -492,11 +492,11 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
     if has_shell_restart {
         gk.push("b restart shell  ")
     }
-    gk.push("u update  ! sudo  q quit")
+    gk.push("u update  ! sudo  q quit  1-4/v logo")
     let preview = fontlab.preview.new_handle("preview")
     let compare = fontlab.preview.new_handle("compare")
     let excluded = fontlab.chromium_inspect.load_excluded(p)
-    let (logo_kind, logo_size) = fontlab.logo.from_env()
+    let (logo_kind, logo_size) = fontlab.logo.load_prefs(p)
     let color_mode = fontlab.logo.detect_color_mode()
     let s = Screen {
         p: p.clone(),
@@ -1878,26 +1878,31 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
     }
     if k == 49 {
         s.logo_kind = .Drop
+        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
         s.message = s.logo_status_msg()
         return true
     }
     if k == 50 {
         s.logo_kind = .Heart
+        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
         s.message = s.logo_status_msg()
         return true
     }
     if k == 51 {
         s.logo_kind = .Belfry
+        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
         s.message = s.logo_status_msg()
         return true
     }
     if k == 52 {
         s.logo_kind = .Brimstone
+        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
         s.message = s.logo_status_msg()
         return true
     }
     if k == 118 {
         s.logo_size = fontlab.logo.next_size(s.logo_size)
+        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
         s.message = s.logo_status_msg()
         return true
     }

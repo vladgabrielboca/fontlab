@@ -104,6 +104,86 @@ pub fn parse_size(raw: str) -> Option<LogoSize> {
     }
 }
 
+priv fn unquote_toml(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1..(s.len() - 1)].clone()
+        }
+    }
+    s
+}
+
+priv fn strip_comment(raw: str) -> str {
+    let in_quote = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 || b == 39u8 {
+            in_quote = !in_quote
+        } else if b == 35u8 && !in_quote {
+            return raw[0..i].clone()
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+pub fn load_prefs_file(p: fontlab.paths.Paths) -> (LogoKind, LogoSize) needs { std.sys.Fs } {
+    let kind = LogoKind.Drop
+    let size = LogoSize.Auto
+    let path = p.tui_prefs()
+    if !fontlab.fsutil.file_exists(path) {
+        return (kind, size)
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return (kind, size)
+        std.Malformed { .. } => return (kind, size)
+    }
+    for raw_line in text.split("\n") {
+        let line = strip_comment(raw_line).trim().clone()
+        if line.is_empty() {
+            continue
+        }
+        let eq = line.find("=") catch { NotFound => continue }
+        let k = ascii_lower(line[0..eq].trim().clone())
+        let v = unquote_toml(line[(eq + 1)..line.len()])
+        if k == "logo" {
+            if parse_kind(v) is .Some(parsed) {
+                kind = parsed
+            }
+        } else if k == "logo_size" || k == "size" {
+            if parse_size(v) is .Some(parsed) {
+                size = parsed
+            }
+        }
+    }
+    (kind, size)
+}
+
+pub fn save_prefs(p: fontlab.paths.Paths, kind: LogoKind, size: LogoSize) -> bool needs { std.sys.Fs } {
+    let content = "# fontlab TUI preferences (untouched by font presets and apply).\nlogo = \"${id(kind)}\"\nlogo_size = \"${size_name(size)}\"\n"
+    let _ = fontlab.fsutil.write_if_changed(p.tui_prefs(), content) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+pub fn load_prefs(p: fontlab.paths.Paths) -> (LogoKind, LogoSize) needs { std.sys.Env, std.sys.Fs } {
+    let (file_kind, file_size) = load_prefs_file(p)
+    let kind: LogoKind = match std.sys.Env.var("FONTLAB_LOGO") {
+        .Some(v) => parse_kind(v) ?? file_kind
+        .None => file_kind
+    }
+    let size: LogoSize = match std.sys.Env.var("FONTLAB_LOGO_SIZE") {
+        .Some(v) => parse_size(v) ?? file_size
+        .None => file_size
+    }
+    (kind, size)
+}
+
 pub fn from_env() -> (LogoKind, LogoSize) needs { std.sys.Env } {
     let kind: LogoKind = match std.sys.Env.var("FONTLAB_LOGO") {
         .Some(v) => parse_kind(v) ?? LogoKind.Drop
