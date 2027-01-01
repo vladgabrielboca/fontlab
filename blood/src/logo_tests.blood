@@ -107,6 +107,10 @@ test "render_row truecolor, 256, plain and safe width clipping" {
 }
 
 test "all four plates parse, pick responsive sizes, and render cleanly" {
+    assert kind_tag(fontlab.logo.parse_kind("1") ?? .Drop) == "heart"
+    assert kind_tag(fontlab.logo.parse_kind("2") ?? .Drop) == "belfry"
+    assert kind_tag(fontlab.logo.parse_kind("3") ?? .Drop) == "brimstone"
+    assert kind_tag(fontlab.logo.parse_kind("4") ?? .Heart) == "drop"
     assert kind_tag(fontlab.logo.parse_kind("drop") ?? .Belfry) == "drop"
     assert kind_tag(fontlab.logo.parse_kind("heart") ?? .Drop) == "heart"
     assert kind_tag(fontlab.logo.parse_kind("bat") ?? .Drop) == "belfry"
@@ -115,7 +119,7 @@ test "all four plates parse, pick responsive sizes, and render cleanly" {
     assert kind_tag(fontlab.logo.parse_kind("brimstone") ?? .Drop) == "brimstone"
     assert fontlab.logo.parse_kind("unknown").is_none()
 
-    let kinds: Vec<fontlab.logo.LogoKind> = [.Drop, .Heart, .Belfry, .Brimstone]
+    let kinds: Vec<fontlab.logo.LogoKind> = [.Heart, .Belfry, .Brimstone, .Drop]
     for kind in kinds {
         // Tall terminal gets Full
         let full = fontlab.logo.pick_plate(kind, .Auto, 48, 100, 11)
@@ -148,7 +152,7 @@ test "tui.toml persists logo and size independently of state presets" {
 
         // Defaults when tui.toml does not exist
         let (k0, s0) = fontlab.logo.load_prefs_file(p)
-        assert fontlab.logo.id(k0) == "drop"
+        assert fontlab.logo.id(k0) == "heart"
         assert fontlab.logo.size_name(s0) == "auto"
 
         // Save and reload Belfry + compact
@@ -175,7 +179,7 @@ test "tui.toml persists logo and size independently of state presets" {
         // Unknown values fall back gracefully without failing
         let _ = fontlab.fsutil.write_if_changed(p.tui_prefs(), "# comment\nlogo = \"bogus\"\nlogo_size = \"weird\"\n")?
         let (k4, s4) = fontlab.logo.load_prefs_file(p)
-        assert fontlab.logo.id(k4) == "drop"
+        assert fontlab.logo.id(k4) == "heart"
         assert fontlab.logo.size_name(s4) == "auto"
     }
 }

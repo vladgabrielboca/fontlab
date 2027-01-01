@@ -73,20 +73,20 @@ priv fn ascii_lower(s: str) -> str {
 pub fn parse_kind(raw: str) -> Option<LogoKind> {
     let s = ascii_lower(raw.trim().clone())
     match s {
-        "drop" => .Some(.Drop)
-        "blood-drop" => .Some(.Drop)
-        "blood_drop" => .Some(.Drop)
-        "1" => .Some(.Drop)
         "heart" => .Some(.Heart)
         "heart-type" => .Some(.Heart)
         "heart_type" => .Some(.Heart)
-        "2" => .Some(.Heart)
+        "1" => .Some(.Heart)
         "belfry" => .Some(.Belfry)
         "bat" => .Some(.Belfry)
-        "3" => .Some(.Belfry)
+        "2" => .Some(.Belfry)
         "brimstone" => .Some(.Brimstone)
         "metal" => .Some(.Brimstone)
-        "4" => .Some(.Brimstone)
+        "3" => .Some(.Brimstone)
+        "drop" => .Some(.Drop)
+        "blood-drop" => .Some(.Drop)
+        "blood_drop" => .Some(.Drop)
+        "4" => .Some(.Drop)
         _ => .None
     }
 }
@@ -132,7 +132,7 @@ priv fn strip_comment(raw: str) -> str {
 }
 
 pub fn load_prefs_file(p: fontlab.paths.Paths) -> (LogoKind, LogoSize) needs { std.sys.Fs } {
-    let kind = LogoKind.Drop
+    let kind = LogoKind.Heart
     let size = LogoSize.Auto
     let path = p.tui_prefs()
     if !fontlab.fsutil.file_exists(path) {
@@ -186,8 +186,8 @@ pub fn load_prefs(p: fontlab.paths.Paths) -> (LogoKind, LogoSize) needs { std.sy
 
 pub fn from_env() -> (LogoKind, LogoSize) needs { std.sys.Env } {
     let kind: LogoKind = match std.sys.Env.var("FONTLAB_LOGO") {
-        .Some(v) => parse_kind(v) ?? LogoKind.Drop
-        .None => LogoKind.Drop
+        .Some(v) => parse_kind(v) ?? LogoKind.Heart
+        .None => LogoKind.Heart
     }
     let size: LogoSize = match std.sys.Env.var("FONTLAB_LOGO_SIZE") {
         .Some(v) => parse_size(v) ?? LogoSize.Auto
