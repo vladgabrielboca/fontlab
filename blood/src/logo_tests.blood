@@ -123,10 +123,10 @@ test "all four plates parse, pick responsive sizes, and render cleanly" {
         assert full.rows.len() >= 13 && full.rows.len() <= 16
         assert full.width <= 64
 
-        // Medium terminal (28 rows) gets Compact
-        let compact = fontlab.logo.pick_plate(kind, .Auto, 28, 80, 11)
+        // Standard terminal (32 rows) gets TUI-tuned Compact (10-12 rows)
+        let compact = fontlab.logo.pick_plate(kind, .Auto, 32, 80, 11)
         assert fontlab.logo.size_name(compact.size) == "compact"
-        assert compact.rows.len() >= 7 && compact.rows.len() <= 8
+        assert compact.rows.len() >= 10 && compact.rows.len() <= 12
 
         // Tiny terminal (24 rows) gets Mini
         let mini = fontlab.logo.pick_plate(kind, .Auto, 24, 80, 11)
