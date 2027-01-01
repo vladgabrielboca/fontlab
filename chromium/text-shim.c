@@ -3062,7 +3062,7 @@ static const char BROWSER_EXES[][20] = {
 
 // Folders many unrelated programs share. A cef/ folder in one (Arch's cef package installs
 // /usr/lib/cef) says nothing about the programs next to it, such as the desktop portals.
-// Keep in sync with SHARED_DIRS in fontlab/chromium.py.
+// Keep in sync with the shared-dir filter in blood/src/chromium_inspect.blood.
 static int shared_dir(const char *dir) {
   static const char dirs[][24] = {
     "/usr/lib", "/usr/lib64", "/usr/lib32", "/usr/libexec", "/usr/bin",

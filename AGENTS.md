@@ -1,6 +1,6 @@
 # fontlab
 
-Linux font rendering manager driven by `~/.config/fontlab/state.toml`. Active code is native **Blood** (`blood/`) plus a C FreeType hook (`chromium/text-shim.c`) for Chromium, Electron, and CEF. Legacy Python (`fontlab/`, `tests/`) remains intact for reference. Text is grayscale only.
+Linux font rendering manager driven by `~/.config/fontlab/state.toml`. Active code is native **Blood** (`blood/`) plus a C FreeType hook (`chromium/text-shim.c`) for Chromium, Electron, and CEF. Text is grayscale only.
 
 ## Where to look (read only what your task needs)
 
@@ -16,7 +16,6 @@ Linux font rendering manager driven by `~/.config/fontlab/state.toml`. Active co
 blood/                   Native Blood binary (Makefile, package.blood, c/sys.c, src/*.blood)
 chromium/                text-shim.c + Makefile -> fontlab-text-shim.so (preload) & libpango-1.0.so.0 (OS-wide proxy)
 install.sh/uninstall.sh  Build + install ~/.local/bin/fontlab, runtime shims, optional --system proxy
-fontlab/ & tests/        Legacy Python implementation and unittest suite (kept intact)
 ```
 
 ## Core mechanism (how FreeType works in Chromium)
@@ -30,13 +29,12 @@ fontlab/ & tests/        Legacy Python implementation and unittest suite (kept i
 ```bash
 make -C chromium                            # build fontlab-text-shim.so + libpango-1.0.so.0
 make -C blood test && make -C blood         # check, run Blood tests, build blood/fontlab
-python3 -m unittest discover -s tests -v    # legacy Python tests
 ./blood/fontlab doctor                      # verify proxy/shim, hookable apps, live FreeType status
 ```
 
 ## Non-negotiable rules
 
-1. **Never touch live user or system config during tests/research.** Use `paths.for_home(tmp)` (Blood) / `paths.configure(tmp)` (Python). For isolated CLI tests, override `HOME`, `XDG_*`, `GSETTINGS_BACKEND=keyfile`, and unset `DBUS_SESSION_BUS_ADDRESS` and `LD_PRELOAD`.
+1. **Never touch live user or system config during tests/research.** Use `paths.for_home(tmp)` (Blood). For isolated CLI tests, override `HOME`, `XDG_*`, `GSETTINGS_BACKEND=keyfile`, and unset `DBUS_SESSION_BUS_ADDRESS` and `LD_PRELOAD`.
 2. **Never open visible browser windows during tests.** Run `/usr/bin/brave-origin --headless=new` with `--user-data-dir=/tmp/<dir>`, `TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp`, `--remote-debugging-port=<port> about:blank` (never `--screenshot`, which hangs). Test the proxy with `LD_LIBRARY_PATH=$PWD/chromium` and `LD_PRELOAD` unset. Launch with `start_new_session=True`, kill the full process group (`os.killpg`), and confirm no `--headless` processes remain.
 3. **Keep `apply()` idempotent and `.so` updates atomic.** Use `write_if_changed()`, atomic `rename` (`mv -f` on mapped `.so` files to avoid `SIGBUS`), and `fonts.newer_than()` (1s `fc-cache` mtime granularity). Running `apply` twice must print `"already applied"`.
 4. **Preserve fontconfig and shim invariants.** Never edit `/usr/share` (use `<rejectfont><glob>`). Root-owned files change only on `--system` (`/usr/lib/fontlab/libpango-1.0.so.0`, `/etc/ld.so.conf.d/00-fontlab.conf`, `/etc/environment`). Family aliases use `mode="prepend" binding="strong"`. Keep `exec*`/`posix_spawn` hooks async-signal-safe; never export `FONTCONFIG_FILE` session-wide.

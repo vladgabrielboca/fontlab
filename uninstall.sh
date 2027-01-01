@@ -9,17 +9,11 @@ if [ "$(id -u)" -eq 0 ]; then
   exit 1
 fi
 cd "$(dirname "$(realpath "$0")")"
-if [ -x "./blood/fontlab" ]; then
-  ./blood/fontlab uninstall "$@"
-else
-  for arg in "$@"; do
-    if [ "$arg" = "--system" ]; then
-      echo "fontlab: blood/fontlab is not built; remove the OS-wide proxy manually (sudo rm -f /etc/ld.so.conf.d/00-fontlab.conf /usr/lib/fontlab/libpango-1.0.so.0 && sudo ldconfig) or rebuild first." >&2
-      exit 1
-    fi
-  done
-  ./bin/fontlab uninstall "$@"
+if [ ! -x "./blood/fontlab" ]; then
+  echo "fontlab: blood/fontlab is not built; run make -C blood first." >&2
+  exit 1
 fi
+./blood/fontlab uninstall "$@"
 case "${XDG_DATA_HOME-}" in
   /*) DATA_HOME="$XDG_DATA_HOME" ;;
   *)  DATA_HOME="$HOME/.local/share" ;;

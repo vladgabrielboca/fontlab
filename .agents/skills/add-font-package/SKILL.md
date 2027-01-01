@@ -5,7 +5,7 @@ description: Add or modify a font package, weight/darkening builder, or renderin
 
 # Adding or Modifying a Font Package or Setting
 
-Keep CLI, TUI, `apply()`, `preview.compare_setup()`, `availability.Context`, and tests in sync in `blood/src/`. (Update legacy `fontlab/` only if maintaining Python parity.)
+Keep CLI, TUI, `apply()`, `preview.compare_setup()`, `availability.Context`, and tests in sync in `blood/src/`.
 
 ## Checklist
 

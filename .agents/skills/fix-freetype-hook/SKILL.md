@@ -146,7 +146,7 @@ Match the browser's Chromium milestone (`brave --version` / `chrome --version`) 
    ```
 2. Run all unit tests:
    ```bash
-   make -C blood test && make -C blood && python3 -m unittest discover -s tests -v
+   make -C blood test && make -C blood
    ```
 3. Run headless Brave CDP verification (proxy mode via `LD_LIBRARY_PATH=$PWD/chromium`, `LD_PRELOAD` unset):
    - `ft_glyphs > 0`, `skia_fallback == 0` across static font, variable font (`InterVariable` / `Google Sans Flex`), bold, dark/light surfaces, and color emoji (`chroma` intact).
