@@ -802,17 +802,25 @@ priv fn sync_systemd_session_env(p: fontlab.paths.Paths, enabled: bool, qml_nati
     changed
 }
 
-pub fn system_proxy_installed(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+pub fn system_proxy_installed(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs, fontlab.posix.Sys } {
     if !fontlab.fsutil.file_exists(p.system_proxy_so()) {
         return false
     }
     let conf = read_or_empty(p.ld_so_conf_d_file)
+    let has_conf = false
     for line in conf.lines() {
         if line.trim() == p.system_proxy_dir {
-            return true
+            has_conf = true
+            break
         }
     }
-    false
+    if !has_conf {
+        return false
+    }
+    if !p.is_test_home {
+        return fontlab.posix.proxy_in_ldcache(p.system_proxy_so())
+    }
+    true
 }
 
 pub fn staged_proxy_so(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs } {
@@ -830,7 +838,7 @@ pub fn staged_proxy_so(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs
     .None
 }
 
-pub fn system_proxy_pending(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+pub fn system_proxy_pending(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs, fontlab.posix.Sys } {
     let .Some(src) = staged_proxy_so(p) else {
         return false
     }
@@ -842,7 +850,7 @@ pub fn system_proxy_pending(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs }
     a.len() != b.len() || fontlab.fsutil.sha256_hex(a) != fontlab.fsutil.sha256_hex(b)
 }
 
-pub fn install_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn install_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } {
     let .Some(src) = staged_proxy_so(p) else {
         return false
     }
@@ -864,7 +872,7 @@ pub fn install_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool n
     }
     std.sys.arg(mut cmd, "sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "set -e; mkdir -p \"$1\"; install -m755 \"$2\" \"$1/.libpango-1.0.so.0.tmp\"; mv -f \"$1/.libpango-1.0.so.0.tmp\" \"$1/libpango-1.0.so.0\"; printf '%s\\n' \"$1\" > \"$3.tmp\"; chmod 644 \"$3.tmp\"; mv -f \"$3.tmp\" \"$3\"; /sbin/ldconfig")
+    std.sys.arg(mut cmd, "set -e; LDCONFIG=$(command -v ldconfig || ([ -x /sbin/ldconfig ] && echo /sbin/ldconfig) || ([ -x /usr/sbin/ldconfig ] && echo /usr/sbin/ldconfig) || true); [ -n \"$$LDCONFIG\" ] || { echo 'error: ldconfig not found' >&2; exit 1; }; trap 'rm -f \"$1/.libpango-1.0.so.0.$$$$.tmp\" \"$3.$$$$.tmp\"' EXIT; mkdir -p \"$1\"; install -m755 \"$2\" \"$1/.libpango-1.0.so.0.$$$$.tmp\"; mv -f \"$1/.libpango-1.0.so.0.$$$$.tmp\" \"$1/libpango-1.0.so.0\"; printf '%s\\n' \"$1\" > \"$3.$$$$.tmp\"; chmod 644 \"$3.$$$$.tmp\"; mv -f \"$3.$$$$.tmp\" \"$3\"; \"$$LDCONFIG\"")
     std.sys.arg(mut cmd, "_")
     std.sys.arg(mut cmd, p.system_proxy_dir.clone())
     std.sys.arg(mut cmd, src)
@@ -874,7 +882,10 @@ pub fn install_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool n
         cmd.stderr = .Inherit
     }
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
-    output_ok(out)
+    if !output_ok(out) {
+        return false
+    }
+    system_proxy_installed(p)
 }
 
 pub fn remove_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
@@ -892,7 +903,7 @@ pub fn remove_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool ne
     }
     std.sys.arg(mut cmd, "sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "set -e; rm -f \"$1\" \"$2\"; rmdir \"$3\" 2>/dev/null || true; /sbin/ldconfig")
+    std.sys.arg(mut cmd, "set -e; LDCONFIG=$(command -v ldconfig || ([ -x /sbin/ldconfig ] && echo /sbin/ldconfig) || ([ -x /usr/sbin/ldconfig ] && echo /usr/sbin/ldconfig) || true); rm -f \"$1\" \"$2\"; rmdir \"$3\" 2>/dev/null || true; [ -n \"$$LDCONFIG\" ] && \"$$LDCONFIG\"")
     std.sys.arg(mut cmd, "_")
     std.sys.arg(mut cmd, p.ld_so_conf_d_file.clone())
     std.sys.arg(mut cmd, p.system_proxy_so())
@@ -905,15 +916,14 @@ pub fn remove_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool ne
     output_ok(out)
 }
 
-pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let had_qml = session_qml_env_enabled(p)
     let env_d = p.environment_d_conf()
     let env_text = environment_d_text(p, on, qml_native)
     let changed = false
     match env_text {
         .Some(t) => {
-            let ch = fontlab.fsutil.write_if_changed(env_d, t) catch { std.sys.IoError { .. } => false }
-            if ch {
+            if fontlab.fsutil.write_if_changed(env_d, t)? {
                 changed = true
             }
         }
@@ -931,8 +941,7 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
                 let old = read_or_empty(pconf)
                 let new = fontlab.fsutil.replace_block(old, "# fontlab start", "# fontlab end", .Some(block))
                 if new != old {
-                    let ch = fontlab.fsutil.write_if_changed(pconf, new) catch { std.sys.IoError { .. } => false }
-                    if ch {
+                    if fontlab.fsutil.write_if_changed(pconf, new)? {
                         changed = true
                     }
                 }
@@ -944,8 +953,7 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
                 let new = fontlab.fsutil.replace_block(old, "# fontlab start", "# fontlab end", .None)
                 if new != old {
                     if !new.is_empty() {
-                        let ch = fontlab.fsutil.write_if_changed(pconf, new) catch { std.sys.IoError { .. } => false }
-                        if ch {
+                        if fontlab.fsutil.write_if_changed(pconf, new)? {
                             changed = true
                         }
                     } else {
@@ -971,7 +979,7 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
     changed
 }
 
-pub fn apply_with(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool, ft_darken: bool, curve: Option<[i32; 8]>, gs_all: Option<Map<str, str>>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn apply_with(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool, ft_darken: bool, curve: Option<[i32; 8]>, gs_all: Option<Map<str, str>>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { std.sys.IoError } {
     let qml_native = sv(st, "qml_native_text", "off") == "on"
     let changed = false
     if !shim {
@@ -981,7 +989,7 @@ pub fn apply_with(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool, ft_dark
         if fontlab.fsutil.remove_file(p.chromium_fonts_conf()) {
             changed = true
         }
-        if apply_session_env(p, false, qml_native) {
+        if apply_session_env(p, false, qml_native)? {
             changed = true
         }
         return changed
@@ -1010,16 +1018,16 @@ pub fn apply_with(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool, ft_dark
             }
         }
     }
-    // When the OS-wide libpango-1.0.so.0 ELF proxy is installed, drop LD_PRELOAD completely
-    // so non-GUI / CLI processes pay zero startup overhead.
+    // When the OS-wide libpango-1.0.so.0 ELF proxy is installed and verified in ld.so.cache,
+    // drop LD_PRELOAD completely so non-GUI / CLI processes pay zero startup overhead.
     let use_preload = !system_proxy_installed(p)
-    if apply_session_env(p, use_preload, qml_native) {
+    if apply_session_env(p, use_preload, qml_native)? {
         changed = true
     }
     changed
 }
 
-pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, shim: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { std.sys.IoError } {
     let ft_darken = fontlab.fontconfig.freetype_darkening_on(p, st)
     let curve = darkening_curve(p, st)
     let gs_all: Option<Map<str, str>> = if !p.is_test_home { fontlab.desktop.gsettings_all() } else { .None }
@@ -1034,7 +1042,8 @@ pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.F
     if fontlab.fsutil.remove_file(p.chromium_fonts_conf()) {
         changed = true
     }
-    if apply_session_env(p, false, false) {
+    let env_ch = apply_session_env(p, false, false) catch { std.sys.IoError { .. } => false }
+    if env_ch {
         changed = true
     }
     changed
@@ -1142,14 +1151,19 @@ pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool nee
         std.sys.Fs.write(tmp, bytes) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not write $tmp" } }
         let built_proxy = std.path.join(d, "libpango-1.0.so.0")
         if fontlab.fsutil.is_file(built_proxy) {
-            try {
-                let pbytes = std.sys.Fs.read(built_proxy)?
-                let ptmp = "${p.runtime_proxy_so()}.$pid.tmp"
-                std.sys.Fs.write(ptmp, pbytes)?
-                let _ = fontlab.posix.chmod(ptmp, 0o755)
-                std.sys.Fs.rename(ptmp, p.runtime_proxy_so())?
-            } catch {
-                std.sys.IoError { .. } => ()
+            let ptmp = "${p.runtime_proxy_so()}.$pid.tmp"
+            defer fontlab.fsutil.remove_file(ptmp)
+            let pbytes = std.sys.Fs.read(built_proxy) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not read $built_proxy" }
+            }
+            std.sys.Fs.write(ptmp, pbytes) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not write $ptmp" }
+            }
+            if !fontlab.posix.chmod(ptmp, 0o755) {
+                fail ShimBuildError { message: "shim build failed: could not chmod $ptmp" }
+            }
+            std.sys.Fs.rename(ptmp, p.runtime_proxy_so()) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not install ${p.runtime_proxy_so()}" }
             }
         }
     } else {
@@ -1172,9 +1186,64 @@ pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool nee
         argv.push("-o")
         argv.push(tmp.clone())
         argv.push(c_file.clone())
+        argv.push("-ldl")
+        argv.push("-pthread")
         let out = run_argv(argv) catch { std.sys.IoError { .. } => fail ShimBuildError { message: "shim build failed: could not run cc" } }
         if !output_ok(out) {
             fail ShimBuildError { message: build_error_message("shim build failed: ", out) }
+        }
+        if fontlab.posix.real_pango_path() is .Some(real_pango) {
+            let stub = std.path.join(p.runtime_dir(), ".pango-stub.$pid.so")
+            let ptmp = "${p.runtime_proxy_so()}.$pid.tmp"
+            defer fontlab.fsutil.remove_file(stub)
+            defer fontlab.fsutil.remove_file(ptmp)
+            let stub_argv: Vec<str> = [
+                "cc", "-shared", "-x", "c", "/dev/null",
+                "-Wl,-soname,$real_pango", "-o", stub.clone(),
+            ]
+            let sout = run_argv(stub_argv) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "proxy build failed: could not run cc" }
+            }
+            if !output_ok(sout) {
+                fail ShimBuildError { message: build_error_message("proxy stub build failed: ", sout) }
+            }
+            let pargv: Vec<str> = ["cc", "-Os", "-Wall", "-Wextra"]
+            if fontlab.posix.arch_is_x86_64() {
+                pargv.push("-fcf-protection=branch")
+            }
+            pargv.push("-fvisibility=hidden")
+            pargv.push("-ffunction-sections")
+            pargv.push("-fdata-sections")
+            pargv.push("-fno-asynchronous-unwind-tables")
+            pargv.push("-fno-ident")
+            pargv.push("-shared")
+            pargv.push("-fPIC")
+            pargv.push("-DFONTLAB_PANGO_PROXY")
+            pargv.push("-Wl,-soname,libpango-1.0.so.0")
+            pargv.push("-Wl,--no-as-needed")
+            pargv.push(stub.clone())
+            pargv.push("-Wl,--gc-sections")
+            pargv.push("-Wl,--as-needed")
+            pargv.push("-Wl,-Bsymbolic-functions")
+            pargv.push("-Wl,-z,lazy")
+            pargv.push("-s")
+            pargv.push("-o")
+            pargv.push(ptmp.clone())
+            pargv.push(c_file.clone())
+            pargv.push("-ldl")
+            pargv.push("-pthread")
+            let pout = run_argv(pargv) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "proxy build failed: could not run cc" }
+            }
+            if !output_ok(pout) {
+                fail ShimBuildError { message: build_error_message("proxy build failed: ", pout) }
+            }
+            if !fontlab.posix.chmod(ptmp, 0o755) {
+                fail ShimBuildError { message: "proxy build failed: could not chmod $ptmp" }
+            }
+            std.sys.Fs.rename(ptmp, p.runtime_proxy_so()) catch {
+                std.sys.IoError { .. } => fail ShimBuildError { message: "proxy build failed: could not install ${p.runtime_proxy_so()}" }
+            }
         }
     }
     if !fontlab.posix.chmod(tmp, 0o755) {

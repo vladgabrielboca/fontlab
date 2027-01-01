@@ -152,6 +152,17 @@ test "desktop apply_environment is a no-op when already aligned" {
     }
 }
 
+test "desktop apply_environment refuses to overwrite when existing file is unreadable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-desktop-unreadable-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        // Make environment_file a directory so read_text_lossy fails with IoError.
+        std.sys.Fs.make_dir_all(p.environment_file)?
+        assert !fontlab.desktop.apply_environment(p, env_st("strong", "keep"), false)
+    }
+}
+
 test "desktop gsettings_values sets grayscale manual and hinting" {
     let slight = fontlab.desktop.gsettings_values(hinting_st("slight"))
     assert slight.len() == 3

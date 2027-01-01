@@ -62,3 +62,24 @@ test "state read/write and presets in TempDir" {
         assert fontlab.state.list_presets(p).is_empty()
     }
 }
+
+test "paths.from_env never falls back to filesystem root when HOME is unset" {
+    provide { std.sys.Env.Test, std.sys.SystemProcess, std.sys.SystemFs, fontlab.posix.Sys } {
+        let p = fontlab.paths.from_env()
+        assert p.home != "/"
+        assert p.config_root != "/.config"
+        if fontlab.posix.home_dir() is .Some(pw_home) {
+            assert p.home == pw_home
+        }
+    }
+}
+
+test "posix real_pango_path and ldcache checks" {
+    provide { fontlab.posix.Sys } {
+        if fontlab.posix.real_pango_path() is .Some(rp) {
+            assert rp.starts_with("/")
+            assert !rp.contains("/fontlab/")
+        }
+        assert !fontlab.posix.proxy_in_ldcache("/nonexistent/fontlab/libpango-1.0.so.0")
+    }
+}

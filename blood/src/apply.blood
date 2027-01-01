@@ -45,28 +45,30 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
 
     let proxy_installed_now = false
+    let proxy_install_failed = false
     if system && fontlab.chromium_conf.system_proxy_pending(p) {
         _on_progress("os-proxy")
         if fontlab.chromium_conf.install_system_proxy(p, true) {
             report.changed.push("os-proxy")
             proxy_installed_now = true
         } else {
-            report.notices.push("OS-wide Chromium proxy (${p.system_proxy_so()}) needs sudo: run fontlab apply --system")
+            proxy_install_failed = true
+            report.notices.push("OS-wide Chromium proxy (${p.system_proxy_so()}) could not be updated (sudo failed or ldconfig unavailable)")
         }
     }
 
     let ctx = fontlab.availability.detect(p)
     let has_shim = ctx.shim
     let (eff, ctx_notices) = ctx.effective(st)
-    report.notices = ctx_notices
+    for n in ctx_notices {
+        report.notices.push(n.clone())
+    }
     if proxy_installed_now {
         report.notices.push("OS-wide Chromium proxy installed (${p.system_proxy_so()}): LD_PRELOAD removed; restart Chromium/Electron apps")
+    } else if !proxy_install_failed && ctx.system_proxy && fontlab.chromium_conf.system_proxy_pending(p) {
+        report.notices.push("OS-wide Chromium proxy (${p.system_proxy_so()}) is older than staged build: run fontlab apply --system")
     } else if shim_rebuilt {
-        if ctx.system_proxy && fontlab.chromium_conf.system_proxy_pending(p) {
-            report.notices.push("Chromium proxy rebuilt: run fontlab apply --system to update ${p.system_proxy_so()}")
-        } else {
-            report.notices.push("Chromium shim rebuilt: restart Chromium/Electron apps to load the new shim")
-        }
+        report.notices.push("Chromium shim rebuilt: restart Chromium/Electron apps to load the new shim")
     } else if shim_no_cc {
         report.notices.push("Chromium shim source changed, but no C compiler (cc) was found")
     }
@@ -161,7 +163,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     let had_session_env = fontlab.chromium_conf.session_env_enabled(p)
     let had_qml_env = fontlab.chromium_conf.session_qml_env_enabled(p)
     let chromium_changed = fontlab.chromium_conf.apply_with(p, eff, has_shim, ft_darken, curve, gs_all) catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, path } => fail ApplyError { message: "chromium: ${kind} (${path})" }
     }
     if chromium_changed {
         report.changed.push("chromium")
@@ -179,17 +181,20 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
 
     _on_progress("gsettings")
     if !p.is_test_home {
-        let gsettings_changed = fontlab.desktop.apply_gsettings_from(eff, gs_all) catch {
-            fontlab.desktop.DesktopError { .. } => false
+        let gs_res = fontlab.desktop.apply_gsettings_checked(eff, gs_all) catch {
+            fontlab.desktop.DesktopError { message } => fail ApplyError { message: "gsettings: ${message}" }
         }
-        if gsettings_changed {
+        if gs_res.0 {
             report.changed.push("gsettings")
+        }
+        if gs_res.1 is .Some(gs_note) {
+            report.notices.push(gs_note)
         }
     }
 
     _on_progress("gtk4")
     let gtk4_changed = fontlab.desktop.apply_gtk4_settings(p, eff) catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, path } => fail ApplyError { message: "gtk4: ${kind} (${path})" }
     }
     if gtk4_changed {
         report.changed.push("gtk4")
@@ -201,9 +206,13 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     }
 
     if fontlab.desktop.environment_pending(p, eff) {
-        if fontlab.desktop.apply_environment(p, eff, system) {
-            report.changed.push("/etc/environment")
-            report.notices.push("/etc/environment changed: log out and back in to see it")
+        if system {
+            if fontlab.desktop.apply_environment(p, eff, true) {
+                report.changed.push("/etc/environment")
+                report.notices.push("/etc/environment changed: log out and back in to see it")
+            } else {
+                report.notices.push("/etc/environment could not be updated (sudo failed or cancelled)")
+            }
         } else {
             report.notices.push("/etc/environment needs sudo: press ! in fontlab, or run: fontlab apply --system")
         }

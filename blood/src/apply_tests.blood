@@ -355,3 +355,78 @@ test "update refuses non-git checkout" {
         assert pull_message.contains("not a git checkout")
     }
 }
+
+test "update strip_deleted_suffix, rebuild_pending, and missing compiler failure" {
+    assert fontlab.update.strip_deleted_suffix("/tmp/fontlab (deleted)") == "/tmp/fontlab"
+    assert fontlab.update.strip_deleted_suffix("/tmp/fontlab") == "/tmp/fontlab"
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-upd-pending-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        assert !fontlab.update.has_rebuild_pending(p)
+        fontlab.update.mark_rebuild_pending(p, "1111111111111111111111111111111111111111")
+        assert fontlab.update.has_rebuild_pending(p)
+        fontlab.update.clear_rebuild_pending(p)
+        assert !fontlab.update.has_rebuild_pending(p)
+
+        // With blood/package.blood present and no compiler in PATH or HOME, rebuild_self must fail loudly.
+        let repo = std.path.join(tmp.path(), "repo")
+        touch_file(std.path.join(repo, "blood/package.blood"))?
+        p.repo_dir = repo
+        let err = ""
+        let _ = fontlab.update.rebuild_self(p, { _m => () }) catch {
+            fontlab.update.UpdateError { message } => {
+                err = message
+                fontlab.update.RebuildOutcome.NotApplicable
+            }
+        }
+        assert err.contains("no Blood compiler")
+    }
+}
+
+test "apply propagates gtk4 write failure instead of reporting already applied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-err-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        // Make gtk4_settings path a directory so write fails with IoError.
+        std.sys.Fs.make_dir_all(p.gtk4_settings())?
+        let err = ""
+        let _ = fontlab.apply.apply(p, fontlab.settings.defaults(), false, { _m => () }) catch {
+            fontlab.apply.ApplyError { message } => {
+                err = message
+                fontlab.apply.Report { changed: [], notices: [] }
+            }
+        }
+        assert err.contains("gtk4")
+    }
+}
+
+test "apply preserves pending proxy notice and gates /etc/environment on --system" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-notices-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        // Install proxy v1, then stage proxy v2 so system_proxy_pending is true.
+        std.sys.Fs.make_dir_all(p.runtime_dir())?
+        touch_file(p.shim())?
+        std.sys.Fs.write(p.runtime_proxy_so(), std.bytes.of_str("proxy-v1"))?
+        assert fontlab.chromium_conf.install_system_proxy(p, true)
+        std.sys.Fs.write(p.runtime_proxy_so(), std.bytes.of_str("proxy-v2-newer"))?
+
+        let st = fontlab.settings.defaults()
+        st.insert("freetype_darkening", "strong")
+        let rep = fontlab.apply.apply(p, st, false, { _m => () })?
+        let saw_proxy_note = false
+        let saw_env_note = false
+        for n in rep.notices {
+            if n.contains("older than staged build") { saw_proxy_note = true }
+            if n.contains("/etc/environment needs sudo") { saw_env_note = true }
+        }
+        assert saw_proxy_note
+        assert saw_env_note
+        assert !rep.changed.contains("/etc/environment")
+        assert !fontlab.fsutil.file_exists(p.environment_file)
+    }
+}

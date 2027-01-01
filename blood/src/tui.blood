@@ -67,6 +67,7 @@ priv struct Screen {
     global_keys: str
     update_status: Option<fontlab.update.UpdateStatus>
     reload_message: Option<str>
+    reload_path: Option<str>
 }
 
 // --- small text/ansi helpers -------------------------------------------------
@@ -529,6 +530,7 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
         global_keys: gk,
         update_status: .None,
         reload_message: .None,
+        reload_path: .None,
     }
     s.refresh_ctx()
     s.rebuild_apps_tab(.None)
@@ -1113,6 +1115,7 @@ priv fn Screen.pick(mut s: Screen, title: str, choices: Vec<str>, current: Optio
         write_raw(draw_box_overlay(title, choices, max_content, sel.to_i64(), top))
         let k = read_key_blocking()
         if k == fontlab.posix.KEY_RESIZE { continue }
+        if k == fontlab.posix.KEY_EOF || k == 3 { return .None }
         if k == fontlab.posix.KEY_UP || k == 107 {
             if sel > 0 { sel -= 1 }
         } else if k == fontlab.posix.KEY_DOWN || k == 106 {
@@ -1144,6 +1147,7 @@ priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std
         write_raw(draw_box_overlay(title, lines, box_content, -1, 0))
         let k = read_key_blocking()
         if k == fontlab.posix.KEY_RESIZE { continue }
+        if k == fontlab.posix.KEY_EOF || k == 3 { return false }
         if k == 121 || k == 89 { return true }
         if k == 110 || k == 78 || k == 27 || k == 113 { return false }
     }
@@ -1177,7 +1181,7 @@ priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, font
         let out = "\x1b[${row + 1};1H\x1b[2K$attr\x1b[${row + 1};${col + 1}H"
         write_raw(out)
         let k = read_key_blocking()
-        if k == 27 {
+        if k == 27 || k == 3 || k == fontlab.posix.KEY_EOF {
             break
         }
         if k == 10 || k == 13 {
@@ -1553,6 +1557,9 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
     s.error = .None
     s.status = "updating fontlab"
     s.draw()
+    let pre_self_p = fontlab.update.strip_deleted_suffix(
+        std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" },
+    )
     let res = fontlab.update.pull_update(s.p, .None, { _msg => () }) catch {
         fontlab.update.UpdateError { message } => {
             s.busy = false
@@ -1562,8 +1569,9 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
         }
     }
     s.update_status = .None
-    if res.updated {
-        let _ = fontlab.update.rebuild_self(s.p, { _msg => () }) catch {
+    if res.updated || fontlab.update.has_rebuild_pending(s.p) {
+        fontlab.update.mark_rebuild_pending(s.p, res.new_sha)
+        let outcome = fontlab.update.rebuild_self(s.p, { _msg => () }) catch {
             fontlab.update.UpdateError { message } => {
                 s.busy = false
                 s.error = .Some(message)
@@ -1571,15 +1579,26 @@ priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
                 return
             }
         }
-        let n = res.commits.len()
-        let suffix = if n == 0 {
-            ""
-        } else if n == 1 {
-            " (1 commit)"
+        let bin_path = match outcome {
+            .Rebuilt(out) => out
+            .NotApplicable => pre_self_p
+        }
+        if !bin_path.is_empty() {
+            s.reload_path = .Some(bin_path)
+        }
+        if res.updated {
+            let n = res.commits.len()
+            let suffix = if n == 0 {
+                ""
+            } else if n == 1 {
+                " (1 commit)"
+            } else {
+                " ($n commits)"
+            };
+            s.reload_message = .Some("updated ${first7(res.old_sha)} → ${first7(res.new_sha)}$suffix")
         } else {
-            " ($n commits)"
-        };
-        s.reload_message = .Some("updated ${first7(res.old_sha)} → ${first7(res.new_sha)}$suffix")
+            s.reload_message = .Some("rebuilt fontlab (${first7(res.new_sha)})")
+        }
     } else {
         if fontlab.chromium_conf.shim_stale(s.p, s.p.chromium_src_dir()) {
             s.request_apply()
@@ -1777,8 +1796,11 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
         s.sudo_apply()
         return true
     }
-    if k == 113 {
+    if k == 113 || k == 3 {
         if s.busy || s.pending_apply {
+            if k == 3 {
+                return false
+            }
             s.message = "still working, wait a moment"
             return true
         }
@@ -1833,6 +1855,9 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         }
         let timeout: i32 = if s.pending_apply && !s.busy { 50 } else { 250 }
         let k = fontlab.posix.term_read_key(timeout)
+        if k == fontlab.posix.KEY_EOF {
+            break
+        }
         if k == fontlab.posix.KEY_RESIZE {
             dirty = true
             continue
@@ -1849,7 +1874,12 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
                 s.stop_previews()
                 let _ = fontlab.posix.term_leave_raw()
                 write_raw("$SHOW_CURSOR$LEAVE_ALT")
-                let self_p = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+                let self_p = match s.reload_path {
+                    .Some(rp) => rp.clone()
+                    .None => fontlab.update.strip_deleted_suffix(
+                        std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" },
+                    )
+                }
                 let exec_ok = if !self_p.is_empty() {
                     fontlab.posix.exec_self(self_p, msg)
                 } else {
@@ -1859,6 +1889,7 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
                     let _ = fontlab.posix.term_enter_raw()
                     write_raw("$ENTER_ALT$HIDE_CURSOR")
                     s.reload_message = .None
+                    s.reload_path = .None
                     s.message = "updated; restart fontlab to use the new version"
                 }
                 continue

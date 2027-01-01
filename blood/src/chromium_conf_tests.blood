@@ -324,10 +324,10 @@ test "chromium_conf session env apply and qml" {
         let uwsm = p.session_env_conf()
         write_text(uwsm, "export FOO=1\n")?
 
-        assert !fontlab.chromium_conf.apply_session_env(p, false, false)
+        assert !fontlab.chromium_conf.apply_session_env(p, false, false)?
         assert !fontlab.fsutil.file_exists(p.environment_d_conf())
 
-        assert fontlab.chromium_conf.apply_session_env(p, true, false)
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
         assert fontlab.fsutil.file_exists(p.environment_d_conf())
         assert (fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }).contains(p.shim())
         assert fontlab.chromium_conf.session_env_enabled(p)
@@ -336,22 +336,22 @@ test "chromium_conf session env apply and qml" {
         let conf_text = fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }
         assert conf_text.starts_with("export FOO=1\n")
         assert conf_text.contains(p.shim())
-        assert !fontlab.chromium_conf.apply_session_env(p, true, false)
+        assert !fontlab.chromium_conf.apply_session_env(p, true, false)?
 
         let good = conf_text.clone()
         let older = std.text.replace(good.clone(), fontlab.chromium_conf.SESSION_START, "# fontlab start: an older first line")
         write_text(uwsm, older)?
-        assert fontlab.chromium_conf.apply_session_env(p, true, false)
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
         assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == good
         assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }).count("# fontlab start") == 1
 
-        assert fontlab.chromium_conf.apply_session_env(p, false, false)
+        assert fontlab.chromium_conf.apply_session_env(p, false, false)?
         assert !fontlab.fsutil.file_exists(p.environment_d_conf())
         assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
         assert !fontlab.chromium_conf.session_env_enabled(p)
         assert !fontlab.chromium_conf.uwsm_env_enabled(p)
 
-        assert fontlab.chromium_conf.apply_session_env(p, false, true)
+        assert fontlab.chromium_conf.apply_session_env(p, false, true)?
         let qml_env = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
         assert qml_env.contains("QML_DISABLE_DISTANCEFIELD=1\n")
         assert qml_env.contains("QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n")
@@ -361,15 +361,15 @@ test "chromium_conf session env apply and qml" {
         let qml_conf = fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }
         assert qml_conf.contains("export QML_DISABLE_DISTANCEFIELD=\"1\"\n")
         assert !qml_conf.contains("LD_PRELOAD")
-        assert !fontlab.chromium_conf.apply_session_env(p, false, true)
+        assert !fontlab.chromium_conf.apply_session_env(p, false, true)?
 
-        assert fontlab.chromium_conf.apply_session_env(p, true, true)
+        assert fontlab.chromium_conf.apply_session_env(p, true, true)?
         let both_env = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
         assert both_env.contains("LD_PRELOAD=") && both_env.contains("QML_DISABLE_DISTANCEFIELD=1\n")
         assert fontlab.chromium_conf.session_env_enabled(p)
         assert fontlab.chromium_conf.session_qml_env_enabled(p)
 
-        assert fontlab.chromium_conf.apply_session_env(p, true, false)
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
         let shim_only = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
         assert shim_only.contains("LD_PRELOAD=")
         assert !shim_only.contains("QML_DISABLE_DISTANCEFIELD")
@@ -378,7 +378,7 @@ test "chromium_conf session env apply and qml" {
         assert !fontlab.chromium_conf.session_qml_env_enabled(p)
         assert fontlab.chromium_conf.session_env_enabled(p)
 
-        assert fontlab.chromium_conf.apply_session_env(p, false, false)
+        assert fontlab.chromium_conf.apply_session_env(p, false, false)?
         assert !fontlab.fsutil.file_exists(p.environment_d_conf())
         assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
     }
@@ -561,5 +561,34 @@ test "chromium_conf truetype curve, HINT_NONE, and OS-wide libpango proxy drop L
         // Remove OS-wide proxy cleanly
         assert fontlab.chromium_conf.remove_system_proxy(p, true)
         assert !fontlab.chromium_conf.system_proxy_installed(p)
+    }
+}
+
+test "chromium_conf cc fallback builds both shim and proxy and propagates session env errors" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cc-fallback-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // No Makefile in src -> forces the direct `cc` fallback path.
+        let src = std.path.join(tmp.path(), "src-no-make")
+        std.sys.Fs.make_dir_all(src)?
+        write_text(std.path.join(src, "text-shim.c"), "int fontlab_dummy_cc(void) { return 42; }\n")?
+        assert fontlab.chromium_conf.build_shim(p, src, false)?
+        assert fontlab.fsutil.file_exists(p.shim())
+        if fontlab.posix.real_pango_path().is_some() {
+            assert fontlab.fsutil.file_exists(p.runtime_proxy_so())
+        }
+
+        // Make environment.d target a directory -> apply_session_env must propagate IoError.
+        std.sys.Fs.make_dir_all(p.environment_d_conf())?
+        let failed = false
+        let _ = fontlab.chromium_conf.apply_session_env(p, true, false) catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                false
+            }
+        }
+        assert failed
     }
 }

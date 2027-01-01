@@ -8,6 +8,12 @@ cd "$(dirname "$(realpath "$0")")"
 if [ -x "./blood/fontlab" ]; then
   ./blood/fontlab uninstall "$@"
 else
+  for arg in "$@"; do
+    if [ "$arg" = "--system" ]; then
+      echo "fontlab: blood/fontlab is not built; remove the OS-wide proxy manually (sudo rm -f /etc/ld.so.conf.d/00-fontlab.conf /usr/lib/fontlab/libpango-1.0.so.0 && sudo ldconfig) or rebuild first." >&2
+      exit 1
+    fi
+  done
   ./bin/fontlab uninstall "$@"
 fi
 case "${XDG_DATA_HOME-}" in

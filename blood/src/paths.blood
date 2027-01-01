@@ -38,11 +38,25 @@ priv fn detect_repo_dir() -> str needs { std.sys.Process, std.sys.Fs } {
     ""
 }
 
-pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? "/"
-    let cfg = xdg_or("XDG_CONFIG_HOME", std.path.join(home, ".config"))
-    let data = xdg_or("XDG_DATA_HOME", std.path.join(home, ".local/share"))
-    let cache = xdg_or("XDG_CACHE_HOME", std.path.join(home, ".cache"))
+priv fn resolve_home() -> str needs { std.sys.Env, fontlab.posix.Sys } {
+    if std.sys.Env.var("HOME") is .Some(v) {
+        if v.starts_with("/") {
+            return v
+        }
+    }
+    if fontlab.posix.home_dir() is .Some(pw) {
+        if pw.starts_with("/") {
+            return pw
+        }
+    }
+    ""
+}
+
+pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs, fontlab.posix.Sys } {
+    let home = resolve_home()
+    let cfg = xdg_or("XDG_CONFIG_HOME", if home.is_empty() { "" } else { std.path.join(home, ".config") })
+    let data = xdg_or("XDG_DATA_HOME", if home.is_empty() { "" } else { std.path.join(home, ".local/share") })
+    let cache = xdg_or("XDG_CACHE_HOME", if home.is_empty() { "" } else { std.path.join(home, ".cache") })
     let repo = detect_repo_dir()
     Paths {
         home: home,

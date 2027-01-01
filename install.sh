@@ -13,6 +13,7 @@ esac
 RUNTIME="$DATA_HOME/fontlab/runtime"
 
 command -v fc-cache >/dev/null || { echo "fontlab needs fontconfig (fc-cache)." >&2; exit 1; }
+command -v make >/dev/null || { echo "fontlab needs make to build." >&2; exit 1; }
 
 BLOOD_BIN="$(command -v blood 2>/dev/null || true)"
 if [ -z "$BLOOD_BIN" ] && [ -x "$HOME/.blood/bin/blood" ]; then

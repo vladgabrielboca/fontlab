@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -111,9 +114,14 @@ static void *batch_worker(void *arg) {
 
 int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int32_t warm, int32_t *out, int32_t max_n) {
     if (!so_path || !paths_nl || !out || max_n <= 0) return 0;
-    const char *prev_warm = getenv("FONTLAB_WARM_CACHE");
-    char *saved_warm = prev_warm ? strdup(prev_warm) : NULL;
-    if (warm) setenv("FONTLAB_WARM_CACHE", "1", 1);
+    int32_t ret = 0;
+    char *saved_warm = NULL;
+    int warm_set = 0;
+    char *copy = NULL;
+    struct batch_item *items = NULL;
+    pthread_t *threads = NULL;
+    int *started = NULL;
+
     struct stat st;
     if (stat(so_path, &st) != 0) {
         for (int32_t i = 0; i < max_n; i++) out[i] = -100;
@@ -145,16 +153,22 @@ int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int3
     fn = cached_fn;
     pthread_mutex_unlock(&probe_lock);
 
-    char *copy = strdup(paths_nl);
-    if (!copy) return 0;
-    int32_t n = 0;
-    struct batch_item *items = calloc((size_t)max_n, sizeof *items);
-    pthread_t *threads = calloc((size_t)max_n, sizeof *threads);
-    int *started = calloc((size_t)max_n, sizeof *started);
-    if (!items || !threads || !started) {
-        free(copy); free(items); free(threads); free(started);
-        return 0;
+    copy = strdup(paths_nl);
+    items = calloc((size_t)max_n, sizeof *items);
+    threads = calloc((size_t)max_n, sizeof *threads);
+    started = calloc((size_t)max_n, sizeof *started);
+    if (!copy || !items || !threads || !started) {
+        goto done;
     }
+
+    if (warm) {
+        const char *prev_warm = getenv("FONTLAB_WARM_CACHE");
+        if (prev_warm) saved_warm = strdup(prev_warm);
+        setenv("FONTLAB_WARM_CACHE", "1", 1);
+        warm_set = 1;
+    }
+
+    int32_t n = 0;
     char *p = copy;
     while (*p && n < max_n) {
         char *nl = strchr(p, '\n');
@@ -177,16 +191,19 @@ int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int3
         if (started[i]) pthread_join(threads[i], NULL);
         out[i] = items[i].result;
     }
+    ret = n;
+
+done:
     free(started);
     free(threads);
     free(items);
     free(copy);
-    if (warm) {
+    if (warm_set) {
         if (saved_warm) setenv("FONTLAB_WARM_CACHE", saved_warm, 1);
         else unsetenv("FONTLAB_WARM_CACHE");
     }
     free(saved_warm);
-    return n;
+    return ret;
 }
 
 int32_t fontlab_killpg(int32_t pid, int32_t sig) {
@@ -199,11 +216,66 @@ int32_t fontlab_isatty(int32_t fd) {
 }
 
 static struct termios orig_termios;
-static int raw_active = 0;
+static struct termios raw_termios;
+static volatile sig_atomic_t raw_active = 0;
 static volatile sig_atomic_t winch_flag = 0;
+static struct sigaction old_sa_winch;
+static struct sigaction old_sa_int;
+static struct sigaction old_sa_term;
+static struct sigaction old_sa_hup;
+static struct sigaction old_sa_quit;
+static struct sigaction old_sa_tstp;
+static struct sigaction old_sa_cont;
+static int sigs_installed = 0;
 
 static void handle_winch(int sig) {
     (void)sig;
+    winch_flag = 1;
+}
+
+static void term_restore_async_safe(void) {
+    if (raw_active) {
+        raw_active = 0;
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+        static const char seq[] = "\x1b[?25h\x1b[?1049l";
+        ssize_t r = write(STDOUT_FILENO, seq, sizeof(seq) - 1);
+        (void)r;
+    }
+}
+
+static void handle_fatal_sig(int sig) {
+    term_restore_async_safe();
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void handle_tstp(int sig) {
+    (void)sig;
+    term_restore_async_safe();
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &dfl, NULL);
+    raise(SIGTSTP);
+}
+
+static void handle_cont(int sig) {
+    (void)sig;
+    if (!raw_active) {
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_termios) == 0) {
+            raw_active = 1;
+            static const char seq[] = "\x1b[?1049h\x1b[?25l";
+            ssize_t r = write(STDOUT_FILENO, seq, sizeof(seq) - 1);
+            (void)r;
+        }
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_tstp;
+    sigaction(SIGTSTP, &sa, NULL);
     winch_flag = 1;
 }
 
@@ -211,23 +283,43 @@ int32_t fontlab_term_enter_raw(void) {
     if (raw_active) return 0;
     if (!isatty(STDIN_FILENO)) return -1;
     if (tcgetattr(STDIN_FILENO, &orig_termios) != 0) return -1;
-    struct termios raw = orig_termios;
-    raw.c_iflag &= ~(uint32_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    raw.c_oflag &= ~(uint32_t)(OPOST);
-    raw.c_cflag |= (uint32_t)(CS8);
-    raw.c_lflag &= ~(uint32_t)(ECHO | ICANON | IEXTEN | ISIG);
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 0;
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return -1;
+    raw_termios = orig_termios;
+    raw_termios.c_iflag &= ~(uint32_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw_termios.c_oflag &= ~(uint32_t)(OPOST);
+    raw_termios.c_cflag |= (uint32_t)(CS8);
+    raw_termios.c_lflag &= ~(uint32_t)(ECHO | ICANON | IEXTEN | ISIG);
+    raw_termios.c_cc[VMIN] = 0;
+    raw_termios.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios) != 0) return -1;
+    raw_active = 1;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_winch;
-    sigaction(SIGWINCH, &sa, NULL);
-    raw_active = 1;
+    sigaction(SIGWINCH, &sa, &old_sa_winch);
+    sa.sa_handler = handle_fatal_sig;
+    sigaction(SIGINT, &sa, &old_sa_int);
+    sigaction(SIGTERM, &sa, &old_sa_term);
+    sigaction(SIGHUP, &sa, &old_sa_hup);
+    sigaction(SIGQUIT, &sa, &old_sa_quit);
+    sa.sa_handler = handle_tstp;
+    sigaction(SIGTSTP, &sa, &old_sa_tstp);
+    sa.sa_handler = handle_cont;
+    sigaction(SIGCONT, &sa, &old_sa_cont);
+    sigs_installed = 1;
     return 0;
 }
 
 int32_t fontlab_term_leave_raw(void) {
+    if (sigs_installed) {
+        sigs_installed = 0;
+        sigaction(SIGWINCH, &old_sa_winch, NULL);
+        sigaction(SIGINT, &old_sa_int, NULL);
+        sigaction(SIGTERM, &old_sa_term, NULL);
+        sigaction(SIGHUP, &old_sa_hup, NULL);
+        sigaction(SIGQUIT, &old_sa_quit, NULL);
+        sigaction(SIGTSTP, &old_sa_tstp, NULL);
+        sigaction(SIGCONT, &old_sa_cont, NULL);
+    }
     if (!raw_active) return 0;
     raw_active = 0;
     return tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios) == 0 ? 0 : -1;
@@ -248,6 +340,7 @@ int32_t fontlab_term_size(int32_t *rows, int32_t *cols) {
 /* Key codes returned by fontlab_term_read_key(timeout_ms):
  *   -1   : timeout (no key)
  *   -2   : resize (SIGWINCH)
+ *   -3   : EOF / HUP / fatal read error
  *   0..255 : ASCII / UTF-8 lead byte (27 = Esc, 9 = Tab, 10/13 = Enter, 127/8 = Backspace)
  *   1001 : Up
  *   1002 : Down
@@ -266,10 +359,21 @@ static int read_byte_timeout(int timeout_ms) {
     pfd.events = POLLIN;
     pfd.revents = 0;
     int r = poll(&pfd, 1, timeout_ms);
-    if (r <= 0) return -1;
+    if (r == 0) return -1;
+    if (r < 0) {
+        if (errno == EINTR) return -1;
+        return -3;
+    }
+    if ((pfd.revents & POLLIN) == 0) {
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -3;
+        return -1;
+    }
     unsigned char ch = 0;
-    if (read(STDIN_FILENO, &ch, 1) != 1) return -1;
-    return (int)ch;
+    ssize_t n = read(STDIN_FILENO, &ch, 1);
+    if (n == 1) return (int)ch;
+    if (n == 0) return -3;
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+    return -3;
 }
 
 int32_t fontlab_term_read_key(int32_t timeout_ms) {
@@ -278,6 +382,7 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
         return -2;
     }
     int b = read_byte_timeout(timeout_ms);
+    if (b == -3) return -3;
     if (b < 0) {
         if (winch_flag) {
             winch_flag = 0;
@@ -287,9 +392,11 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
     }
     if (b != 27) return b;
     int b1 = read_byte_timeout(25);
+    if (b1 == -3) return -3;
     if (b1 < 0) return 27;
     if (b1 == '[') {
         int b2 = read_byte_timeout(25);
+        if (b2 == -3) return -3;
         if (b2 < 0) return 27;
         if (b2 == 'A') return 1001;
         if (b2 == 'B') return 1002;
@@ -300,6 +407,7 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
         if (b2 == 'F') return 1008;
         if (b2 >= '0' && b2 <= '9') {
             int b3 = read_byte_timeout(25);
+            if (b3 == -3) return -3;
             if (b3 == '~') {
                 if (b2 == '3') return 1006;
                 if (b2 == '1' || b2 == '7') return 1007;
@@ -312,6 +420,7 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
     }
     if (b1 == 'O') {
         int b2 = read_byte_timeout(25);
+        if (b2 == -3) return -3;
         if (b2 == 'A') return 1001;
         if (b2 == 'B') return 1002;
         if (b2 == 'D') return 1003;
@@ -383,18 +492,47 @@ int32_t fontlab_pid_maps_shim(const char *maps_path) {
     return flags;
 }
 
-/* Locate real system libpango-1.0.so.0 (skipping any /fontlab/ proxy dir). */
+/* Check that a candidate shared library matches our host ELF class/machine
+ * and is not inside a fontlab proxy directory. */
+static int elf_matches_host(const char *path) {
+    char rp[PATH_MAX];
+    if (realpath(path, rp) && strstr(rp, "/fontlab/") != NULL) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    unsigned char hdr[20];
+    ssize_t n = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    if (n != (ssize_t)sizeof(hdr)) return 0;
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return 0;
+#if UINTPTR_MAX > 0xffffffffULL
+    if (hdr[EI_CLASS] != ELFCLASS64) return 0;
+#else
+    if (hdr[EI_CLASS] != ELFCLASS32) return 0;
+#endif
+    uint16_t emach = (uint16_t)hdr[18] | ((uint16_t)hdr[19] << 8);
+#if defined(__x86_64__)
+    if (emach != EM_X86_64) return 0;
+#elif defined(__aarch64__)
+    if (emach != EM_AARCH64) return 0;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (emach != EM_RISCV) return 0;
+#endif
+    return 1;
+}
+
+/* Locate real system libpango-1.0.so.0 (matching host ELF arch, skipping any /fontlab/ proxy dir). */
 int32_t fontlab_real_pango_path(char *out, int32_t cap) {
     static const char *cands[] = {
-        "/usr/lib/libpango-1.0.so.0",
         "/usr/lib64/libpango-1.0.so.0",
         "/usr/lib/x86_64-linux-gnu/libpango-1.0.so.0",
         "/usr/lib/aarch64-linux-gnu/libpango-1.0.so.0",
+        "/usr/lib/riscv64-linux-gnu/libpango-1.0.so.0",
+        "/usr/lib/libpango-1.0.so.0",
         NULL
     };
     if (!out || cap <= 1) return 0;
     for (int i = 0; cands[i]; i++) {
-        if (access(cands[i], R_OK) == 0) {
+        if (access(cands[i], R_OK) == 0 && elf_matches_host(cands[i])) {
             size_t len = strlen(cands[i]);
             if ((int32_t)len < cap) {
                 memcpy(out, cands[i], len + 1);
@@ -403,6 +541,82 @@ int32_t fontlab_real_pango_path(char *out, int32_t cap) {
         }
     }
     return 0;
+}
+
+/* Verify that /etc/ld.so.cache resolves libpango-1.0.so.0 to proxy_so first
+ * (for our host architecture flags). Returns 1 if active in cache, 0 otherwise. */
+int32_t fontlab_proxy_in_ldcache(const char *proxy_so) {
+    if (!proxy_so || proxy_so[0] != '/') return 0;
+    int fd = open("/etc/ld.so.cache", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 64 || st.st_size > 64 * 1024 * 1024) {
+        close(fd);
+        return 0;
+    }
+    size_t sz = (size_t)st.st_size;
+    unsigned char *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+
+    int32_t result = 0;
+    static const char magic[] = "glibc-ld.so.cache1.1";
+    unsigned char *hdr = memmem(map, sz, magic, sizeof(magic) - 1);
+    if (hdr) {
+        size_t base = (size_t)(hdr - map);
+        size_t rem = sz - base;
+        if (rem >= 48) {
+            uint32_t nlibs = 0;
+            memcpy(&nlibs, hdr + 20, 4);
+            size_t ents_off = 48;
+            if ((uint64_t)nlibs <= (rem - ents_off) / 24ULL) {
+                /* Expected architecture flag bits in glibc ld.so.cache:
+                 * FLAG_ELF_LIBC6 = 0x0003, FLAG_X8664_LIB64 = 0x0300,
+                 * FLAG_AARCH64_LIB64 = 0x0a00, FLAG_RISCV_FLOAT_ABI_DOUBLE = 0x1000. */
+                for (uint32_t i = 0; i < nlibs; i++) {
+                    const unsigned char *ent = hdr + ents_off + (size_t)i * 24;
+                    int32_t flags = 0;
+                    uint32_t key = 0, val = 0;
+                    memcpy(&flags, ent + 0, 4);
+                    memcpy(&key, ent + 4, 4);
+                    memcpy(&val, ent + 8, 4);
+#if defined(__x86_64__)
+                    if ((flags & 0xff00) != 0x0300) continue;
+#elif defined(__aarch64__)
+                    if ((flags & 0xff00) != 0x0a00) continue;
+#endif
+                    if ((size_t)key >= rem || (size_t)val >= rem) continue;
+                    const char *ks = (const char *)(hdr + key);
+                    const char *vs = (const char *)(hdr + val);
+                    size_t kmax = rem - (size_t)key;
+                    size_t vmax = rem - (size_t)val;
+                    if (!memchr(ks, '\0', kmax) || !memchr(vs, '\0', vmax)) continue;
+                    if (strcmp(ks, "libpango-1.0.so.0") == 0) {
+                        /* First matching entry for our arch wins in glibc ld.so. */
+                        result = (strcmp(vs, proxy_so) == 0) ? 1 : 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    munmap(map, sz);
+    return result;
+}
+
+/* Resolve current user's home directory from passwd DB (fallback when HOME is unset/empty). */
+int32_t fontlab_home_dir(char *out, int32_t cap) {
+    if (!out || cap <= 1) return 0;
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    char buf[4096];
+    if (getpwuid_r(getuid(), &pwd, buf, sizeof(buf), &res) != 0 || !res || !res->pw_dir || res->pw_dir[0] != '/') {
+        return 0;
+    }
+    size_t len = strlen(res->pw_dir);
+    if ((int32_t)len >= cap) return 0;
+    memcpy(out, res->pw_dir, len + 1);
+    return (int32_t)len;
 }
 
 /* Fast parallel C directory walker for Chromium/Electron/CEF app discovery.
@@ -429,7 +643,7 @@ static int disc_lib_matches(const char *name) {
            !strncmp(name, "libskia.so", 10);
 }
 
-static int disc_skip_dir(const char *name) {
+static int disc_skip_dir(const char *name, int profile_root) {
     if (!strncmp(name, "python", 6) || !strncmp(name, "perl", 4) ||
         !strncmp(name, "gcc-", 4) || !strncmp(name, "llvm", 4) ||
         !strncmp(name, "qt", 2) || !strncmp(name, "gtk-", 4) ||
@@ -451,22 +665,41 @@ static int disc_skip_dir(const char *name) {
         "gconv", "dri", "vdpau", "va", "gio", "gdk-pixbuf-2.0", "systemd",
         "udev", "dbus-1", "polkit-1", "alsa", "pipewire", "wireplumber",
         "vulkan", "mesa_shader_cache", "mesa_shader_cache_db", "GLCache",
-        "mise", "Steam", "steam", "flatpak", "containers", "fontlab",
-        "fontconfig", "BraveSoftware", "google-chrome", "mozilla", "zen",
+        "mise", "flatpak", "containers", "fontlab", "fontconfig",
         "ca-certificates", "hwdata", "iso-codes", "xml", "sgml", "hunspell",
         "myspell", "aspell", "dict", "X11", "wayland-sessions", "xsessions",
         "qml", "qml2", "site-packages", "dist-packages", "uv", "pip",
         "cargo", "rustup", "npm", "pnpm", "yarn", "jvm", "java",
         "emacs", "git-core", "gnupg", "openssh", "ssl", "grub", "initcpio",
-        "pulse", "dconf", "ibus", "autostart", "menus", "chromium", "sessionData",
+        "pulse", "dconf", "ibus", "autostart", "menus", "sessionData",
         "User", "CachedData", "CachedExtensionVSIXs", "WebStorage", "Network",
         "Shared Dictionary", "libreoffice", "gimp", "vlc", "obs-studio", "blender",
-        "inkscape", "t3", "obsidian",
+        "inkscape",
         NULL
     };
     for (int i = 0; skips[i]; i++) {
         if (!strcmp(name, skips[i])) return 1;
     }
+    /* Profile-only directory names: skip under ~/.config or ~/.cache, but never
+     * under install roots (/usr/lib/chromium, /opt/obsidian, /opt/Steam, etc.). */
+    if (profile_root) {
+        static const char *const profile_skips[] = {
+            "chromium", "google-chrome", "BraveSoftware", "mozilla", "zen",
+            "Steam", "steam", "t3", "obsidian",
+            NULL
+        };
+        for (int i = 0; profile_skips[i]; i++) {
+            if (!strcmp(name, profile_skips[i])) return 1;
+        }
+    }
+    return 0;
+}
+
+static int disc_is_profile_root(const char *root) {
+    size_t len = strlen(root);
+    if (len >= 8 && !strcmp(root + len - 8, "/.config")) return 1;
+    if (len >= 7 && !strcmp(root + len - 7, "/.cache")) return 1;
+    if (strstr(root, "/.config/") != NULL || strstr(root, "/.cache/") != NULL) return 1;
     return 0;
 }
 
@@ -496,7 +729,7 @@ static void disc_append(struct disc_out *out, const char *label, const char *bin
     pthread_mutex_unlock(out->mu);
 }
 
-static void disc_walk(const char *dir, int depth, int max_depth, struct disc_out *out) {
+static void disc_walk(const char *dir, int depth, int max_depth, int profile_root, struct disc_out *out) {
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return;
 
@@ -561,7 +794,7 @@ static void disc_walk(const char *dir, int depth, int max_depth, struct disc_out
         const char *nm = ent->d_name;
         if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
         if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN) continue;
-        if (disc_skip_dir(nm)) continue;
+        if (disc_skip_dir(nm, profile_root)) continue;
         if (ent->d_type == DT_UNKNOWN) {
             struct stat st;
             if (fstatat(df, nm, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
@@ -569,7 +802,7 @@ static void disc_walk(const char *dir, int depth, int max_depth, struct disc_out
         }
         char child[PATH_MAX];
         if (snprintf(child, sizeof(child), "%s/%s", dir, nm) < (int)sizeof(child))
-            disc_walk(child, depth + 1, max_depth, out);
+            disc_walk(child, depth + 1, max_depth, profile_root, out);
     }
     closedir(d);
 }
@@ -577,12 +810,13 @@ static void disc_walk(const char *dir, int depth, int max_depth, struct disc_out
 struct disc_job {
     char *root;
     int max_depth;
+    int profile_root;
     struct disc_out *out;
 };
 
 static void *disc_worker(void *arg) {
     struct disc_job *j = (struct disc_job *)arg;
-    disc_walk(j->root, 0, j->max_depth, j->out);
+    disc_walk(j->root, 0, j->max_depth, j->profile_root, j->out);
     return NULL;
 }
 
@@ -605,6 +839,7 @@ int32_t fontlab_discover_apps(const char *roots_spec, char *out_buf, int32_t out
             *tab = '\0';
             jobs[njobs].root = p;
             jobs[njobs].max_depth = atoi(tab + 1);
+            jobs[njobs].profile_root = disc_is_profile_root(p);
             jobs[njobs].out = &out;
             njobs++;
         }
@@ -618,7 +853,7 @@ int32_t fontlab_discover_apps(const char *roots_spec, char *out_buf, int32_t out
         if (njobs > 1 && pthread_create(&th[i], NULL, disc_worker, &jobs[i]) == 0)
             started[i] = 1;
         else
-            disc_walk(jobs[i].root, 0, jobs[i].max_depth, &out);
+            disc_walk(jobs[i].root, 0, jobs[i].max_depth, jobs[i].profile_root, &out);
     }
     for (int i = 0; i < njobs; i++) {
         if (started[i]) pthread_join(th[i], NULL);
@@ -689,7 +924,11 @@ int32_t fontlab_bg_collect(int32_t slot, char *out_buf, int32_t out_cap) {
     }
     /* Drain any excess stdout so child never blocks on SIGPIPE/write. */
     char drain[1024];
-    while (read(fd, drain, sizeof(drain)) > 0) {}
+    for (;;) {
+        ssize_t n = read(fd, drain, sizeof(drain));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+    }
     close(fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}

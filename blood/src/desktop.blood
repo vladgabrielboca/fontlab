@@ -214,6 +214,8 @@ pub fn gsettings_values(st: Map<str, str>) -> Map<str, str> {
     values
 }
 
+priv const GSETTINGS_TIMEOUT_NS: u64 = 5_000_000_000
+
 pub fn gsettings_available() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if fontlab.fsutil.which("gsettings").is_none() {
         return false
@@ -221,6 +223,7 @@ pub fn gsettings_available() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let cmd = std.sys.command("gsettings")
     std.sys.arg(mut cmd, "list-keys")
     std.sys.arg(mut cmd, SCHEMA)
+    std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
     let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
     exit_ok(r.status) && r.stdout.contains("font-hinting")
 }
@@ -229,10 +232,15 @@ pub fn gsettings_get(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, s
     if fontlab.fsutil.which("gsettings").is_none() {
         return .None
     }
+    gsettings_get_raw(key)
+}
+
+priv fn gsettings_get_raw(key: str) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("gsettings")
     std.sys.arg(mut cmd, "get")
     std.sys.arg(mut cmd, SCHEMA)
     std.sys.arg(mut cmd, key)
+    std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
     let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
     if exit_ok(r.status) {
         return .Some(strip_single_quotes(r.stdout.trim()))
@@ -291,6 +299,7 @@ pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs,
     let cmd = std.sys.command("gsettings")
     std.sys.arg(mut cmd, "list-recursively")
     std.sys.arg(mut cmd, SCHEMA)
+    std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
     let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
     if !exit_ok(r.status) {
         return .None
@@ -298,12 +307,13 @@ pub fn gsettings_all() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs,
     .Some(gsettings_parse_all(r.stdout))
 }
 
-pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>>) -> bool needs { std.sys.Process } fails { DesktopError } {
+pub fn apply_gsettings_checked(st: Map<str, str>, cur_all_opt: Option<Map<str, str>>) -> (bool, Option<str>) needs { std.sys.Process } fails { DesktopError } {
     let .Some(cur_all) = cur_all_opt else {
-        return false
+        return (false, .None)
     }
     let values = gsettings_values(st)
     let changed = false
+    let notice: Option<str> = .None
     for key in values.keys() {
         let value = values.get(key) ?? ""
         if cur_all.lookup(key) is .Some(current) {
@@ -313,6 +323,7 @@ pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>
                 std.sys.arg(mut cmd, SCHEMA)
                 std.sys.arg(mut cmd, key)
                 std.sys.arg(mut cmd, value)
+                std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
                 let r = std.sys.Process.run_status(cmd) catch {
                     std.sys.IoError { kind, .. } => fail DesktopError { message: "gsettings set ${SCHEMA} ${key} ${value} failed: ${kind.message()}" }
                 }
@@ -321,11 +332,27 @@ pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>
                     let detail = if err.is_empty() { exit_detail(r.status) } else { err.clone() }
                     fail DesktopError { message: "gsettings set ${SCHEMA} ${key} ${value} failed: ${detail}" }
                 }
-                changed = true
+                // `gsettings set` can exit 0 while failing to commit to dconf (e.g. no D-Bus session).
+                // Verify persistence so apply does not falsely claim gsettings changed on every run.
+                let commit_warn = r.stderr.contains("failed to commit") || r.stderr.contains("dconf-WARNING")
+                let persisted = match gsettings_get_raw(key) {
+                    .Some(after) => after == value,
+                    .None => !commit_warn,
+                }
+                if persisted {
+                    changed = true
+                } else {
+                    notice = .Some("gsettings skipped (dconf/D-Bus unavailable in this session)")
+                    break
+                }
             }
         }
     }
-    changed
+    (changed, notice)
+}
+
+pub fn apply_gsettings_from(st: Map<str, str>, cur_all_opt: Option<Map<str, str>>) -> bool needs { std.sys.Process } fails { DesktopError } {
+    apply_gsettings_checked(st, cur_all_opt)?.0
 }
 
 pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DesktopError } {
@@ -340,6 +367,7 @@ pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             std.sys.arg(mut cmd, "reset")
             std.sys.arg(mut cmd, SCHEMA)
             std.sys.arg(mut cmd, keys[i])
+            std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
             let _ = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
             }
@@ -584,14 +612,36 @@ pub fn apply_environment(p: fontlab.paths.Paths, st: Map<str, str>, interactive:
         return true
     }
     let current = if fontlab.fsutil.file_exists(p.environment_file) {
+        // Never fall back to "" if /etc/environment exists but is unreadable: doing so
+        // would overwrite unrelated system environment variables.
         fontlab.fsutil.read_text_lossy(p.environment_file) catch {
-            std.sys.IoError { .. } => ""
+            std.sys.IoError { .. } => return false
         }
     } else {
         ""
     }
     let content = environment_text(current, st)
-    let tmp = "/tmp/fontlab-environment-${std.sys.Process.pid()}.tmp"
+    // Stage inside the user's private cache directory rather than world-writable /tmp.
+    let stage_dir = p.cache_dir()
+    std.sys.Fs.make_dir_all(stage_dir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let pid = std.sys.Process.pid()
+    let tmp = ""
+    let found = false
+    for i in 0..1000u64 {
+        let cand = std.path.join(stage_dir, ".environment.$pid.$i.tmp")
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => true }
+        if !exists {
+            tmp = cand
+            found = true
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    defer fontlab.fsutil.remove_file(tmp)
     std.sys.Fs.write(tmp, std.bytes.of_str(content)) catch {
         std.sys.IoError { .. } => return false
     }
@@ -608,12 +658,7 @@ pub fn apply_environment(p: fontlab.paths.Paths, st: Map<str, str>, interactive:
         cmd.stderr = .Inherit
     }
     let result = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => {
-            let _ = fontlab.fsutil.remove_file(tmp)
-            return false
-        }
+        std.sys.IoError { .. } => return false
     }
-    let ok = exit_ok(result.status)
-    let _ = fontlab.fsutil.remove_file(tmp)
-    ok
+    exit_ok(result.status)
 }

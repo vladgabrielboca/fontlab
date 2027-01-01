@@ -20,13 +20,15 @@ Package {
             "fontlab_exec_self",
             "fontlab_pid_maps_shim",
             "fontlab_real_pango_path",
+            "fontlab_proxy_in_ldcache",
+            "fontlab_home_dir",
             "fontlab_discover_apps",
             "fontlab_bg_spawn3",
             "fontlab_bg_collect",
         ]
         linux: Link {
             c_sources: ["c/sys.c"]
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
     }
 }

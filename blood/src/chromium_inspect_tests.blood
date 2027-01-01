@@ -638,3 +638,37 @@ test "running_apps detects OS-wide libpango proxy mapping and tags [os-proxy]" {
         assert apps[0].detail.contains("[os-proxy]")
     }
 }
+
+test "discover_apps finds chromium and obsidian in install roots but skips profile dirs under .config" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-disc-skip-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+
+        let install_root = std.path.join(work, "opt")
+        let cfg_root = std.path.join(work, ".config")
+        for sub in ["chromium", "obsidian"] {
+            let d = std.path.join(install_root, sub)
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.Fs.write(std.path.join(d, "icudtl.dat"), std.bytes.of_str("icu"))?
+            std.sys.Fs.write(std.path.join(d, "libcef.so"), std.bytes.of_str("\x7fELF"))?
+        }
+        let prof_dir = std.path.join(cfg_root, "chromium")
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.Fs.write(std.path.join(prof_dir, "icudtl.dat"), std.bytes.of_str("icu"))?
+        std.sys.Fs.write(std.path.join(prof_dir, "libcef.so"), std.bytes.of_str("\x7fELF"))?
+
+        let roots: Vec<str> = [install_root, cfg_root]
+        let found = fontlab.chromium_inspect.discover_apps(p, .Some(roots))
+        let saw_chromium = false
+        let saw_obsidian = false
+        for a in found {
+            if a.label == "chromium" && a.binary.contains("/opt/chromium/") { saw_chromium = true }
+            if a.label == "obsidian" && a.binary.contains("/opt/obsidian/") { saw_obsidian = true }
+            assert !a.binary.contains("/.config/chromium/")
+        }
+        assert saw_chromium
+        assert saw_obsidian
+    }
+}

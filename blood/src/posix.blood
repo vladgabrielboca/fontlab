@@ -7,7 +7,7 @@ pub shareable extern service Sys {
     fn access_w_c(path: std.ffi.CStr) -> i32 = "fontlab_access_w"
     fn arch_is_x86_64_c() -> i32 = "fontlab_arch_is_x86_64"
     fn probe_shim_c(so_path: std.ffi.CStr, elf_path: std.ffi.CStr) -> i32 = "fontlab_probe_shim"
-    fn probe_shim_batch_c(so_path: std.ffi.CStr, paths_nl: std.ffi.CStr, warm: i32, mut out: [i32], max_n: i32) -> i32 = "fontlab_probe_shim_batch"
+    fn probe_shim_batch_c(so_path: std.ffi.CStr, paths_nl: std.ffi.CStr, warm: i32, @ptr mut out: [i32], max_n: i32) -> i32 = "fontlab_probe_shim_batch"
     fn killpg_c(pid: i32, sig: i32) -> i32 = "fontlab_killpg"
     fn isatty_c(fd: i32) -> i32 = "fontlab_isatty"
     fn term_enter_raw_c() -> i32 = "fontlab_term_enter_raw"
@@ -16,14 +16,17 @@ pub shareable extern service Sys {
     fn term_read_key_c(timeout_ms: i32) -> i32 = "fontlab_term_read_key"
     fn exec_self_c(path: std.ffi.CStr, msg: std.ffi.CStr) -> i32 = "fontlab_exec_self"
     fn pid_maps_shim_c(maps_path: std.ffi.CStr) -> i32 = "fontlab_pid_maps_shim"
-    fn real_pango_path_c(mut out: [u8], cap: i32) -> i32 = "fontlab_real_pango_path"
-    fn discover_apps_c(roots_spec: std.ffi.CStr, mut out: [u8], cap: i32) -> i32 = "fontlab_discover_apps"
+    fn real_pango_path_c(@ptr mut out: [u8], cap: i32) -> i32 = "fontlab_real_pango_path"
+    fn proxy_in_ldcache_c(proxy_so: std.ffi.CStr) -> i32 = "fontlab_proxy_in_ldcache"
+    fn home_dir_c(@ptr mut out: [u8], cap: i32) -> i32 = "fontlab_home_dir"
+    fn discover_apps_c(roots_spec: std.ffi.CStr, @ptr mut out: [u8], cap: i32) -> i32 = "fontlab_discover_apps"
     fn bg_spawn3_c(prog: std.ffi.CStr, a1: std.ffi.CStr, a2: std.ffi.CStr) -> i32 = "fontlab_bg_spawn3"
-    fn bg_collect_c(slot: i32, mut out: [u8], cap: i32) -> i32 = "fontlab_bg_collect"
+    fn bg_collect_c(slot: i32, @ptr mut out: [u8], cap: i32) -> i32 = "fontlab_bg_collect"
 }
 
 pub const KEY_NONE: i32 = -1
 pub const KEY_RESIZE: i32 = -2
+pub const KEY_EOF: i32 = -3
 pub const KEY_UP: i32 = 1001
 pub const KEY_DOWN: i32 = 1002
 pub const KEY_LEFT: i32 = 1003
@@ -136,6 +139,26 @@ pub fn pid_maps_shim_flags(maps_path: str) -> i32 needs { Sys } {
 pub fn real_pango_path() -> Option<str> needs { Sys } {
     let buf: Vec<u8> = Vec.filled(256, 0u8)
     let n = Sys.real_pango_path_c(mut buf, 256)
+    if n <= 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        out.push_byte(buf[i])
+    }
+    .Some(out.into_str_lossy())
+}
+
+pub fn proxy_in_ldcache(proxy_so: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(proxy_so) catch { std.Malformed { .. } => return false }
+        Sys.proxy_in_ldcache_c(p) != 0
+    }
+}
+
+pub fn home_dir() -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = Sys.home_dir_c(mut buf, 1024)
     if n <= 0 {
         return .None
     }

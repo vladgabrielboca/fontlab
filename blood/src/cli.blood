@@ -622,7 +622,7 @@ priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.E
     }
 }
 
-priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UsageError } {
+priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys, std.sys.Stdio } fails { UsageError, fontlab.apply.ApplyError } {
     let purge = false
     let system = false
     for a in args {
@@ -638,8 +638,14 @@ priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys
     for path in removed {
         println("removed $path")
     }
-    if !system && fontlab.chromium_conf.system_proxy_installed(p) {
-        println("note: OS-wide Chromium proxy is still installed; remove with: fontlab uninstall --system")
+    let proxy_remains = fontlab.chromium_conf.system_proxy_installed(p)
+        || fontlab.fsutil.file_exists(p.system_proxy_so())
+        || fontlab.fsutil.file_exists(p.ld_so_conf_d_file)
+    if system && proxy_remains {
+        fail fontlab.apply.ApplyError { message: "could not remove OS-wide Chromium proxy (${p.system_proxy_so()}); retry with: ./uninstall.sh --system" }
+    }
+    if !system && proxy_remains {
+        println("note: OS-wide Chromium proxy is still installed; remove with: ./uninstall.sh --system")
     }
     println("Restart apps to see the change.")
 }
@@ -647,6 +653,26 @@ priv fn cmd_uninstall(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys
 priv fn cmd_clean_cache(p: fontlab.paths.Paths) -> () needs { std.sys.Fs, std.sys.Stdio } {
     let count = fontlab.fonts.clean_cache(p)
     println("removed $count cached builds")
+}
+
+priv fn run_apply_subprocess(bin_path: str, system: bool) -> () needs { std.sys.Process } fails { fontlab.update.UpdateError, std.sys.IoError } {
+    let cmd = std.sys.command(bin_path)
+    std.sys.arg(mut cmd, "apply")
+    if system {
+        std.sys.arg(mut cmd, "--system")
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let res = std.sys.Process.run_status(cmd)?
+    match res.status {
+        .Code(c) => {
+            if c != 0 {
+                fail fontlab.update.UpdateError { message: "apply failed after update (exit ${c.to_u64()})" }
+            }
+        }
+        .Signal(sig) => fail fontlab.update.UpdateError { message: "apply failed after update (signal ${sig.to_u64()})" }
+        .Unknown => fail fontlab.update.UpdateError { message: "apply failed after update" }
+    }
 }
 
 priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.update.UpdateError, fontlab.state.StateError, fontlab.apply.ApplyError, std.sys.IoError, UsageError } {
@@ -675,31 +701,28 @@ priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
         }
         return
     }
+    let pre_self_p = fontlab.update.strip_deleted_suffix(std.sys.Process.self_path()?)
     let res = fontlab.update.pull_update(p, .None, { _msg => () })?
     if res.updated {
         println("updated ${first7(res.old_sha)} -> ${first7(res.new_sha)}")
         for commit in res.commits {
             println("  $commit")
         }
-        let _ = fontlab.update.rebuild_self(p, { msg => println(msg) })?
-        let self_p = std.sys.Process.self_path()?
-        let cmd = std.sys.command(self_p)
-        std.sys.arg(mut cmd, "apply")
-        if system {
-            std.sys.arg(mut cmd, "--system")
+        fontlab.update.mark_rebuild_pending(p, res.new_sha)
+        let bin_path = match fontlab.update.rebuild_self(p, { msg => println(msg) })? {
+            .Rebuilt(out) => out
+            .NotApplicable => pre_self_p
         }
-        let run_out = std.sys.Process.run(cmd) catch {
-            std.sys.Nonzero { output } => {
-                let code = match output.status {
-                    .Code(c) => c.to_u64()
-                    .Signal(sig) => sig.to_u64()
-                    .Unknown => 1
-                }
-                fail fontlab.update.UpdateError { message: "apply failed after update (exit $code)" }
-            }
-            _ => ?
+        run_apply_subprocess(bin_path, system)?
+        return
+    }
+    if fontlab.update.has_rebuild_pending(p) {
+        println("checkout is up to date (${first7(res.new_sha)}); finishing pending rebuild…")
+        let bin_path = match fontlab.update.rebuild_self(p, { msg => println(msg) })? {
+            .Rebuilt(out) => out
+            .NotApplicable => pre_self_p
         }
-        let _ = run_out
+        run_apply_subprocess(bin_path, system)?
         return
     }
     println("already up to date (${first7(res.new_sha)})")
@@ -763,11 +786,19 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
     }
     let cli = args.slice(start, args.len())
     if cli.is_empty() {
+        if p.home.is_empty() && p.config_root.is_empty() {
+            errln("fontlab: could not determine home directory (set HOME)")
+            return 1
+        }
         return fontlab.tui.run(p)
     }
     if cli[0] == "help" || cli[0] == "-h" || cli[0] == "--help" || wants_help(cli) {
         print_usage()
         return 0
+    }
+    if p.home.is_empty() && p.config_root.is_empty() {
+        errln("fontlab: could not determine home directory (set HOME)")
+        return 1
     }
     let cmd = cli[0].clone()
     let rest = if cli.len() > 1 { cli.slice(1, cli.len()) } else { [] }

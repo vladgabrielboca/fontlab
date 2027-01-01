@@ -276,13 +276,45 @@ pub fn check_for_update(p: fontlab.paths.Paths, force: bool, repo_override: Opti
     })
 }
 
-pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { UpdateError } {
+pub enum RebuildOutcome {
+    Rebuilt(str)
+    NotApplicable
+}
+
+pub fn strip_deleted_suffix(path: str) -> str {
+    let suffix = " (deleted)"
+    if path.ends_with(suffix) {
+        path[0..(path.len() - suffix.len())].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn rebuild_pending_file(p: fontlab.paths.Paths) -> str {
+    std.path.join(p.cache_dir(), ".rebuild-pending")
+}
+
+pub fn mark_rebuild_pending(p: fontlab.paths.Paths, sha: str) needs { std.sys.Fs } {
+    let _ = fontlab.fsutil.write_if_changed(rebuild_pending_file(p), "${sha}\n") catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn clear_rebuild_pending(p: fontlab.paths.Paths) needs { std.sys.Fs } {
+    let _ = fontlab.fsutil.remove_file(rebuild_pending_file(p))
+}
+
+pub fn has_rebuild_pending(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
+    fontlab.fsutil.is_file(rebuild_pending_file(p))
+}
+
+pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> RebuildOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { UpdateError } {
     if p.repo_dir.is_empty() {
-        return false
+        return .NotApplicable
     }
     let blood_dir = std.path.join(p.repo_dir, "blood")
     if !fontlab.fsutil.is_file(std.path.join(blood_dir, "package.blood")) {
-        return false
+        return .NotApplicable
     }
     let compiler: Option<str> = match fontlab.fsutil.which("blood") {
         .Some(c) => .Some(c),
@@ -292,7 +324,7 @@ pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> bool ne
         }
     }
     let .Some(blood_bin) = compiler else {
-        return false
+        fail UpdateError { message: "updated checkout, but no Blood compiler (blood) was found to rebuild blood/fontlab" }
     }
     on_progress("rebuilding fontlab…")
     let out = std.path.join(blood_dir, "fontlab")
@@ -322,7 +354,8 @@ pub fn rebuild_self(p: fontlab.paths.Paths, on_progress: (str) -> ()) -> bool ne
     std.sys.Fs.rename(tmp, out) catch {
         std.sys.IoError { kind, .. } => fail UpdateError { message: "could not install rebuilt binary: ${kind.message()}" }
     }
-    true
+    clear_rebuild_pending(p)
+    .Rebuilt(out)
 }
 
 pub fn pull_update(p: fontlab.paths.Paths, repo_override: Option<str>, _on_progress: (str) -> ()) -> PullResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError } {
