@@ -1,0 +1,141 @@
+namespace fontlab.logo_tests
+
+priv fn mode_tag(m: fontlab.logo.ColorMode) -> str {
+    match m {
+        .TrueColor => "truecolor"
+        .Ansi256 => "ansi256"
+        .Ansi16 => "ansi16"
+        .Plain => "plain"
+    }
+}
+
+priv fn kind_tag(k: fontlab.logo.LogoKind) -> str {
+    fontlab.logo.id(k)
+}
+
+test "color mode detection across distros and terminals" {
+    // Truecolor via COLORTERM (Ghostty, Alacritty, Kitty, GNOME Terminal, Konsole, etc.)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .Some("truecolor"), .Some("xterm-256color"), .None, false)) == "truecolor"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .Some("24bit"), .Some("tmux-256color"), .None, false)) == "truecolor"
+
+    // Truecolor via distro terminal env vars (VTE on Ubuntu/Fedora, Konsole on KDE, etc.)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("xterm-256color"), .None, true)) == "truecolor"
+
+    // Truecolor via TERM name (Foot, Alacritty, Kitty, Ghostty, direct)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("foot"), .None, false)) == "truecolor"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("xterm-ghostty"), .None, false)) == "truecolor"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("xterm-direct"), .None, false)) == "truecolor"
+
+    // 256-color fallback (older tmux/screen/urxvt/ssh without COLORTERM)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("tmux-256color"), .None, false)) == "ansi256"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("rxvt-unicode-256color"), .None, false)) == "ansi256"
+
+    // 16-color fallback (Linux VT console)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .None, .Some("linux"), .None, false)) == "ansi16"
+
+    // Plain fallback (NO_COLOR, TERM=dumb, empty)
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .Some("1"), .None, .Some("truecolor"), .Some("xterm-ghostty"), .None, true)) == "plain"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .None, .Some("truecolor"), .Some("dumb"), .None, false)) == "plain"
+
+    // Explicit FONTLAB_COLOR override wins even over NO_COLOR
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .Some("1"), .Some("truecolor"), .None, .Some("linux"), .None, false)) == "truecolor"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .Some("256"), .Some("truecolor"), .Some("xterm-ghostty"), .None, true)) == "ansi256"
+    assert mode_tag(fontlab.logo.detect_color_mode_from(
+        .None, .Some("plain"), .Some("truecolor"), .Some("xterm-ghostty"), .None, true)) == "plain"
+}
+
+test "rgb_to_ansi256 always uses theme-independent 16..255 palette" {
+    let samples: Vec<(i64, i64, i64)> = [
+        (0, 0, 0),
+        (255, 255, 255),
+        (255, 128, 38),
+        (248, 39, 48),
+        (181, 16, 44),
+        (95, 9, 30),
+        (255, 244, 232),
+        (40, 4, 18),
+        (128, 128, 128),
+    ]
+    for rgb in samples {
+        let (r, g, b) = rgb
+        let idx = fontlab.logo.rgb_to_ansi256(r, g, b)
+        assert idx >= 16 && idx <= 255
+    }
+    // Pure bright red/orange maps into the high-red 6x6x6 cube (not greyscale)
+    let hot_red = fontlab.logo.rgb_to_ansi256(255, 44, 44)
+    assert hot_red >= 196 && hot_red <= 203
+    // Pure black stays at 16 (cube black), not 0 (theme slot 0)
+    assert fontlab.logo.rgb_to_ansi256(0, 0, 0) == 16
+    // Pure white stays at 231 (cube white), not 15 (theme slot 15)
+    assert fontlab.logo.rgb_to_ansi256(255, 255, 255) == 231
+}
+
+test "render_row truecolor, 256, plain and safe width clipping" {
+    let sample = "#ff8026█#b5102c▀#- #fff4e8▄"
+    let tc = fontlab.logo.render_row(sample, .TrueColor, 2, 80)
+    assert tc.starts_with("  \x1b[38;2;255;128;38m█")
+    assert tc.contains("\x1b[38;2;181;16;44m▀")
+    assert tc.contains("\x1b[0m ")
+    assert tc.contains("\x1b[38;2;255;244;232m▄")
+    assert tc.ends_with("\x1b[0m")
+
+    let c256 = fontlab.logo.render_row(sample, .Ansi256, 0, 80)
+    assert c256.contains("\x1b[38;5;")
+    assert !c256.contains("\x1b[38;2;")
+    assert c256.ends_with("\x1b[0m")
+
+    let plain = fontlab.logo.render_row(sample, .Plain, 2, 80)
+    assert plain == "  █▀ ▄"
+    assert !plain.contains("\x1b")
+
+    // Clipping stops cleanly after 3 total columns (2 indent + 1 glyph) and closes SGR
+    let clipped = fontlab.logo.render_row(sample, .TrueColor, 2, 3)
+    assert clipped == "  \x1b[38;2;255;128;38m█\x1b[0m"
+}
+
+test "all four plates parse, pick responsive sizes, and render cleanly" {
+    assert kind_tag(fontlab.logo.parse_kind("drop") ?? .Belfry) == "drop"
+    assert kind_tag(fontlab.logo.parse_kind("heart") ?? .Drop) == "heart"
+    assert kind_tag(fontlab.logo.parse_kind("bat") ?? .Drop) == "belfry"
+    assert kind_tag(fontlab.logo.parse_kind("belfry") ?? .Drop) == "belfry"
+    assert kind_tag(fontlab.logo.parse_kind("metal") ?? .Drop) == "brimstone"
+    assert kind_tag(fontlab.logo.parse_kind("brimstone") ?? .Drop) == "brimstone"
+    assert fontlab.logo.parse_kind("unknown").is_none()
+
+    let kinds: Vec<fontlab.logo.LogoKind> = [.Drop, .Heart, .Belfry, .Brimstone]
+    for kind in kinds {
+        // Tall terminal gets Full
+        let full = fontlab.logo.pick_plate(kind, .Auto, 48, 100, 11)
+        assert fontlab.logo.size_name(full.size) == "full"
+        assert full.rows.len() >= 13 && full.rows.len() <= 16
+        assert full.width <= 64
+
+        // Medium terminal (28 rows) gets Compact
+        let compact = fontlab.logo.pick_plate(kind, .Auto, 28, 80, 11)
+        assert fontlab.logo.size_name(compact.size) == "compact"
+        assert compact.rows.len() >= 7 && compact.rows.len() <= 8
+
+        // Tiny terminal (24 rows) gets Mini
+        let mini = fontlab.logo.pick_plate(kind, .Auto, 24, 80, 11)
+        assert fontlab.logo.size_name(mini.size) == "mini"
+        assert mini.rows.len() == 2
+
+        // First non-empty row renders with truecolor escapes and no raw '#' tags leaked
+        let rendered = fontlab.logo.render_row(full.rows[0], .TrueColor, 2, 80)
+        assert rendered.contains("\x1b[38;2;")
+        assert !rendered.contains("#")
+    }
+}
