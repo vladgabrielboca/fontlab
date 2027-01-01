@@ -4,6 +4,10 @@ Real FreeType font rendering for Chromium, Electron, and CEF on Linux.
 
 Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code, Discord, Obsidian, and Spotify now ignore `FREETYPE_PROPERTIES` and draw thinner text than Firefox, GTK, and Qt. `fontlab` routes those apps back through system FreeType and keeps desktop font settings in one config.
 
+![Stock Chromium vs fontlab FreeType rendering in Brave](docs/assets/comparison.png)
+
+*Stock Chromium (Fontations) vs fontlab FreeType stem darkening in Brave, 1x and 4x zoom.*
+
 ![fontlab Settings tab](docs/assets/tui-settings.png)
 
 ## What it does
