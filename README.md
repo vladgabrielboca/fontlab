@@ -9,7 +9,7 @@ Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code,
 ## What it does
 
 - Restores FreeType rendering in Chromium, Electron, and CEF apps, including web fonts and variable fonts. Rendering matches Firefox and Zen.
-- Optional system-wide setup with no `LD_PRELOAD` and no startup cost for CLI tools. A rootless fallback is available.
+- System-wide setup (`--system`) is the recommended mode. No `LD_PRELOAD`, no startup cost for CLI tools, and only Chromium, Electron, and CEF apps load the shim. Rootless `LD_PRELOAD` is a fallback that maps the shim into every process and can fail on some apps.
 - Stem darkening for `slight` and `none` hinting, with `lucidglyph`, `freetype`, `strong_small`, and `match` presets.
 - Heavier regular variable UI fonts in browser tabs and toolbars, without changing web page text.
 - One config for fontconfig, GNOME/GTK4, Qt Quick, static font weights, presets, and `/etc/environment`.
@@ -32,7 +32,7 @@ cd fontlab
 ./install.sh --system
 ```
 
-`--system` installs the system-wide proxy. It needs sudo once and no logout or login.
+`--system` is the recommended install. It is faster and cheaper than `LD_PRELOAD`: only Chromium-family apps load the shim, and CLI tools pay no startup cost. It needs sudo once and no logout or login.
 
 For a rootless install:
 
@@ -40,7 +40,7 @@ For a rootless install:
 ./install.sh
 ```
 
-This uses `LD_PRELOAD` from `~/.config/environment.d/90-fontlab.conf`. Log out and back in once. You can switch to the system-wide proxy later:
+This fallback uses `LD_PRELOAD` from `~/.config/environment.d/90-fontlab.conf`. It maps the shim into every process, including apps that should never load it, and it can fail on some apps. Log out and back in once. You can switch to the system-wide proxy later:
 
 ```bash
 fontlab apply --system
