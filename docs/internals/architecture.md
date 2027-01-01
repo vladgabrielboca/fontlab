@@ -71,3 +71,13 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 - **Zero-copy FreeType rasterization:** resolves `libfreetype.so.6` via `dlopen(RTLD_NOLOAD | RTLD_LAZY)` and lazily initializes per-thread `ThreadFT` (`pthread_key_t`) on first glyph. Caches `FT_Face` per thread with an O(1) MRU path and 16-slot glyph bitmap ring cache. Maps a 104-byte `ShimStatus` (`MAP_SHARED`) in `$XDG_RUNTIME_DIR/fontlab/status-*.bin` for lock-free `fontlab doctor` telemetry.
 - **Gamma/contrast & fontconfig:** at `FREETYPE=1` + `gamma=1.0, contrast=0.0`, `copy_mask_with_preblend()` skips Skia's `fPreBlend.fG` LUT (`memcpy` only) and disables `__libc_start_main`/`sendmsg`/`exec*` argv rewriting. For other gamma/contrast values, injects `--text-contrast`/`--text-gamma` via `__libc_start_main` (browser UI), `sendmsg` (`base::Pickle` zygote fork), and `exec*`/`posix_spawn`. Sets `FONTCONFIG_FILE` to `chromium-fonts.conf` inside Chromium only and strips it from children via `child_env()`.
 - **App discovery & inspection (`blood/c/sys.c`):** `fontlab_discover_apps()` walks app roots in parallel pthreads (`fstatat` on `icudtl.dat` + `d_type` filtering); `fontlab_probe_shim_batch()` probes binaries in parallel via `fontlab_probe_elf()`; `fontlab_pid_maps_shim()` streams `/proc/<pid>/maps` with `memmem` to detect both `fontlab-text-shim.so` and `fontlab/libpango-1.0.so.0`.
+
+## Performance vs. `master` (Python)
+
+| Metric | Python (`master`) | Blood (`exp/os-wide-proxy`) |
+| --- | ---: | ---: |
+| Non-GUI CLI spawn tax (`/usr/bin/true`) | +105 us (`LD_PRELOAD`) | **~0 us** (OS-wide proxy, zero `LD_PRELOAD`) |
+| `fontlab status` (median) | ~28 ms | **0.89 ms** |
+| Cold 4-face TTF build + `apply` | ~2,500 ms | **~49 ms** |
+| Idempotent `apply` (median) | ~125 ms | **5.17 ms** |
+| `fontlab doctor` (8 real apps, warm) | ~1,800 ms | **11.57 ms** |
