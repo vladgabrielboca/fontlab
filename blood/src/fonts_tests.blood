@@ -16,6 +16,7 @@ priv fn make_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
         } else {
             e.data.clone()
         }
+        let crc = fontlab.ziputil.crc32_ieee(e.data)
         let offset = local.len()
         local.push_u32_le(0x04034b50)
         local.push_u16_le(20u16)
@@ -23,7 +24,7 @@ priv fn make_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
         local.push_u16_le(e.method)
         local.push_u16_le(0u16)
         local.push_u16_le(0u16)
-        local.push_u32_le(0u32)
+        local.push_u32_le(crc)
         local.push_u32_le(comp.len().to_u32())
         local.push_u32_le(e.data.len().to_u32())
         local.push_u16_le(e.name.len().to_u16())
@@ -37,7 +38,7 @@ priv fn make_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
         central.push_u16_le(e.method)
         central.push_u16_le(0u16)
         central.push_u16_le(0u16)
-        central.push_u32_le(0u32)
+        central.push_u32_le(crc)
         central.push_u32_le(comp.len().to_u32())
         central.push_u32_le(e.data.len().to_u32())
         central.push_u16_le(e.name.len().to_u16())
@@ -108,6 +109,23 @@ test "ziputil extracts stored and deflated entries" {
         assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "stored.txt")) ?? "") == "hello stored"
         assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "sub/deflated.txt")) ?? "") == "hello deflated world"
         assert (fontlab.fsutil.read_text_lossy(std.path.join(dest, "empty.txt")) ?? "") == ""
+
+        // Corrupt a CRC32 byte in the central directory and verify extraction fails.
+        let bad = zip_bytes.clone()
+        // Flip a bit in the payload of stored.txt ("hello stored") so CRC mismatches.
+        for i in 0..bad.len() {
+            if i + 12 <= bad.len() && bad[i] == 'h' && bad[i + 1] == 'e' && bad[i + 2] == 'l' && bad[i + 6] == 's' {
+                bad[i] = 'H'
+                break
+            }
+        }
+        let crc_err = ""
+        let _ = fontlab.ziputil.extract_zip_bytes(bad, std.path.join(tmp.path(), "bad-crc")) catch {
+            fontlab.ziputil.ZipError { message } => {
+                crc_err = message
+            }
+        }
+        assert crc_err.contains("crc32 mismatch")
     }
 }
 

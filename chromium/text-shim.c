@@ -147,13 +147,20 @@ static void init_status(const char *exe_base, int argc, char **argv) {
     if (n <= 0 || (size_t)n >= sizeof dir) return;
   }
   if (mkdir(dir, 0700) != 0 && errno != EEXIST) return;
+  // Strip Linux's " (deleted)" suffix when a running binary was replaced on disk.
+  char clean_exe[128];
+  copy_field(clean_exe, sizeof clean_exe, exe_base);
+  size_t elen = strlen(clean_exe);
+  if (elen > 10 && !strcmp(clean_exe + elen - 10, " (deleted)"))
+    clean_exe[elen - 10] = 0;
+
   char path[560];
   pid_t pid = getpid();
   int n = (pid == 1)
-      ? snprintf(path, sizeof path, "%s/status-%s-zygote.bin", dir, exe_base)
+      ? snprintf(path, sizeof path, "%s/status-%s-zygote.bin", dir, clean_exe)
       : snprintf(path, sizeof path, "%s/status-%d.bin", dir, (int)pid);
   if (n <= 0 || (size_t)n >= sizeof path) return;
-  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return;
   if (ftruncate(fd, (off_t)sizeof(ShimStatus)) != 0) {
     close(fd);
@@ -170,7 +177,7 @@ static void init_status(const char *exe_base, int argc, char **argv) {
   st->use_ft = (uint8_t)(use_ft ? 1 : 0);
   st->ft_darken = (uint8_t)(ft_darken ? 1 : 0);
   st->ui_weight = (uint16_t)ui_weight;
-  copy_field(st->exe, sizeof st->exe, exe_base ? exe_base : "");
+  copy_field(st->exe, sizeof st->exe, clean_exe);
   const char *role = is_browser ? "browser" : "main";
   if (argv) {
     for (int i = 1; i < argc && argv[i]; i++) {
@@ -507,6 +514,7 @@ typedef struct {
   const void *ctx;
   const uint8_t *fdata;
   size_t flen;
+  uint64_t rec_hash;
   uint32_t ttc;
   uint32_t packed;
   uint16_t w, h;
@@ -515,6 +523,19 @@ typedef struct {
   int ui_lifted;
   int valid;
 } GlyphSlot;
+
+static uint64_t scaler_rec_fingerprint(const uint8_t *ctx) {
+  // Hash SkScalerContextRec (56 bytes at ctx+8: size, scale, skew, matrix, frame, format, flags)
+  // so SkScalerContext* address reuse cannot match a stale cached bitmap.
+  const uint8_t *rec = ctx + 8;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < 56; i += 8) {
+    uint64_t w;
+    memcpy(&w, rec + i, 8);
+    h = (h ^ w) * 1099511628211ULL;
+  }
+  return h;
+}
 
 // Per-thread FreeType state: created lazily on first glyph rasterization on a thread
 // (works inside Chromium's seccomp sandbox since FT_Init_FreeType does zero syscalls)
@@ -539,6 +560,7 @@ static __thread int tls_ft_failed = 0;
 
 static void thread_ft_destroy(void *arg) {
   ThreadFT *t = (ThreadFT *)arg;
+  if (tls_ft == t) tls_ft = NULL;
   if (!t) return;
   for (int i = 0; i < FACE_CACHE_N; i++) {
     if (t->faces[i].primary.face) pFT_Done_Face(t->faces[i].primary.face);
@@ -648,7 +670,7 @@ static void ensure_ui_var_font(FT_Library probe_lib) {
   if (ui_weight <= 0 || !ui_var_font_path[0] || !probe_lib) return;
   pthread_mutex_lock(&ui_var_lock);
   if (!ui_var_loaded) {
-    int fd = open(ui_var_font_path, O_RDONLY);
+    int fd = open(ui_var_font_path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       struct stat st;
       if (fstat(fd, &st) == 0 && st.st_size >= 128 && st.st_size <= 32 * 1024 * 1024) {
@@ -714,8 +736,12 @@ static ThreadFT *get_thread_ft(void) {
     tls_ft_failed = 1;
     return NULL;
   }
+  if (!ft_tls_key_ready || pthread_setspecific(ft_tls_key, t) != 0) {
+    thread_ft_destroy(t);
+    tls_ft_failed = 1;
+    return NULL;
+  }
   tls_ft = t;
-  if (ft_tls_key_ready) pthread_setspecific(ft_tls_key, t);
   return t;
 }
 
@@ -990,7 +1016,14 @@ static size_t ctx_nc_base = 0;
 //   NC_LAYOUT_SMALLVEC (Chromium 159+): Location at +ctx_nc_base (e.g. +24 after Vec<DesignCoord>):
 //     disc at +16: disc <= 8 -> inline i16[disc] at +0;
 //                  disc >  8 -> heap ptr at +0, len at +8.
+static int valid_nc_base(int layout, size_t nc_base) {
+  if (layout == NC_LAYOUT_ENUM_V1) return nc_base == 0;
+  if (layout == NC_LAYOUT_SMALLVEC) return (nc_base & 7u) == 0 && nc_base <= 0x20u;
+  return 0;
+}
+
 static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
+  if (!valid_nc_base(ctx_nc_layout, ctx_nc_base)) return -1;
   const uint8_t *nc = *(const uint8_t *const *)(ctx + ctx_ncoords_off);
   if (!nc) return 0;
   if (!readable_ptr(nc)) return -1;
@@ -1045,7 +1078,8 @@ static int read_norm_coords(const uint8_t *ctx, int16_t out[MAX_VAR_AXES]) {
 // to read_norm_coords() + FT_Set_Var_Blend_Coordinates().
 // Returns 1 on success (out[0..e->naxis-1] filled in 16.16 fixed-point), 0 to fall back.
 static int read_design_coords(const FaceEntry *e, const uint8_t *ctx, int32_t out[MAX_VAR_AXES]) {
-  if (ctx_nc_layout != NC_LAYOUT_SMALLVEC || ctx_nc_base < 24) return 0;
+  if (ctx_nc_layout != NC_LAYOUT_SMALLVEC || ctx_nc_base < 24 || ctx_nc_base > 0x20 || (ctx_nc_base & 7u) != 0)
+    return 0;
   if (e->naxis <= 0 || e->naxis > MAX_VAR_AXES) return 0;
   const uint8_t *nc = *(const uint8_t *const *)(ctx + ctx_ncoords_off);
   if (!nc || !readable_ptr(nc)) return 0;
@@ -1114,8 +1148,8 @@ static VarFace *apply_var_coords_locked(FaceEntry *e, const uint8_t *ctx, int *o
   if (pFT_Set_Var_Design_Coords && read_design_coords(e, ctx, fixed32)) {
     use_design = 1;
     if (ui_weight > 0 && !e->is_icon && e->wght_idx >= 0 && e->wght_idx < count) {
-      int32_t diff = fixed32[e->wght_idx] - e->axis_defs[e->wght_idx];
-      if (diff > -(32 << 16) && diff < (32 << 16)) {
+      int64_t diff = (int64_t)fixed32[e->wght_idx] - (int64_t)e->axis_defs[e->wght_idx];
+      if (diff > -((int64_t)32 << 16) && diff < ((int64_t)32 << 16)) {
         fixed32[e->wght_idx] = e->wght_ui_design;
         lifted = 1;
       }
@@ -1217,7 +1251,7 @@ static FT_Pos compute_hintless_darken(double ppem, const int p[8], int weight_cl
   int eff_w = weight_class;
   if (has_mm && wght_idx >= 0 && vf && wght_idx < vf->cur_ncoords) {
     if (vf->cur_is_design) {
-      eff_w = (int)((vf->cur_coords[wght_idx] + 32768) >> 16);
+      eff_w = (int)(((int64_t)vf->cur_coords[wght_idx] + 32768LL) >> 16);
     } else {
       // Positive normalized wght (0..16384) maps ~400..900; negative maps ~400..100.
       int16_t c = (int16_t)(vf->cur_coords[wght_idx] >> 2);
@@ -1277,6 +1311,7 @@ static int ft_render_glyph_tls(ThreadFT *t, const uint8_t *ctx, const uint8_t *g
   if (*(void *const *)(ctx + 0x48) != NULL) return -1;   // fPathEffect
   if (*(void *const *)(ctx + 0x50) != NULL) return -1;   // fMaskFilter
   if (m01 != 0.0f || m10 != 0.0f || m00 <= 0.0f || m11 <= 0.0f || pre_sx <= 0.0f) return -1;
+  if (!__builtin_isfinite(pre_skx) || pre_skx < -16.0f || pre_skx > 16.0f) return -1;
   double sx = (double)tsz * (double)pre_sx * (double)m00;
   double sy = (double)tsz * (double)m11;
   if (!(sx >= 4.0 && sx <= 128.0 && sy >= 4.0 && sy <= 128.0)) return -1;
@@ -1486,6 +1521,7 @@ static void hook_gen_metrics(void *sret, void *ctx, const void *glyph, void *all
         gs->ctx = ctx;
         gs->fdata = fdata;
         gs->flen = flen;
+        gs->rec_hash = scaler_rec_fingerprint((const uint8_t *)ctx);
         gs->ttc = ttc;
         gs->packed = packed;
         gs->w = (uint16_t)w;
@@ -1537,12 +1573,13 @@ static void hook_gen_image(void *ctx, const void *glyph, void *img_buf) {
     int have_ref = extract_font_ref((const uint8_t *)ctx, &fdata, &flen, &ttc);
 
     if (have_ref) {
+      uint64_t rec_hash = scaler_rec_fingerprint((const uint8_t *)ctx);
       unsigned head = tft->glyph_next;
       for (unsigned step = 1; step <= GLYPH_CACHE_N; step++) {
         GlyphSlot *gs = &tft->glyphs[(head - step) & (GLYPH_CACHE_N - 1)];
         if (gs->valid && gs->packed == packed && gs->ctx == ctx &&
-            gs->w == gw && gs->h == gh && gs->fdata == fdata &&
-            gs->flen == flen && gs->ttc == ttc) {
+            gs->rec_hash == rec_hash && gs->w == gw && gs->h == gh &&
+            gs->fdata == fdata && gs->flen == flen && gs->ttc == ttc) {
           copy_mask_with_preblend((uint8_t *)img_buf, gw, gs->buf, gw, gh, gw, (const uint8_t *)ctx);
           int lifted = gs->ui_lifted;
           gs->valid = 0;
@@ -1672,6 +1709,11 @@ static void *install_trampoline(uint8_t *fn, void *hook, void **orig_out) {
     int32_t disp = (int32_t)rel;
     tramp[plen] = 0xe9;
     memcpy(tramp + plen + 1, &disp, 4);
+  } else if (has_endbr64(fn)) {
+    // Fail closed rather than emitting an indirect jmp to mid-function ret_addr (no endbr64),
+    // which would raise #CP on hardware Intel CET/IBT.
+    munmap(tramp, (size_t)pg);
+    return NULL;
   } else {
     tramp[plen]     = 0xff;
     tramp[plen + 1] = 0x25;
@@ -1822,7 +1864,7 @@ static int detect_ctx_offsets_into(const uint8_t *gm, uintptr_t exec_s, uintptr_
     if (rem > 128) rem = 128;
 
     int off = scan_smallvec_access(gm + after, rem, dst_reg);
-    if (off >= 0) {
+    if (off >= 0x10 && valid_nc_base(NC_LAYOUT_SMALLVEC, (size_t)(off - 0x10))) {
       *ncoords_out = (size_t)d;
       *layout_out = NC_LAYOUT_SMALLVEC;
       *nc_base_out = (size_t)(off - 0x10);
@@ -1841,7 +1883,7 @@ static int detect_ctx_offsets_into(const uint8_t *gm, uintptr_t exec_s, uintptr_
                      (fn[0] == 0xf3 && fn[1] == 0x0f && fn[2] == 0x1e && fn[3] == 0xfa);
         if (!is_pro) continue;
         off = scan_smallvec_access(fn, 96, 6);
-        if (off >= 0) {
+        if (off >= 0x10 && valid_nc_base(NC_LAYOUT_SMALLVEC, (size_t)(off - 0x10))) {
           *ncoords_out = (size_t)d;
           *layout_out = NC_LAYOUT_SMALLVEC;
           *nc_base_out = (size_t)(off - 0x10);
@@ -1904,11 +1946,12 @@ static int hook_fontations_vtable(uintptr_t vtbl, uintptr_t exec_s, uintptr_t ex
 // Walk backwards from pc inside [exec_start, exec_end) to find the enclosing function's
 // `push %rbp; mov %rsp, %rbp`, aligned to 16 bytes and preceded by padding (int3/nop/ret) or
 // by a 5-byte `jmp rel32` tail call that ends exactly there (VS Code 1.151's generateImage).
-static uint8_t *find_enclosing_prologue(uintptr_t exec_start, uintptr_t pc) {
+static uint8_t *find_enclosing_prologue(uintptr_t exec_start, uintptr_t exec_end, uintptr_t pc) {
   uintptr_t lo = (pc > exec_start + 16384) ? pc - 16384 : exec_start;
   for (uintptr_t a = pc & ~(uintptr_t)15; a > lo; a -= 16) {
+    if (a - exec_start < 5) break;       // p[-5] must stay inside the segment
+    if (a > exec_end || exec_end - a < 8) continue;  // p[0..7] must stay inside the segment
     const uint8_t *p = (const uint8_t *)a;
-    if (a - exec_start < 5) break;   // p[-5] must stay inside the segment
     if (p[-1] != 0xcc && p[-1] != 0x90 && p[-1] != 0xc3 && p[-5] != 0xe9) continue;
     if (p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 && p[3] == 0xe5)
       return (uint8_t *)a;
@@ -2042,7 +2085,7 @@ static int extract_identity_elf(const uint8_t *base, size_t fsz, const Elf64_Ehd
   for (int i = 0; i < eh->e_phnum; i++) {
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
     if (ph->p_type != PT_NOTE || ph->p_filesz < 16 || ph->p_filesz > 65536 ||
-        ph->p_offset + ph->p_filesz > fsz) continue;
+        ph->p_offset > fsz || ph->p_filesz > fsz - ph->p_offset) continue;
     if (parse_gnu_build_id(base + ph->p_offset, (size_t)ph->p_filesz, out))
       return 1;
   }
@@ -2091,6 +2134,7 @@ static int read_shim_cache(const ObjIdentity *id, uint64_t exec_size, ShimCacheE
   if (ent.id_kind != id->kind || ent.id_len != id->len || ent.exec_size != exec_size) return 0;
   if (memcmp(ent.id, id->bytes, id->len) != 0) return 0;
   if (ent.hop < 1 || ent.hop > 3 || ent.nc_layout > NC_LAYOUT_SMALLVEC) return 0;
+  if (!valid_nc_base(ent.nc_layout, ent.nc_base) || ent.reserved != 0) return 0;
   if (ent.bref_off < 0x70 || ent.bref_off > 0x180 || (ent.bref_off & 7) != 0) return 0;
   if (ent.ncoords_off <= ent.bref_off || ent.ncoords_off > ent.bref_off + 32 || (ent.ncoords_off & 7) != 0)
     return 0;
@@ -2280,7 +2324,7 @@ static int check_topdown_pos(const uint8_t *eb, size_t efsz, uintptr_t eva, uint
             eb[pos - 1] == 0x7e && eb[pos + 1] == 0x01);
   if (!ok) return 0;
   uintptr_t eb_start = (uintptr_t)eb;
-  uint8_t *pro = find_enclosing_prologue(eb_start, eb_start + pos);
+  uint8_t *pro = find_enclosing_prologue(eb_start, eb_start + efsz, eb_start + pos);
   if (!pro) return 0;
   size_t foff = (size_t)(pro - eb);
   if (foff + 128 > efsz || pos - foff >= 128) return 0;
@@ -2385,7 +2429,7 @@ static uint8_t *scan_lea_lcd(const uint8_t *b, size_t len, uintptr_t base_va,
       int32_t disp;
       memcpy(&disp, b + pos + 3, 4);
       if ((uintptr_t)(base_va + pos + 7 + (intptr_t)disp) == lcd_va) {
-        uint8_t *cand = find_enclosing_prologue(b_start, b_start + pos);
+        uint8_t *cand = find_enclosing_prologue(b_start, b_start + len, b_start + pos);
         if (cand && cand != fn) {
           fn = cand;
           fn_hits++;
@@ -2399,7 +2443,7 @@ static uint8_t *scan_lea_lcd(const uint8_t *b, size_t len, uintptr_t base_va,
     int32_t disp;
     memcpy(&disp, b + i + 3, 4);
     if ((uintptr_t)(base_va + i + 7 + (intptr_t)disp) == lcd_va) {
-      uint8_t *cand = find_enclosing_prologue(b_start, b_start + i);
+      uint8_t *cand = find_enclosing_prologue(b_start, b_start + len, b_start + i);
       if (cand && cand != fn) {
         fn = cand;
         fn_hits++;
@@ -2553,7 +2597,7 @@ static int scan_gen_img_bottomup(const uint8_t *eb, size_t efsz, uintptr_t eva,
         int matched = 0;
         for (int k = 0; k < ncur; k++) if (cur[k] == target) { matched = 1; break; }
         if (!matched) continue;
-        uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + pos);
+        uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + efsz, eb_start + pos);
         if (!caller) continue;
         size_t foff = (size_t)(caller - eb);
         uintptr_t cva = eva + foff;
@@ -2577,7 +2621,7 @@ static int scan_gen_img_bottomup(const uint8_t *eb, size_t efsz, uintptr_t eva,
       int matched = 0;
       for (int k = 0; k < ncur; k++) if (cur[k] == target) { matched = 1; break; }
       if (!matched) continue;
-      uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + i);
+      uint8_t *caller = find_enclosing_prologue(eb_start, eb_start + efsz, eb_start + i);
       if (!caller) continue;
       size_t foff = (size_t)(caller - eb);
       uintptr_t cva = eva + foff;
@@ -2744,8 +2788,9 @@ static int elf_va_to_off(const uint8_t *base, size_t fsz, const Elf64_Ehdr *eh,
                          uintptr_t va, size_t need_len, size_t *off_out) {
   for (int i = 0; i < eh->e_phnum; i++) {
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
-    if (ph->p_type != PT_LOAD || ph->p_offset + ph->p_filesz > fsz) continue;
-    if (va >= ph->p_vaddr && va + need_len <= ph->p_vaddr + ph->p_filesz) {
+    if (ph->p_type != PT_LOAD || ph->p_offset > fsz || ph->p_filesz > fsz - ph->p_offset) continue;
+    if (va >= ph->p_vaddr && need_len <= ph->p_filesz &&
+        va - ph->p_vaddr <= ph->p_filesz - need_len) {
       *off_out = (size_t)(ph->p_offset + (va - ph->p_vaddr));
       return 1;
     }
@@ -2754,7 +2799,10 @@ static int elf_va_to_off(const uint8_t *base, size_t fsz, const Elf64_Ehdr *eh,
 }
 
 // Locate SkFontationsScalerContext vtable + generateMetrics RVA on disk via DT_RELA
-// (R_X86_64_RELATIVE entries). Returns 1 if found, 0 if absent/not matched.
+// (R_X86_64_RELATIVE entries). Returns:
+//    1 if found,
+//    0 if DT_RELA exists but gi_rva is not in a matching vtable,
+//   -1 if DT_RELA is absent (e.g. RELR-only binary).
 static int find_vtable_in_elf_rela(const uint8_t *base, size_t fsz, const Elf64_Ehdr *eh,
                                    uintptr_t gi_rva, uintptr_t eva, size_t efsz,
                                    uint64_t *gm_rva_out, uint64_t *vtbl_rva_out) {
@@ -2762,7 +2810,7 @@ static int find_vtable_in_elf_rela(const uint8_t *base, size_t fsz, const Elf64_
   size_t rela_sz = 0;
   for (int i = 0; i < eh->e_phnum; i++) {
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
-    if (ph->p_type != PT_DYNAMIC || ph->p_offset + ph->p_filesz > fsz) continue;
+    if (ph->p_type != PT_DYNAMIC || ph->p_offset > fsz || ph->p_filesz > fsz - ph->p_offset) continue;
     const Elf64_Dyn *dyn = (const Elf64_Dyn *)(base + ph->p_offset);
     size_t ndyn = (size_t)(ph->p_filesz / sizeof(Elf64_Dyn));
     for (size_t j = 0; j < ndyn && dyn[j].d_tag != DT_NULL; j++) {
@@ -2771,21 +2819,22 @@ static int find_vtable_in_elf_rela(const uint8_t *base, size_t fsz, const Elf64_
     }
     break;
   }
-  if (!rela_va || rela_sz < 7 * sizeof(Elf64_Rela)) return 0;
+  if (!rela_va || rela_sz < 7 * sizeof(Elf64_Rela)) return -1;
   size_t rela_off = 0;
-  if (!elf_va_to_off(base, fsz, eh, rela_va, rela_sz, &rela_off)) return 0;
+  if (!elf_va_to_off(base, fsz, eh, rela_va, rela_sz, &rela_off)) return -1;
   const Elf64_Rela *relas = (const Elf64_Rela *)(base + rela_off);
   size_t n = rela_sz / sizeof(Elf64_Rela);
   for (size_t i = 3; i + 3 < n; i++) {
     if ((uintptr_t)relas[i].r_addend != gi_rva) continue;
     if (ELF64_R_TYPE(relas[i].r_info) != R_X86_64_RELATIVE) continue;
+    if ((uintptr_t)relas[i].r_offset < 24) continue;
     uintptr_t vtbl = (uintptr_t)relas[i].r_offset - 24;
     int ok = 1;
     for (size_t k = 0; k < 7; k++) {
       const Elf64_Rela *r = &relas[i - 3 + k];
       if (ELF64_R_TYPE(r->r_info) != R_X86_64_RELATIVE ||
           (uintptr_t)r->r_offset != vtbl + k * 8 ||
-          (uintptr_t)r->r_addend < eva || (uintptr_t)r->r_addend >= eva + efsz) {
+          (uintptr_t)r->r_addend < eva || (uintptr_t)r->r_addend - eva >= efsz) {
         ok = 0;
         break;
       }
@@ -2807,9 +2856,14 @@ static int accept_probe_topdown(const uint8_t *caller, size_t foff, int hop, voi
   }
   uintptr_t gi_rva = pc->eva + foff;
   uint64_t gm_rva = 0, vtbl_rva = 0;
-  if (find_vtable_in_elf_rela(pc->base, pc->fsz, pc->eh, gi_rva, pc->eva, pc->efsz,
-                              &gm_rva, &vtbl_rva)) {
-    if (gm_rva < pc->eva || gm_rva + 220 > pc->eva + pc->efsz) {
+  int vrc = find_vtable_in_elf_rela(pc->base, pc->fsz, pc->eh, gi_rva, pc->eva, pc->efsz,
+                                    &gm_rva, &vtbl_rva);
+  if (vrc == 0) {
+    // DT_RELA is present, but this candidate is not in a 7-slot vtable: keep scanning.
+    return 0;
+  }
+  if (vrc == 1) {
+    if (gm_rva < pc->eva || pc->efsz < 220 || gm_rva - pc->eva > pc->efsz - 220) {
       pc->res = -5;
       return 1;
     }
@@ -2837,8 +2891,9 @@ static int accept_probe_topdown(const uint8_t *caller, size_t foff, int hop, voi
 // install_skia_hooks(). Returns hop count (1..3) on match, or negative error code:
 //   -1: unreadable / not x86-64 ELF   -2: LCD_STOCK not unique
 //   -3: LEA to LCD_STOCK not unique   -4: SkFontationsScalerContext::generateImage not found
+//   -5: prologue or SkFontationsScalerContext field offsets unrecognized
 SHIM_EXPORT int fontlab_probe_elf(const char *path) {
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return -1;
   struct stat st;
   if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
@@ -2854,14 +2909,16 @@ SHIM_EXPORT int fontlab_probe_elf(const char *path) {
   if (memcmp(base, ELFMAG, SELFMAG) != 0 || base[EI_CLASS] != ELFCLASS64 || base[EI_DATA] != ELFDATA2LSB)
     goto out;
   const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-  if (eh->e_phentsize < sizeof(Elf64_Phdr) || eh->e_phoff + (size_t)eh->e_phnum * eh->e_phentsize > fsz)
+  if (eh->e_machine != EM_X86_64) goto out;
+  if (eh->e_phentsize < sizeof(Elf64_Phdr) || eh->e_phoff > fsz ||
+      eh->e_phnum > (fsz - eh->e_phoff) / eh->e_phentsize)
     goto out;
 
   size_t efo = 0, efsz = 0;
   uintptr_t eva = 0;
   for (int i = 0; i < eh->e_phnum; i++) {
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
-    if (ph->p_type != PT_LOAD || ph->p_offset + ph->p_filesz > fsz) continue;
+    if (ph->p_type != PT_LOAD || ph->p_offset > fsz || ph->p_filesz > fsz - ph->p_offset) continue;
     if ((ph->p_flags & PF_X) && ph->p_filesz > efsz) {
       efo = (size_t)ph->p_offset;
       eva = (uintptr_t)ph->p_vaddr;
@@ -2878,8 +2935,9 @@ SHIM_EXPORT int fontlab_probe_elf(const char *path) {
   if (have_id) {
     ShimCacheEntry ent;
     if (read_shim_cache(&id, (uint64_t)efsz, &ent) &&
-        ent.gi_rva >= eva && ent.gi_rva + 128 <= eva + efsz &&
-        ent.gm_rva >= eva && ent.gm_rva + 220 <= eva + efsz) {
+        efsz >= 220 &&
+        ent.gi_rva >= eva && ent.gi_rva - eva <= efsz - 128 &&
+        ent.gm_rva >= eva && ent.gm_rva - eva <= efsz - 220) {
       const uint8_t *gi = eb + (size_t)(ent.gi_rva - eva);
       const uint8_t *gm = eb + (size_t)(ent.gm_rva - eva);
       if (looks_like_fontations_gen_image(gi) && safe_prologue_len(gi) && safe_prologue_len(gm)) {
@@ -2895,9 +2953,10 @@ SHIM_EXPORT int fontlab_probe_elf(const char *path) {
   for (int i = 0; i < eh->e_phnum; i++) {
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff + (size_t)i * eh->e_phentsize);
     if (ph->p_type != PT_LOAD || ph->p_flags != PF_R || ph->p_filesz < sizeof LCD_STOCK ||
-        ph->p_offset + ph->p_filesz > fsz) continue;
+        ph->p_offset > fsz || ph->p_filesz > fsz - ph->p_offset) continue;
     size_t start = ((size_t)ph->p_offset + 3) & ~(size_t)3;
     size_t end = (size_t)ph->p_offset + (size_t)ph->p_filesz - sizeof LCD_STOCK;
+    if (start > end) continue;
     uintptr_t va_delta = (uintptr_t)ph->p_vaddr - ((uintptr_t)base + (size_t)ph->p_offset);
     scan_lcd_range((uintptr_t)base + start, (uintptr_t)base + end, va_delta, &lcd_va, &lcd_hits);
   }
@@ -2963,7 +3022,13 @@ static void resolve_exec_syms(void) {
     __atomic_store_n(&real_posix_spawn, dlsym(RTLD_NEXT, "posix_spawn"), __ATOMIC_RELEASE);
   if (!__atomic_load_n(&real_posix_spawnp, __ATOMIC_RELAXED))
     __atomic_store_n(&real_posix_spawnp, dlsym(RTLD_NEXT, "posix_spawnp"), __ATOMIC_RELEASE);
-  __atomic_store_n(&exec_syms_resolved, 1, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&real_sendmsg, __ATOMIC_RELAXED) &&
+      __atomic_load_n(&real_execve, __ATOMIC_RELAXED) &&
+      __atomic_load_n(&real_execv, __ATOMIC_RELAXED) &&
+      __atomic_load_n(&real_execvp, __ATOMIC_RELAXED) &&
+      __atomic_load_n(&real_posix_spawn, __ATOMIC_RELAXED) &&
+      __atomic_load_n(&real_posix_spawnp, __ATOMIC_RELAXED))
+    __atomic_store_n(&exec_syms_resolved, 1, __ATOMIC_RELEASE);
 }
 
 // Chromium subprocesses that never render Blink/Skia text (crashpad-handler, network/audio/
@@ -3009,26 +3074,34 @@ static int shared_dir(const char *dir) {
 }
 
 static void strip_ld_preload(void) {
-#ifdef FONTLAB_PANGO_PROXY
-  return;
-#else
+  // Strip legacy fontlab-text-shim.so from LD_PRELOAD (both in preload mode and during
+  // transition logins when the OS-wide libpango proxy claims first). Preserve unrelated
+  // preload entries untouched, and abort rewriting if buffer capacity would be exceeded.
   const char *lp = getenv("LD_PRELOAD");
-  if (!lp) return;
+  if (!lp || !strstr(lp, "fontlab-text-shim.so")) return;
   char keep[4096] = "", item[1024];
   const char *p = lp;
+  int removed_any = 0;
   while (*p) {
     size_t k = strcspn(p, ": ");
-    if (k && k < sizeof item) {
+    if (k >= sizeof item) return;   // preserve original env rather than silently dropping long entry
+    if (k) {
       memcpy(item, p, k); item[k] = 0;
-      if (!strstr(item, "fontlab-text-shim.so") && strlen(keep) + k + 2 < sizeof keep) {
+      const char *base = strrchr(item, '/');
+      const char *name = base ? base + 1 : item;
+      if (!strcmp(name, "fontlab-text-shim.so")) {
+        removed_any = 1;
+      } else {
+        size_t need = strlen(keep) + k + (*keep ? 2 : 1);
+        if (need > sizeof keep) return;
         if (*keep) strcat(keep, ":");
         strcat(keep, item);
       }
     }
     p += k; if (*p) p++;
   }
+  if (!removed_any) return;
   if (*keep) setenv("LD_PRELOAD", keep, 1); else unsetenv("LD_PRELOAD");
-#endif
 }
 
 // Check ~/.config/fontlab/chromium-exclude (one executable basename or full path per line,
@@ -3058,10 +3131,6 @@ static int is_excluded(const char *exe_path, const char *exe_base) {
 // glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
 __attribute__((constructor)) static void shim_init(int argc, char **argv, char **envp) {
   (void)envp;
-  // Defer dlsym() off non-Chromium process startup: register an atfork prepare handler so
-  // any process that calls fork() resolves wrapped libc symbols safely in the parent before
-  // fork(), while short-lived non-Chromium commands exit shim_init() with zero dlsym calls.
-  pthread_atfork(resolve_exec_syms, NULL, NULL);
 
   char exe[4096], probe[4200];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -3127,6 +3196,7 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
   if (__atomic_exchange_n(&fontlab_shim_claimed, 1, __ATOMIC_ACQ_REL) != 0)
     return;
   resolve_exec_syms();
+  pthread_atfork(resolve_exec_syms, NULL, NULL);
   is_chromium = 1;
   const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
   if (dbg && *dbg && *dbg != '0') shim_debug = 1;
@@ -3136,8 +3206,13 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
     ui_weight = ui_weight_cfg;
   init_status(exe_base, argc, argv);
   if (use_ft || ui_weight > 0) patch_skia();
+#ifdef FONTLAB_PANGO_PROXY
+  // In OS-wide proxy mode, always drop any stale legacy LD_PRELOAD entry during transition logins.
+  strip_ld_preload();
+#else
   if (use_ft) return;
   strip_ld_preload();
+#endif
 }
 
 // ---- browser process: add the flags to its own command line ----
@@ -3225,7 +3300,9 @@ SHIM_EXPORT ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
   ssize_t r = REAL(sendmsg)(fd, &mm, flags);
   free(o);
   if (r == (ssize_t)(len + add)) return (ssize_t)len;
-  return r < 0 ? r : -1;
+  if (r < 0) return r;
+  errno = EIO;
+  return -1;
 }
 
 // ---- no-zygote path: renderers exec'd straight from the browser process ----

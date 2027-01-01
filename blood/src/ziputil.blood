@@ -46,6 +46,26 @@ priv fn safe_rel_path(name: str) -> Option<str> {
     .Some(std.text.join(clean, "/"))
 }
 
+priv const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024
+priv const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024
+
+priv const CRC32_NIB: [u32; 16] = [
+    0x00000000u32, 0x1DB71064u32, 0x3B6E20C8u32, 0x26D930ACu32,
+    0x76DC4190u32, 0x6B6B51F4u32, 0x4DB26158u32, 0x5005713Cu32,
+    0xEDB88320u32, 0xF00F9344u32, 0xD6D6A3E8u32, 0xCB61B38Cu32,
+    0x9B64C2B0u32, 0x86D3D2D4u32, 0xA00AE278u32, 0xBDBDF21Cu32,
+]
+
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..bytes.len() {
+        crc ^= bytes[i].to_u32()
+        crc = (crc >> 4) ^ CRC32_NIB[(crc & 0xFu32).to_u64()]
+        crc = (crc >> 4) ^ CRC32_NIB[(crc & 0xFu32).to_u64()]
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
 pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails { ZipError } {
     let len = data.len()
     if len < 22 {
@@ -59,23 +79,32 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
         pos -= 1
         let sig = le_u32(data, pos) ?? 0
         if sig == 0x06054b50 {
-            eocd = .Some(pos)
-            break
+            let cmt_len = le_u16(data, pos + 20) ?? 0
+            if pos + 22 + cmt_len == len {
+                eocd = .Some(pos)
+                break
+            }
         }
     }
     let .Some(eocd_off) = eocd else {
         fail ZipError { message: "end of central directory not found" }
     }
 
+    let disk_no = le_u16(data, eocd_off + 4) ?? 0
+    let cd_disk = le_u16(data, eocd_off + 6) ?? 0
     let total = le_u16(data, eocd_off + 10) ?? 0
     let cd_size = le_u32(data, eocd_off + 12) ?? 0
     let cd_offset = le_u32(data, eocd_off + 16) ?? 0
+    if disk_no != 0 || cd_disk != 0 {
+        fail ZipError { message: "multi-disk zip archives are not supported" }
+    }
     if total == 65535 || cd_offset == 4294967295 || cd_size == 4294967295 {
         fail ZipError { message: "zip64 archives are not supported" }
     }
-    if cd_offset > len || cd_size > len - cd_offset {
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
         fail ZipError { message: "truncated central directory" }
     }
+    let cd_end = cd_offset + cd_size
 
     std.sys.Fs.make_dir_all(dest_dir) catch {
         std.sys.IoError { .. } => fail ZipError { message: "could not create $dest_dir" }
@@ -83,8 +112,9 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
 
     let cd_pos = cd_offset
     let index: u64 = 0
+    let total_extracted: u64 = 0
     while index < total {
-        if cd_pos + 46 > len {
+        if cd_pos > cd_end || cd_end - cd_pos < 46 {
             fail ZipError { message: "truncated central directory entry" }
         }
         let sig = le_u32(data, cd_pos) ?? 0
@@ -96,15 +126,23 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
             fail ZipError { message: "encrypted zip entries are not supported" }
         }
         let method = le_u16(data, cd_pos + 10) ?? 0
+        let want_crc = (le_u32(data, cd_pos + 16) ?? 0).to_u32()
         let comp_size = le_u32(data, cd_pos + 20) ?? 0
         let uncomp_size = le_u32(data, cd_pos + 24) ?? 0
         let name_len = le_u16(data, cd_pos + 28) ?? 0
         let extra_len = le_u16(data, cd_pos + 30) ?? 0
         let comment_len = le_u16(data, cd_pos + 32) ?? 0
         let local_off = le_u32(data, cd_pos + 42) ?? 0
+        if comp_size == 4294967295 || uncomp_size == 4294967295 || local_off == 4294967295 {
+            fail ZipError { message: "zip64 entries are not supported" }
+        }
         let name_start = cd_pos + 46
-        if name_start > len || name_len > len - name_start {
+        if name_start > cd_end || name_len > cd_end - name_start {
             fail ZipError { message: "truncated zip entry name" }
+        }
+        let meta_rem = cd_end - (name_start + name_len)
+        if extra_len > meta_rem || comment_len > meta_rem - extra_len {
+            fail ZipError { message: "truncated zip central directory metadata" }
         }
         let name_bytes = data[name_start..name_start + name_len]
         let name = std.text.from_utf8_slice(name_bytes) catch {
@@ -119,7 +157,10 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
                 std.sys.IoError { .. } => fail ZipError { message: "could not create directory $dest_path" }
             }
         } else {
-            if local_off + 30 > len {
+            if uncomp_size > MAX_ENTRY_BYTES || uncomp_size > MAX_TOTAL_BYTES - total_extracted {
+                fail ZipError { message: "zip entry exceeds size limit: $name" }
+            }
+            if local_off > len || len - local_off < 30 {
                 fail ZipError { message: "truncated local file header" }
             }
             if (le_u32(data, local_off) ?? 0) != 0x04034b50 {
@@ -138,13 +179,20 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
                 }
                 compressed.to_vec()
             } else if method == 8 {
-                let max_out = if uncomp_size > 0 { uncomp_size } else { 1_073_741_824 }
-                std.compress.deflate.inflate_raw(compressed, max_out) catch {
+                let inflated = std.compress.deflate.inflate_raw(compressed, uncomp_size) catch {
                     _ => fail ZipError { message: "invalid deflate stream for $name" }
                 }
+                if inflated.len() != uncomp_size {
+                    fail ZipError { message: "deflate size mismatch for $name" }
+                }
+                inflated
             } else {
                 fail ZipError { message: "unsupported compression method $method for $name" }
             }
+            if crc32_ieee(bytes) != want_crc {
+                fail ZipError { message: "crc32 mismatch for $name" }
+            }
+            total_extracted += bytes.len()
             let parent = std.path.parent(dest_path) catch { NotFound => "" }
             if !parent.is_empty() {
                 std.sys.Fs.make_dir_all(parent) catch {

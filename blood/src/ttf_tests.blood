@@ -1242,7 +1242,7 @@ priv fn tt_assert_variable_instanced(data: [u8], recs: Vec<OutRec>, with_hvar: b
     } else {
         assert tt_out_u16(data, hhea.off + 10) == 521
     }
-    assert tt_out_i16(data, hhea.off + 12) == 0
+    assert tt_out_i16(data, hhea.off + 12) == 2
     assert tt_out_i16(data, hhea.off + 14) == 50
     assert tt_out_i16(data, hhea.off + 16) == 450
     assert tt_out_u16(data, hhea.off + 34) == 7
@@ -1353,7 +1353,7 @@ test "synthetic variable instancer phantom metric fallback without HVAR" {
     tt_assert_variable_instanced(out, recs, false)
 }
 
-test "synthetic cvar keeps hinting while dropping variation tables" {
+test "synthetic cvar drops hinting at non-default weight rather than keeping stale cvt" {
     let var_font = tt_make_variable_font(true, true, false)
     let base = tt_make_base_font()
     let axes: Vec<fontlab.ttf.AxisCoord> = []
@@ -1361,20 +1361,11 @@ test "synthetic cvar keeps hinting while dropping variation tables" {
     tt_verify_sfnt(out)
     let recs = tt_parse_out(out)
     tt_assert_removed(recs)
-    assert tt_has(recs, T_FPGM)
-    assert tt_has(recs, T_PREP)
-    assert tt_has(recs, T_CVT)
-    assert tt_has(recs, T_HDMX)
-    assert tt_has(recs, T_LTSH)
-    assert tt_has(recs, T_VDMX)
-    let gasp = tt_get(recs, T_GASP)
-    assert gasp.len == 12
-    let maxp = tt_get(recs, T_MAXP)
-    assert tt_out_u16(out, maxp.off + 14) == 2
+    tt_assert_drop_hinting(recs)
     let a = tt_out_simple(out, recs, 1)
-    assert a.instr_len == 2
+    assert a.instr_len == 0
     let c = tt_out_comp(out, recs, 3)
-    assert c.instr_len == 2
+    assert c.instr_len == 0
 }
 
 test "synthetic graft replaces shared glyphs and remaps composites" {
@@ -1529,4 +1520,105 @@ test "synthetic HVAR lsb mapping overrides phantom sidebearings" {
     assert ma.adv == 450 && ma.lsb == 70
     assert mb.adv == 450 && mb.lsb == 30
     assert mc.adv == 520 && mc.lsb == 30
+}
+
+test "ttf rejects unsupported containers, avar v2, and non-increasing end_pts without trapping" {
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let base = tt_make_base_font()
+
+    // Unsupported ttcf / OTTO containers fail cleanly with TtfError.
+    let ttcf = tt_bytes([0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 0])
+    let err_ttcf = ""
+    let _: Vec<u8> = fontlab.ttf.at_weight(base, ttcf, "instance", axes.clone(), 400.0) catch {
+        fontlab.ttf.TtfError { message } => { err_ttcf = message; [] }
+    }
+    assert err_ttcf.contains("ttcf")
+
+    let otto = tt_bytes([0x4f, 0x54, 0x54, 0x4f, 0, 1, 0, 0, 0, 0, 0, 0])
+    let err_otto = ""
+    let _: Vec<u8> = fontlab.ttf.at_weight(base, otto, "instance", axes.clone(), 400.0) catch {
+        fontlab.ttf.TtfError { message } => { err_otto = message; [] }
+    }
+    assert err_otto.contains("OTTO")
+
+    // Malformed non-increasing contour endpoints must return TtfError (not bounds_check panic).
+    let vf = tt_make_variable_font(true, false, false)
+    let recs = tt_parse_out(vf)
+    let glyf = tt_get(recs, T_GLYF)
+    let loca = tt_get(recs, T_LOCA)
+    // Short loca: gid 1 offset is at loca.off + 2 (divided by 2).
+    let g1_off = glyf.off + tt_out_u16(vf, loca.off + 2).to_u64() * 2
+    // g1 has 2 contours (end_pts at g1_off + 10 and g1_off + 12): set [11, 6].
+    let bad_vf = vf.clone()
+    bad_vf.put_u16_be(g1_off + 10, 11u16)
+    bad_vf.put_u16_be(g1_off + 12, 6u16)
+    let err_ep = ""
+    let _: Vec<u8> = fontlab.ttf.at_weight(base, bad_vf, "instance", axes.clone(), 650.0) catch {
+        fontlab.ttf.TtfError { message } => { err_ep = message; [] }
+    }
+    assert err_ep.contains("non-increasing")
+}
+
+test "ttf applies MVAR deltas to OS/2 metrics and strips DSIG" {
+    let vf = tt_make_variable_font(true, false, false)
+    let base = tt_make_base_font()
+    // Build a valid MVAR table adding +40 to OS/2.sTypoAscender ('hasc') at wght=900 (scalar=0.5 at 650 -> +20).
+    let mvar: Vec<u8> = Vec.new()
+    mvar.push_u16_be(1)   // major
+    mvar.push_u16_be(0)   // minor
+    mvar.push_u16_be(0)   // reserved
+    mvar.push_u16_be(8)   // valueRecordSize
+    mvar.push_u16_be(1)   // valueRecordCount
+    mvar.push_u16_be(20)  // itemVariationStoreOffset (12 + 8)
+    // ValueRecord: 'hasc', outer=0, inner=0
+    mvar.push_u32_be(0x68617363)
+    mvar.push_u16_be(0)
+    mvar.push_u16_be(0)
+    // ItemVariationStore at +20: fmt=1, regionListOff=12, dataCount=1, dataOff[0]=28
+    mvar.push_u16_be(1)
+    mvar.push_u32_be(12)
+    mvar.push_u16_be(1)
+    mvar.push_u32_be(28)
+    // VariationRegionList at IVS+12: axisCount=2, regionCount=1
+    mvar.push_u16_be(2)
+    mvar.push_u16_be(1)
+    // Region 0: axis0 (wght): [0, 1, 1], axis1 (opsz): [0, 0, 0]
+    mvar.push_u16_be(0)
+    mvar.push_u16_be(0x4000)
+    mvar.push_u16_be(0x4000)
+    mvar.push_u16_be(0)
+    mvar.push_u16_be(0)
+    mvar.push_u16_be(0)
+    // ItemVariationData at IVS+28: itemCount=1, wordDeltaCount=1, regionIndexCount=1, regionIdx=[0], delta=+40
+    mvar.push_u16_be(1)
+    mvar.push_u16_be(1)
+    mvar.push_u16_be(1)
+    mvar.push_u16_be(0)
+    mvar.push_u16_be(40)
+
+    // Rebuild vf replacing MVAR and adding a DSIG table.
+    let recs = tt_parse_out(vf)
+    let tables: Vec<TestTable> = Vec.new()
+    for r in recs {
+        if r.tag == T_MVAR {
+            tables.push(TestTable { tag: T_MVAR, data: mvar.clone() })
+        } else {
+            tables.push(TestTable { tag: r.tag, data: vf[r.off..r.off + r.len].to_vec() })
+        }
+    }
+    let tag_dsig: u32 = 0x44534947
+    tables.push(TestTable { tag: tag_dsig, data: tt_bytes([0, 0, 0, 1, 0, 0, 0, 0]) })
+    let vf2 = tt_write_sfnt(mut tables)
+
+    let axes: Vec<fontlab.ttf.AxisCoord> = []
+    let out = fontlab.ttf.at_weight(base, vf2, "instance", axes, 650.0)?
+    tt_verify_sfnt(out)
+    let out_recs = tt_parse_out(out)
+    assert !tt_has(out_recs, tag_dsig)
+    let os2_before = tt_get(recs, T_OS2)
+    let os2_after = tt_get(out_recs, T_OS2)
+    let before_asc = tt_out_i16(vf, os2_before.off + 68)
+    let after_asc = tt_out_i16(out, os2_after.off + 68)
+    // tt_avar() maps wght=650 (0.5) -> 0.4, so +40 * 0.4 = +16.
+    assert after_asc == before_asc + 16
 }
