@@ -5,6 +5,10 @@
 #   3. build the Chromium text shim into ~/.local/share/fontlab/runtime
 #   4. fontlab apply: adds the shim to the login session (LD_PRELOAD), so log out and back in
 set -euo pipefail
+if [ "$(id -u)" -eq 0 ]; then
+  echo "fontlab: run ./install.sh as your normal user, not with sudo (use --system for root-owned files)." >&2
+  exit 1
+fi
 cd "$(dirname "$(realpath "$0")")"
 case "${XDG_DATA_HOME-}" in
   /*) DATA_HOME="$XDG_DATA_HOME" ;;

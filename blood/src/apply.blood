@@ -18,6 +18,9 @@ pub fn Report.summary(r: Report) -> str {
 }
 
 pub fn fc_cache(p: fontlab.paths.Paths) needs { std.sys.Process } {
+    if p.is_test_home {
+        return
+    }
     let parent = std.path.parent(p.installed_fonts()) catch { NotFound => return }
     let cmd = std.sys.command("fc-cache")
     std.sys.arg(mut cmd, parent)
@@ -91,7 +94,7 @@ pub fn apply(p: fontlab.paths.Paths, st: Map<str, str>, system: bool, _on_progre
     for fs in sets {
         if fs.family.weight_key is .Some(wk) {
             let val = eff.get(wk) ?? "400"
-            if !fs.sources.is_empty() && val != "400" && fs.faces.is_empty() {
+            if fontlab.packages.is_installed(p, fs.family.id) && val != "400" && fs.faces.is_empty() {
                 report.notices.push("${wk}=${val} could not be built (missing source files for ${fs.family.id}; reinstall with: fontlab fonts install ${fs.family.id})")
             }
         }

@@ -112,7 +112,7 @@ pub fn is_installed(p: fontlab.paths.Paths, pkg_id: str) -> bool needs { std.sys
 }
 
 pub fn fingerprint(path: str) -> str needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return ""
     }
     "${st.inode}:${st.len}:${st.modified.ns}"
@@ -152,7 +152,7 @@ priv fn walk_fonts(dir: str, own: str, patterns: Vec<str>, mut out: Vec<str>) ne
             if full != own {
                 subdirs.push(full.clone())
             }
-        } else if e.kind is .File {
+        } else if e.kind is .File || (e.kind is .Symlink && fontlab.fsutil.is_file(full)) {
             let matched = false
             for pat in patterns {
                 if fontlab.fsutil.glob_match(pat, e.name) {
@@ -338,19 +338,25 @@ pub fn download_file(url: str, dest: str, expected_sha256: str, on_progress: (st
     std.sys.arg(mut cmd, "-fsSL")
     std.sys.arg(mut cmd, "-A")
     std.sys.arg(mut cmd, "fontlab")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "15")
     std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "300")
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, dest)
     std.sys.arg(mut cmd, url)
     let output = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
             fontlab.fsutil.remove_file(dest)
-            fail PackageError { message: "download failed: $url" }
+            fail PackageError { message: "download failed (is curl installed?): ${kind.message()}" }
         }
-        std.sys.Nonzero { .. } => {
+        std.sys.Nonzero { output } => {
             fontlab.fsutil.remove_file(dest)
-            fail PackageError { message: "download failed: $url" }
+            let detail = output.stderr.trim()
+            if detail.is_empty() {
+                fail PackageError { message: "download failed: $url" }
+            }
+            fail PackageError { message: "download failed ($name): $detail" }
         }
     }
     let _ = output
@@ -496,7 +502,7 @@ pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) ->
             fail PackageError { message: "could not create $cache" }
         }
     }
-    let work = std.path.join(cache, "${pkg_id}-work")
+    let work = std.path.join(cache, "${pkg_id}-work.${std.sys.Process.pid()}")
     fontlab.fsutil.remove_tree_ignore(work)
     std.sys.Fs.make_dir_all(work) catch {
         std.sys.IoError { .. } => {

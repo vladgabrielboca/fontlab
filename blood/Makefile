@@ -1,4 +1,4 @@
-BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
+BLOOD ?= $(shell command -v blood 2>/dev/null || echo "$(HOME)/.blood/bin/blood")
 OUT ?= fontlab
 
 .PHONY: all check test lint clean
@@ -6,16 +6,16 @@ OUT ?= fontlab
 all: $(OUT)
 
 $(OUT): package.blood c/sys.c src/*.blood
-	$(BLOOD) build --opt=z --lto=full -o $(OUT)
+	"$(BLOOD)" build --opt=z --lto=full -o "$(OUT)"
 
 check:
-	$(BLOOD) check
+	"$(BLOOD)" check
 
 test:
-	$(BLOOD) check && $(BLOOD) test
+	"$(BLOOD)" check && "$(BLOOD)" test
 
 lint:
-	$(BLOOD) lint
+	"$(BLOOD)" lint
 
 clean:
-	rm -f $(OUT)
+	rm -f "$(OUT)"

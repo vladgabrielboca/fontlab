@@ -112,8 +112,7 @@ priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> 
 }
 
 priv fn looks_like_program(arg: str) -> bool {
-    if arg == "fontlab" { return true }
-    arg.contains("/")
+    arg == "fontlab" || arg.ends_with("/fontlab")
 }
 
 priv fn wants_help(args: [str]) -> bool {
@@ -450,7 +449,9 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
         std.path.join(p.chromium_src_dir(), "text-shim.c")
     }
     if ctx.system_proxy {
-        if fontlab.chromium_conf.system_proxy_pending(p) {
+        if fontlab.chromium_conf.shim_stale(p, p.chromium_src_dir()) {
+            doctor_line(false, "OS-wide Chromium proxy ${p.system_proxy_so()} is older than $src_file: run fontlab apply --system")
+        } else if fontlab.chromium_conf.system_proxy_pending(p) {
             doctor_line(false, "OS-wide Chromium proxy ${p.system_proxy_so()} is older than staged build: run fontlab apply --system")
         } else {
             doctor_line(true, "OS-wide Chromium proxy ${p.system_proxy_so()} (zero LD_PRELOAD)")
@@ -601,14 +602,18 @@ priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.E
         }
     }
     let st = fontlab.state.load(p)?
+    let preset_opt: Option<(str, Map<str, str>)> = match compare {
+        .Some(name) => .Some((name.clone(), fontlab.state.load_preset(p, name)?))
+        .None => .None
+    }
     let live_h = fontlab.preview.new_handle("preview")
     let error = live_h.show(p, st, "current settings", .None)
     let final_error: Option<str> = error
-    if final_error is .None && compare is .Some(name) {
-        let preset_st = fontlab.state.load_preset(p, name)?
+    if final_error is .None && preset_opt is .Some(pair) {
         let cmp_h = fontlab.preview.new_handle("compare")
-        let err2 = cmp_h.compare(p, preset_st, "saved preset '$name'")
+        let err2 = cmp_h.compare(p, pair.1, "saved preset '${pair.0}'")
         if err2 is .Some(e) {
+            live_h.stop()
             final_error = .Some(e)
         }
     }
@@ -781,7 +786,7 @@ priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs {
 
 pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
     let start: u64 = 0
-    if args.len() > 0 && looks_like_program(args[0]) {
+    if args.len() > 1 && looks_like_program(args[0]) {
         start = 1
     }
     let cli = args.slice(start, args.len())

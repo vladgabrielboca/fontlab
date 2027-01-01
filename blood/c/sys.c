@@ -395,26 +395,38 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
     if (b1 == -3) return -3;
     if (b1 < 0) return 27;
     if (b1 == '[') {
-        int b2 = read_byte_timeout(25);
-        if (b2 == -3) return -3;
-        if (b2 < 0) return 27;
-        if (b2 == 'A') return 1001;
-        if (b2 == 'B') return 1002;
-        if (b2 == 'D') return 1003;
-        if (b2 == 'C') return 1004;
-        if (b2 == 'Z') return 1005;
-        if (b2 == 'H') return 1007;
-        if (b2 == 'F') return 1008;
-        if (b2 >= '0' && b2 <= '9') {
-            int b3 = read_byte_timeout(25);
-            if (b3 == -3) return -3;
-            if (b3 == '~') {
-                if (b2 == '3') return 1006;
-                if (b2 == '1' || b2 == '7') return 1007;
-                if (b2 == '4' || b2 == '8') return 1008;
-                if (b2 == '5') return 1009;
-                if (b2 == '6') return 1010;
+        /* Consume complete CSI sequence: parameter bytes 0x30..0x3F,
+         * intermediate bytes 0x20..0x2F, final byte 0x40..0x7E. */
+        int params[16];
+        int nparams = 0;
+        int final_b = -1;
+        for (int i = 0; i < 32; i++) {
+            int c = read_byte_timeout(25);
+            if (c == -3) return -3;
+            if (c < 0) return (i == 0) ? 27 : -1;
+            if (c >= 0x40 && c <= 0x7e) {
+                final_b = c;
+                break;
             }
+            if (nparams < 16) params[nparams++] = c;
+        }
+        if (final_b < 0) return -1;
+        if (nparams == 0) {
+            if (final_b == 'A') return 1001;
+            if (final_b == 'B') return 1002;
+            if (final_b == 'D') return 1003;
+            if (final_b == 'C') return 1004;
+            if (final_b == 'Z') return 1005;
+            if (final_b == 'H') return 1007;
+            if (final_b == 'F') return 1008;
+            return -1;
+        }
+        if (nparams == 1 && final_b == '~') {
+            if (params[0] == '3') return 1006;
+            if (params[0] == '1' || params[0] == '7') return 1007;
+            if (params[0] == '4' || params[0] == '8') return 1008;
+            if (params[0] == '5') return 1009;
+            if (params[0] == '6') return 1010;
         }
         return -1;
     }

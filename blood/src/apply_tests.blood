@@ -154,10 +154,10 @@ test "preview page renders template, rows, backgrounds and escaping" {
     assert html.contains("<title>fontlab: ${escaped}</title>")
     assert html.contains("<header><b>${escaped}</b>   hinting=slight   mono_hinting=slight")
     assert html.contains("ui_weight=400   mono_weight=400   web_fonts=system")
-    assert html.contains("<section class=\"black\"><h2>${label}</h2>")
-    assert html.contains("<section class=\"dark\"><h2>${label}</h2>")
-    assert html.contains("<section class=\"white\"><h2>${label}</h2>")
-    assert html.contains("<section class=\"grey\"><h2>${label}</h2>")
+    assert html.contains("<section class=\"black\"><h2>black #000</h2>")
+    assert html.contains("<section class=\"dark\"><h2>dark grey #24272e</h2>")
+    assert html.contains("<section class=\"white\"><h2>white #fff</h2>")
+    assert html.contains("<section class=\"grey\"><h2>light grey #f0f0f0</h2>")
     assert html.contains("<p class=\"s11\" title=\"sans-serif 11px\">The quick brown fox jumps over the lazy dog.")
     assert html.contains("<p class=\"s14 ui\" title=\"system-ui 14px\">")
     assert html.contains("<p class=\"glyphs\">abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ &amp;@#%*(){}[]</p>")
@@ -428,5 +428,55 @@ test "apply preserves pending proxy notice and gates /etc/environment on --syste
         assert saw_env_note
         assert !rep.changed.contains("/etc/environment")
         assert !fontlab.fsutil.file_exists(p.environment_file)
+    }
+}
+
+test "wave3 regressions: symlinked font walk, numeric XML entity, state trim, and replace_dir rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-wave3-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+
+        // Symlinked font files (Nix/stow) are found by packages.find_fonts.
+        let store = std.path.join(work, "nix-store/Inter-Regular.ttf")
+        touch_file(store.clone())?
+        let user_fonts = std.path.join(p.data_root, "fonts")
+        std.sys.Fs.make_dir_all(user_fonts.clone())?
+        let link = std.path.join(user_fonts, "Inter-Regular.ttf")
+        std.sys.Fs.symlink(store, link.clone())?
+        let found = fontlab.packages.find_fonts(p, ["Inter-*.[ot]tf"])
+        assert found.contains(link)
+
+        // Numeric XML character reference in system fontconfig is decoded cleanly.
+        let sys_fc = p.system_fontconfig_dir
+        std.sys.Fs.make_dir_all(sys_fc.clone())?
+        std.sys.Fs.write(
+            std.path.join(sys_fc, "51-num.conf"),
+            std.bytes.of_str("<fontconfig><match target=\"pattern\"><test name=\"family\"><string>sans-serif</string></test><edit name=\"family\" mode=\"assign\"><string>&#76;iberation Sans</string></edit></match></fontconfig>\n"),
+        )?
+        let st = fontlab.settings.defaults()
+        st.insert("web_fonts", "inter")
+        let (_, web_opt) = fontlab.fontconfig.confs(p, st, [])
+        let web_xml = web_opt ?? ""
+        assert web_xml.contains("<string>Liberation Sans</string>")
+        assert !web_xml.contains("&amp;#76;")
+
+        // Whitespace-padded numeric state value normalizes cleanly.
+        assert fontlab.state.normalize("gamma", " 1.0 ") == "1.0"
+
+        // replace_dir rolls back target if renaming stage fails.
+        let target = std.path.join(work, "target-dir")
+        let keep_file = std.path.join(target, "keep.txt")
+        touch_file(keep_file.clone())?
+        let missing_stage = std.path.join(work, "does-not-exist-stage")
+        let rolled_back = try {
+            fontlab.fsutil.replace_dir(missing_stage, target.clone())?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert rolled_back
+        assert fontlab.fsutil.file_exists(keep_file)
     }
 }

@@ -259,6 +259,44 @@ priv fn xml_entity_len(s: str, at: u64) -> u64 {
     0
 }
 
+priv fn decode_numeric_entity(ent: str) -> Option<str> {
+    if ent.len() < 4 || !ent.starts_with("&#") || !ent.ends_with(";") {
+        return .None
+    }
+    let hex = ent.byte(2) == 'x'
+    let start: u64 = if hex { 3 } else { 2 }
+    let end = ent.len() - 1
+    if start >= end {
+        return .None
+    }
+    let cp: u64 = 0
+    for i in start..end {
+        let b = ent.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if hex && b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        cp = cp * (if hex { 16 } else { 10 }) + digit
+        if cp > 0x10FFFF {
+            return .None
+        }
+    }
+    // Reject invalid XML 1.0 character code points (control chars other than HT/LF/CR, surrogates).
+    let valid_xml = cp == 0x09 || cp == 0x0A || cp == 0x0D
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+    if !valid_xml {
+        return .None
+    }
+    .Some(std.text.from_scalar(cp.to_u32()))
+}
+
 priv fn xml_unescape_checked(s: str) -> Option<str> {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
@@ -272,7 +310,10 @@ priv fn xml_unescape_checked(s: str) -> Option<str> {
             else if starts_at(s, i, "&gt;") { out.push_byte('>') }
             else if starts_at(s, i, "&quot;") { out.push_byte('"') }
             else if starts_at(s, i, "&apos;") { out.push_byte('\'') }
-            else { out.push_str(s[i..(i + elen)]) }
+            else {
+                let .Some(decoded) = decode_numeric_entity(s[i..(i + elen)]) else { return .None }
+                out.push_str(decoded)
+            }
             i += elen
             continue
         }

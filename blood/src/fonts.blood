@@ -495,7 +495,9 @@ pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> 
         }
         for e in entries {
             if e.kind is .Dir {
-                if !e.name.starts_with(".") && !known.contains(e.name) {
+                if (e.name.starts_with(".") && (e.name.ends_with(".stage") || e.name.ends_with(".old")))
+                    || (!e.name.starts_with(".") && !known.contains(e.name))
+                {
                     orphans.push(std.path.join(root, e.name))
                 }
             }
@@ -535,6 +537,7 @@ pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> 
     for fs in todo {
         let stage = std.path.join(root, ".${fs.family.id}.stage")
         fontlab.fsutil.remove_tree_ignore(stage)
+        defer fontlab.fsutil.remove_tree_ignore(stage)
         std.sys.Fs.make_dir_all(stage) catch {
             std.sys.IoError { .. } => fail FontError { message: "could not create $stage" }
         }

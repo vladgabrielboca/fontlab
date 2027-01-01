@@ -37,7 +37,7 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 | Installed fonts | `~/.local/share/fonts/fontlab/<pkg>/` | Active families with `.fontlab-key`; swapped atomically via `replace_dir()`. |
 | Fontconfig | `~/.config/fontconfig/conf.d/70-fontlab-render.conf`, `71-fontlab-web.conf` | Grayscale AA (`rgba none`), hinting, icon exclusions, `<rejectfont>` globs, web aliases. |
 | Chromium config | `~/.config/fontlab/chromium-text.conf`, `chromium-fonts.conf`, `chromium-exclude` | Runtime settings, private `FONTCONFIG_FILE`, and opt-out list. |
-| OS-wide proxy (`--system`) | `/usr/lib/fontlab/libpango-1.0.so.0`, `/etc/ld.so.conf.d/00-fontlab.conf` | Transparent ELF proxy (`DT_NEEDED` -> real `/usr/lib/libpango-1.0.so.0`). Zero `LD_PRELOAD` overhead. |
+| OS-wide proxy (`--system`) | `/usr/lib/fontlab/libpango-1.0.so.0`, `/etc/ld.so.conf.d/00-fontlab.conf` | Transparent ELF proxy (`DT_NEEDED` -> real system `libpango-1.0.so.0`). Zero `LD_PRELOAD` overhead. |
 | User fallback shim | `~/.local/share/fontlab/runtime/fontlab-text-shim.so` | Rootless `LD_PRELOAD` fallback; also staged `libpango-1.0.so.0` and `.shim-source.sha256`. |
 | Session env | `~/.config/environment.d/90-fontlab.conf`, `~/.config/uwsm/env` | Adds `LD_PRELOAD` only when OS-wide proxy is absent; sets Qt Quick vars when `qml_native_text=on`. |
 | GTK4 | `~/.config/gtk-4.0/settings.ini` | Updates only `[Settings]` font keys (`gtk-font-rendering=manual`, grayscale AA, hinting). |
@@ -57,8 +57,8 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 ### Two loading modes
 
 1. **OS-wide `libpango-1.0.so.0` ELF proxy (recommended, `fontlab apply --system`):**
-   - Chromium, Electron, CEF (`libcef.so`), and AppImages all directly link `libpango-1.0.so.0` ahead of `libc.so.6`. CLI tools (`bash`, `git`, `cc`, `python3`, daemons) do not.
-   - `/usr/lib/fontlab/libpango-1.0.so.0` has `SONAME=libpango-1.0.so.0` and `DT_NEEDED=<real system libpango-1.0.so.0>`. `/etc/ld.so.conf.d/00-fontlab.conf` puts it first in `/etc/ld.so.cache`.
+   - Chromium, Electron, CEF (`libcef.so`), and AppImages all directly link `libpango-1.0.so.0` ahead of `libc.so.6`. CLI tools (`bash`, `git`, `cc`, `python3`) do not. Non-Chromium Pango-linked GUI apps/daemons (e.g. compositor, IME, GTK portals) map the proxy passively and return from `shim_init()` in microseconds without hooking or registering `pthread_atfork`.
+   - `/usr/lib/fontlab/libpango-1.0.so.0` has `SONAME=libpango-1.0.so.0` and `DT_NEEDED=<real system libpango-1.0.so.0>` (detected automatically for Arch `/usr/lib`, Fedora/RHEL `/usr/lib64`, Debian/Ubuntu multiarch). `/etc/ld.so.conf.d/00-fontlab.conf` puts it first in `/etc/ld.so.cache`.
    - Survives distro `pango` upgrades (zero copied Pango code), works under SUID `chrome-sandbox` (`AT_SECURE=1`), takes effect immediately after `ldconfig`, and lets `apply` drop session `LD_PRELOAD` completely.
 2. **User-space `LD_PRELOAD` fallback (rootless):**
    - Used automatically when `/usr/lib/fontlab/libpango-1.0.so.0` is not installed. Non-Chromium processes exit `shim_init()` after `readlink` + `access`.

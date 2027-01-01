@@ -443,12 +443,12 @@ pub fn toggle_excluded(p: fontlab.paths.Paths, name: str, binary: Option<str>) -
 
 pub fn default_status_dir() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("FONTLAB_STATUS_DIR") is .Some(override_dir) {
-        if !override_dir.is_empty() {
+        if override_dir.starts_with("/") {
             return .Some(override_dir)
         }
     }
     if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
-        if !xdg.is_empty() {
+        if xdg.starts_with("/") {
             return .Some(std.path.join(xdg, "fontlab"))
         }
     }
@@ -575,8 +575,9 @@ pub fn read_status_files(status_dir: Option<str>, proc_root: str) -> Vec<ShimSta
         let exe_link = std.path.join(pid_dir, "exe")
         let real_exe = std.sys.Fs.read_link(exe_link) catch { std.sys.IoError { .. } => "" }
         if !real_exe.is_empty() && !exe.is_empty() {
-            let clean_exe = strip_deleted_suffix(real_exe)
-            if basename(clean_exe) != exe {
+            let clean_base = basename(strip_deleted_suffix(real_exe))
+            let want = if clean_base.len() > 31 { clean_base[0..31] } else { clean_base }
+            if want != exe {
                 continue
             }
         }

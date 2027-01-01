@@ -19,7 +19,7 @@ This experimental branch rewrites `fontlab` in native [Blood](https://github.com
 ## What it does
 
 - **Real FreeType in Chromium, Electron, and CEF:** hooks `SkFontationsScalerContext` in memory (x86-64 Linux) so local fonts, `@font-face` web fonts, and variable fonts render through system `libfreetype.so.6` with real hinting, stem darkening, and your `FREETYPE_PROPERTIES` (including `truetype:interpreter-version=35`). Matches Firefox and Zen pixel-for-pixel.
-- **Zero-`LD_PRELOAD` OS-wide injection (`--system`):** installs `/usr/lib/fontlab/libpango-1.0.so.0` (`DT_NEEDED` -> real `/usr/lib/libpango-1.0.so.0`) via `/etc/ld.so.conf.d/00-fontlab.conf`. Every Chromium/Electron/CEF binary links `libpango-1.0.so.0` directly; CLI tools, shells, compilers, and daemons never load it. Survives `pacman -Syu` / `pango` upgrades, works under SUID `chrome-sandbox` (`AT_SECURE=1`), and needs no logout/login. Rootless `LD_PRELOAD` remains available as fallback.
+- **Zero-`LD_PRELOAD` OS-wide injection (`--system`):** installs `/usr/lib/fontlab/libpango-1.0.so.0` (`DT_NEEDED` -> real system `libpango-1.0.so.0`) via `/etc/ld.so.conf.d/00-fontlab.conf`. Every Chromium/Electron/CEF binary links `libpango-1.0.so.0` directly; CLI tools, shells, and compilers never load it, and non-Chromium Pango-linked apps/daemons exit `shim_init()` in microseconds without hooking. Survives `pacman -Syu` / `pango` upgrades, works under SUID `chrome-sandbox` (`AT_SECURE=1`), and needs no logout/login. Rootless `LD_PRELOAD` remains available as fallback.
 - **Stem darkening at `slight` or `none`:** pick `lucidglyph`, `strong_small`, `freetype`, or `match` (follows `/etc/environment`), paired with linear blending (`gamma=1.0`, `contrast=0.0`). Supports both FreeType's `slight` autofitter darkening and hintless (`chromium_hinting=none`) weight-attenuated stem darkening.
 - **Sharper browser UI text:** lifts Regular variable UI fonts (like Adwaita Sans and Inter) to optical `wght=475/500/550` in tabs and toolbars, without touching web pages or Electron apps.
 - **One config for the whole desktop:** manages `fontconfig`, GNOME/GTK4, Qt Quick native text, static font weights, presets, and `/etc/environment` from `~/.config/fontlab/state.toml`.
@@ -34,7 +34,8 @@ This experimental branch rewrites `fontlab` in native [Blood](https://github.com
 ### Prerequisites
 
 - **fontconfig** (`fc-cache`)
-- **`gcc` (or `cc`)**: compiles `fontlab-text-shim.so` and `libpango-1.0.so.0`.
+- **`gcc` (or `cc`)** and **`make`**: compile `fontlab-text-shim.so` and `libpango-1.0.so.0` (and build `blood/fontlab`).
+- **`curl`**: downloads optional font packages (`fontlab fonts install`).
 - **[Blood](https://github.com/anomalyco/blood)** (`blood` compiler): builds native `blood/fontlab`.
 
 ### Setup
@@ -95,6 +96,8 @@ See [docs/internals/architecture.md](docs/internals/architecture.md), [docs/inte
 ./uninstall.sh --system            # removes configs, fonts, user shim, and OS-wide proxy
 ./uninstall.sh --system --purge    # also deletes downloaded packages, presets, state, and cache
 ```
+
+> Note: `uninstall.sh` does not modify `/etc/environment`; if you set `system_env` to a value other than `keep`, remove `FREETYPE_PROPERTIES` / `QT_NO_SYNTHESIZED_BOLD` from `/etc/environment` manually if desired.
 
 ## Credits & License
 

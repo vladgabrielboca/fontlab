@@ -174,11 +174,11 @@ priv fn emit_row(mut frame: str, row: u64, content: str) {
 }
 
 priv fn frame_width(cw: i32) -> u64 {
-    if cw < 20 { 20 } else { cw.to_u64() }
+    if cw < 1 { 80 } else { cw.to_u64() }
 }
 
 priv fn frame_height(rh: i32) -> u64 {
-    if rh < 4 { 4 } else { rh.to_u64() }
+    if rh < 1 { 24 } else { rh.to_u64() }
 }
 
 priv fn wrap_text(text: str, width: u64) -> Vec<str> {
@@ -577,7 +577,12 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
                 }
             }
             .App(app) => {
-                if fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone())) {
+                let app_path: Option<str> = if app.custom && app.key.contains("/") {
+                    .Some(app.key.clone())
+                } else {
+                    app.path.clone()
+                }
+                if fontlab.chromium_inspect.is_excluded(s.p, app.name, app_path, .Some(s.excluded.clone())) {
                     text = "Excluded from the Chromium shim. Restart the app for changes to take effect."
                 } else {
                     text = "Active under the Chromium shim. Press Enter or Space to exclude this app."
@@ -704,7 +709,12 @@ priv fn Screen.draw_app_line(s: Screen, app: AppInfo, selected: bool, max_w: u64
     let label_style = if selected { "1;36" } else { "" }
     put_seg(mut line, mut col, max_w, "$cursor${app.name}", label_style)
     pad_col(mut line, mut col, max_w, VALUE_COL)
-    let excluded = fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone()))
+    let app_path: Option<str> = if app.custom && app.key.contains("/") {
+        .Some(app.key.clone())
+    } else {
+        app.path.clone()
+    }
+    let excluded = fontlab.chromium_inspect.is_excluded(s.p, app.name, app_path, .Some(s.excluded.clone()))
     if excluded {
         put_seg(mut line, mut col, max_w, "✗ excluded", "33")
         if app.custom {
@@ -829,10 +839,11 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
         emit_row(mut frame, 5, "")
     }
 
-    // List viewport.
-    let footer_top = if h > FOOTER_ROWS { h - FOOTER_ROWS } else { 0 }
-    let list_h_raw = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
-    let list_h = if list_h_raw < 3 { 3 } else { list_h_raw }
+    // List viewport. On very short terminals (< LIST_START + FOOTER_ROWS + 1), reserve the
+    // available rows for the list and omit the tall footer rather than overwriting the header.
+    let show_footer = h >= LIST_START + FOOTER_ROWS + 1
+    let footer_top = if show_footer { h - FOOTER_ROWS } else { h }
+    let list_h = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
     let row_n = s.row_count()
     if row_n == 0 && s.tab == 2 {
         let line = ""
@@ -840,13 +851,13 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
         pad_col(mut line, mut col, max_w, 2)
         put_seg(mut line, mut col, max_w,
             "No Chromium/Electron apps detected. Press a to add an executable name or path.", "2")
-        if LIST_START < h {
+        if LIST_START < footer_top {
             emit_row(mut frame, LIST_START, line)
         }
         let i2: u64 = 1
         while i2 < list_h {
             let r = LIST_START + i2
-            if r < h && r < footer_top {
+            if r < footer_top {
                 emit_row(mut frame, r, "")
             }
             i2 += 1
@@ -864,11 +875,15 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
                 }
             }
             let screen_row = LIST_START + i3
-            if screen_row < h && (screen_row < footer_top || footer_top == 0) {
+            if screen_row < footer_top {
                 emit_row(mut frame, screen_row, line)
             }
             i3 += 1
         }
+    }
+
+    if !show_footer {
+        return frame
     }
 
     // Footer.
@@ -934,14 +949,15 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
             let style = if s.busy { "33" } else { "32" }
             put_seg(mut line, mut col, max_w, "$prefix${s.status}", style)
         }
-        let preview_text = if s.preview_on { "preview: on" } else { "preview: off" }
+        let preview_active = s.preview_on && s.preview.is_running()
+        let preview_text = if preview_active { "preview: on" } else { "preview: off" }
         if s.compare.is_running() {
             preview_text.push(", vs ${s.compare_name}")
         }
         let plen = char_len(preview_text)
         let target = if w > plen + 2 { w - plen - 2 } else { 2 }
         pad_col(mut line, mut col, max_w, target)
-        let pstyle = if s.preview_on { "36" } else { "2" }
+        let pstyle = if preview_active { "36" } else { "2" }
         put_seg(mut line, mut col, max_w, preview_text, pstyle)
         emit_row(mut frame, status_row, line)
     }
@@ -1155,10 +1171,11 @@ priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std
 
 priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
     s.draw()
-    let text = ""
+    let raw_bytes: Vec<u8> = []
     let result = ""
     write_raw(SHOW_CURSOR)
     loop {
+        let text = std.bytes.Bytes.from_vec(raw_bytes.clone()).into_str_lossy()
         let (rh, cw) = fontlab.posix.term_size()
         let h = frame_height(rh)
         let w = frame_width(cw)
@@ -1166,8 +1183,20 @@ priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, font
         let label_clipped = clip_chars(label, max_w)
         let llen = char_len(label_clipped)
         let avail = if w > llen + 5 { w - llen - 5 } else { 1 }
-        let shown = if text.len() > avail {
-            text[text.len() - avail .. text.len()].clone()
+        let shown = if char_len(text) > avail {
+            let skip = char_len(text) - avail
+            let count: u64 = 0
+            let start_b: u64 = 0
+            while start_b < text.len() && count < skip {
+                if (text.byte(start_b) & 0xC0) != 0x80 {
+                    count += 1
+                }
+                start_b += 1
+            }
+            while start_b < text.len() && (text.byte(start_b) & 0xC0) == 0x80 {
+                start_b += 1
+            }
+            text[start_b..text.len()].clone()
         } else {
             text.clone()
         }
@@ -1189,14 +1218,18 @@ priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, font
             break
         }
         if k == 127 || k == 8 {
-            if text.len() > 0 {
-                text = text[0..text.len() - 1].clone()
+            // Pop one full UTF-8 codepoint (trailing continuation bytes + lead byte).
+            while !raw_bytes.is_empty() {
+                let last = raw_bytes[raw_bytes.len() - 1]
+                let _ = raw_bytes.pop() ?? 0u8
+                if (last & 0xC0) != 0x80 {
+                    break
+                }
             }
         } else if k == 21 {
-            text = ""
-        } else if k >= 32 && k < 127 {
-            let ch = std.text.from_scalar(k.to_u32())
-            text.push(ch)
+            raw_bytes = []
+        } else if (k >= 32 && k < 127) || (k >= 128 && k <= 255) {
+            raw_bytes.push(k.to_u8())
         }
     }
     write_raw(HIDE_CURSOR)
@@ -1209,14 +1242,16 @@ priv fn Screen.set_value(mut s: Screen, key: str, value: str) needs { std.sys.Fs
     if (s.state.get(key) ?? "") == value {
         return
     }
-    s.state.insert(key.clone(), value.clone())
-    let saved = fontlab.state.save(s.p, s.state.clone()) catch {
+    let next = s.state.clone()
+    next.insert(key.clone(), value.clone())
+    let saved = fontlab.state.save(s.p, next.clone()) catch {
         fontlab.state.StateError { message } => {
             s.message = message
             return
         }
     }
     let _ = saved
+    s.state = next
     s.request_apply()
 }
 
@@ -1457,22 +1492,28 @@ priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fon
             return
         }
     }
-    s.state = loaded
-    let saved = fontlab.state.save(s.p, s.state.clone()) catch {
+    let saved = fontlab.state.save(s.p, loaded.clone()) catch {
         fontlab.state.StateError { message } => {
             s.message = message
             return
         }
     }
     let _ = saved
+    s.state = loaded
     s.request_apply()
     s.message = "loaded preset '$name'"
 }
 
 priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
+    if s.preview_on && !s.preview.is_running() {
+        s.preview_on = false
+    }
     s.preview_on = !s.preview_on
     if s.preview_on {
         let err = s.preview.show(s.p.clone(), s.state.clone(), "current settings", .None)
+        if err.is_some() {
+            s.preview_on = false
+        }
         s.error = err
     } else {
         s.preview.stop()
@@ -1496,10 +1537,6 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
         return
     }
     let name = picked ?? ""
-    if !s.preview_on {
-        s.toggle_preview()
-    }
-    s.status = "opening preset '$name' for comparison"
     let preset_st = fontlab.state.load_preset(s.p, name) catch {
         fontlab.state.StateError { message } => {
             s.error = .Some(message)
@@ -1507,9 +1544,20 @@ priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, st
             return
         }
     }
+    let opened_live = false
+    if !s.preview_on || !s.preview.is_running() {
+        s.preview_on = false
+        s.toggle_preview()
+        opened_live = s.preview_on
+    }
+    s.status = "opening preset '$name' for comparison"
     s.compare_name = name.clone()
     let err = s.compare.compare(s.p.clone(), preset_st, "saved preset '$name'")
     if err is .Some(message) {
+        if opened_live {
+            s.preview.stop()
+            s.preview_on = false
+        }
         s.error = .Some(message)
         s.status = "failed"
         return
@@ -1825,7 +1873,7 @@ priv fn Screen.switch_tab(mut s: Screen, delta: i64) needs { std.sys.Fs, fontlab
 // --- entrypoint --------------------------------------------------------------
 
 pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
-    if !fontlab.posix.isatty(0) {
+    if !fontlab.posix.isatty(0) || !fontlab.posix.isatty(1) {
         std.sys.Stdio.eprintln("fontlab: interactive screen needs a terminal")
         return 1
     }

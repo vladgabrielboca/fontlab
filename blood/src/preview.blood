@@ -110,7 +110,7 @@ pub fn page(st: Map<str, str>, label: str) -> str {
         panels.push("<section class=\"")
         panels.push(bg.0)
         panels.push("\"><h2>")
-        panels.push(label)
+        panels.push(html_escape(bg.1))
         panels.push("</h2>")
         panels.push(rows)
         panels.push("</section>")
@@ -316,7 +316,9 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
 
     let env = current_env()
     env.insert("FONTCONFIG_FILE", conf)
-    run_fc_cache(font_dir, env)
+    if !p.is_test_home {
+        run_fc_cache(font_dir, env)
+    }
 
     let keyfile = std.path.join(d, "xdg/glib-2.0/settings/keyfile")
     let keyfile_parent = std.path.parent(keyfile) catch { NotFound => d.clone() }
@@ -340,7 +342,9 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
             let text_path = std.path.join(d, "chromium-text.conf")
             std.sys.Fs.write(text_path, std.bytes.of_str(text))?
             env.insert("FONTLAB_TEXT_CONF", text_path)
-            env.insert("LD_PRELOAD", p.shim())
+            if fontlab.fsutil.file_exists(p.shim()) {
+                env.insert("LD_PRELOAD", p.shim())
+            }
         }
     }
     env
@@ -361,8 +365,20 @@ pub fn PreviewHandle.is_running(h: PreviewHandle) -> bool needs { std.sys.Fs } {
         }
         let stat_path = "/proc/${pid}/stat"
         let text = fontlab.fsutil.read_text_lossy(stat_path) catch { std.sys.IoError { .. } => return false }
-        let close_idx = text.find(")") catch { NotFound => return true }
-        let i = close_idx + 1
+        // Parse after the LAST ')' in /proc/<pid>/stat so comm names containing ')' work.
+        let close_idx: Option<u64> = .None
+        let ri = text.len()
+        while ri > 0 {
+            ri -= 1
+            if text.byte(ri) == ')' {
+                close_idx = .Some(ri)
+                break
+            }
+        }
+        let .Some(cidx) = close_idx else {
+            return true
+        }
+        let i = cidx + 1
         while i < text.len() {
             let ch = text.byte(i)
             if ch != ' ' {

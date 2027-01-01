@@ -44,7 +44,8 @@ pub fn normalize(key: str, value: str) -> str {
     if removed_choice(key, value) is .Some(mapped) {
         return mapped
     }
-    let parsed = std.num.parse_f64(value) catch { std.Malformed { .. } => return value.clone() }
+    let trimmed = value.trim()
+    let parsed = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return value.clone() }
     for c in choices {
         let cn = std.num.parse_f64(c) catch { std.Malformed { .. } => continue }
         let diff = if cn >= parsed { cn - parsed } else { parsed - cn }
@@ -151,10 +152,23 @@ pub fn format_state(st: Map<str, str>, header: str) -> str {
 pub fn write(path: str, st: Map<str, str>, header: str) needs { std.sys.Fs } fails { StateError } {
     let body = format_state(st, header)
     let parent = std.path.parent(path) catch { NotFound => "." }
-    std.sys.Fs.make_dir_all(parent) catch {
-        std.sys.IoError { kind, .. } => fail StateError { message: "mkdir $parent failed: ${kind.message()}" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail StateError { message: "mkdir $parent failed: ${kind.message()}" }
+        }
     }
-    let tmp = "$path.tmp"
+    let tmp = ""
+    for i in 0..1000u64 {
+        let cand = "$path.tmp.$i"
+        if !fontlab.fsutil.file_exists(cand) && !fontlab.fsutil.is_symlink(cand) {
+            tmp = cand
+            break
+        }
+    }
+    if tmp.is_empty() {
+        tmp = "$path.tmp"
+    }
+    defer fontlab.fsutil.remove_file(tmp)
     std.sys.Fs.write(tmp, std.bytes.of_str(body)) catch {
         std.sys.IoError { kind, .. } => fail StateError { message: "write $tmp failed: ${kind.message()}" }
     }

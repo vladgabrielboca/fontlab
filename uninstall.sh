@@ -4,6 +4,10 @@
 #   --system  also remove the OS-wide /usr/lib/fontlab/libpango-1.0.so.0 proxy (sudo)
 # /etc/environment is left as it is; set freetype_darkening=off and qt_no_synth_bold=off first to reset it.
 set -euo pipefail
+if [ "$(id -u)" -eq 0 ]; then
+  echo "fontlab: run ./uninstall.sh as your normal user, not with sudo (use --system to remove root-owned proxy)." >&2
+  exit 1
+fi
 cd "$(dirname "$(realpath "$0")")"
 if [ -x "./blood/fontlab" ]; then
   ./blood/fontlab uninstall "$@"
