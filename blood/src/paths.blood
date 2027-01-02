@@ -90,7 +90,6 @@ pub fn for_home(home: str) -> Paths {
 pub fn Paths.sources(p: Paths) -> str { std.path.join(p.data_root, "fontlab/sources") }
 pub fn Paths.config_dir(p: Paths) -> str { std.path.join(p.config_root, "fontlab") }
 pub fn Paths.state_file(p: Paths) -> str { std.path.join(p.config_dir(), "state.toml") }
-pub fn Paths.tui_prefs(p: Paths) -> str { std.path.join(p.config_dir(), "tui.toml") }
 pub fn Paths.presets_dir(p: Paths) -> str { std.path.join(p.config_dir(), "presets") }
 pub fn Paths.installed_fonts(p: Paths) -> str { std.path.join(p.data_root, "fonts/fontlab") }
 pub fn Paths.fontconfig_dir(p: Paths) -> str { std.path.join(p.config_root, "fontconfig/conf.d") }

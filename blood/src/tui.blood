@@ -1,5 +1,7 @@
 namespace fontlab.tui
 
+pub const LOGO0: str = "█▀▀ █▀█ █▄ █ ▀█▀ █   ▄▀█ █▄▄"
+pub const LOGO1: str = "█▀  █▄█ █ ▀█  █  █▄▄ █▀█ █▄█"
 pub const TAB0: str = "Settings"
 pub const TAB1: str = "Fonts"
 pub const TAB2: str = "Apps"
@@ -8,6 +10,7 @@ pub const VALUE_COL: u64 = 4 + LABEL_W
 pub const HELP_LINES: u64 = 3
 pub const FOOTER_ROWS: u64 = HELP_LINES + 8
 pub const DEBOUNCE_MS: u64 = 350
+pub const LIST_START: u64 = 6
 
 priv const RESET: str = "\x1b[0m"
 priv const CLEAR_EOL: str = "\x1b[K"
@@ -25,6 +28,7 @@ priv struct AppInfo {
 
 priv enum Entry {
     Heading(str)
+    Spacer
     Setting(u64)
     Package(u64)
     App(AppInfo)
@@ -64,9 +68,6 @@ priv struct Screen {
     update_status: Option<fontlab.update.UpdateStatus>
     reload_message: Option<str>
     reload_path: Option<str>
-    logo_kind: fontlab.logo.LogoKind
-    logo_size: fontlab.logo.LogoSize
-    color_mode: fontlab.logo.ColorMode
 }
 
 // --- small text/ansi helpers -------------------------------------------------
@@ -242,6 +243,9 @@ priv fn build_settings_rows(settings: Vec<fontlab.settings.Setting>) -> Vec<Entr
     let idx: u64 = 0
     for s in settings {
         if s.group != group {
+            if !rows.is_empty() {
+                rows.push(.Spacer)
+            }
             group = s.group.clone()
             rows.push(.Heading(group.clone()))
         }
@@ -261,6 +265,7 @@ priv fn build_package_rows(packages: Vec<fontlab.packages.PackageInfo>) -> Vec<E
         }
         idx += 1
     }
+    rows.push(.Spacer)
     rows.push(.Heading("Optional"))
     idx = 0
     for p in packages {
@@ -275,6 +280,7 @@ priv fn build_package_rows(packages: Vec<fontlab.packages.PackageInfo>) -> Vec<E
 priv fn entry_is_heading(e: Entry) -> bool {
     match e {
         .Heading(_) => true
+        .Spacer => true
         _ => false
     }
 }
@@ -414,6 +420,9 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
         }
     }
     if !custom_entries.is_empty() {
+        if !rows.is_empty() {
+            rows.push(.Spacer)
+        }
         rows.push(.Heading("Custom exclusions"))
         for entry in custom_entries {
             rows.push(.App(AppInfo {
@@ -492,12 +501,10 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
     if has_shell_restart {
         gk.push("b restart shell  ")
     }
-    gk.push("u update  ! sudo  q quit  1-4/v logo")
+    gk.push("u update  ! sudo  q quit")
     let preview = fontlab.preview.new_handle("preview")
     let compare = fontlab.preview.new_handle("compare")
     let excluded = fontlab.chromium_inspect.load_excluded(p)
-    let (logo_kind, logo_size) = fontlab.logo.load_prefs(p)
-    let color_mode = fontlab.logo.detect_color_mode()
     let s = Screen {
         p: p.clone(),
         state: state,
@@ -532,9 +539,6 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
         update_status: .None,
         reload_message: .None,
         reload_path: .None,
-        logo_kind: logo_kind,
-        logo_size: logo_size,
-        color_mode: color_mode,
     }
     s.refresh_ctx()
     s.rebuild_apps_tab(.None)
@@ -606,6 +610,7 @@ priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) 
                     warn = .Some("Chromium shim not installed (./install.sh)")
                 }
             }
+            .Spacer => ()
         }
     } else {
         text = "Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim (saved in chromium-exclude, untouched by presets)."
@@ -741,6 +746,7 @@ priv fn Screen.draw_entry_line(s: Screen, entry: Entry, selected: bool, max_w: u
             put_seg(mut line, mut col, max_w, upper, "1;2")
             line
         }
+        .Spacer => ""
         .Setting(idx) => match s.settings.get_cloned(idx) {
             .Some(setting) => s.draw_setting_line(setting, selected, max_w),
             .None => ""
@@ -790,64 +796,36 @@ priv fn Screen.keys_text(s: Screen) -> str {
     "↑↓ move  ←→ change  enter pick  r default"
 }
 
-priv fn Screen.header_layout(s: Screen, h: u64, w: u64) -> (fontlab.logo.Plate, u64, u64) {
-    let plate = fontlab.logo.pick_plate(s.logo_kind, s.logo_size, h, w, FOOTER_ROWS)
-    let logo_rows = plate.rows.len()
-    let top_pad: u64 = if logo_rows <= 8 || h >= 1 + logo_rows + 3 + FOOTER_ROWS + 6 {
-        1
-    } else {
-        0
-    }
-    let list_start = top_pad + logo_rows + 3
-    (plate, top_pad, list_start)
-}
-
-priv fn Screen.logo_status_msg(s: Screen) -> str needs { fontlab.posix.Sys } {
-    let (rh, cw) = fontlab.posix.term_size()
-    let h = frame_height(rh)
-    let w = frame_width(cw)
-    let plate = fontlab.logo.pick_plate(s.logo_kind, s.logo_size, h, w, FOOTER_ROWS)
-    let shown = fontlab.logo.size_name(plate.size)
-    let pref = fontlab.logo.size_name(s.logo_size)
-    let size_label = match s.logo_size {
-        .Auto => "auto: $shown"
-        _ => pref
-    }
-    "logo: ${fontlab.logo.name(s.logo_kind)} ($size_label)"
-}
-
 priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.Sys } {
     let (rh, cw) = fontlab.posix.term_size()
     let h = frame_height(rh)
     let w = frame_width(cw)
     let max_w = if w > 1 { w - 1 } else { 1 }
     let frame = ""
-    let (plate, top_pad, list_start) = s.header_layout(h, w)
-    let logo_rows = plate.rows.len()
 
-    let pad_i: u64 = 0
-    while pad_i < top_pad && pad_i < h {
-        emit_row(mut frame, pad_i, "")
-        pad_i += 1
+    // Row 0 blank.
+    emit_row(mut frame, 0, "")
+
+    // Rows 1..2: logo.
+    let row1 = ""
+    let c1: u64 = 0
+    pad_col(mut row1, mut c1, max_w, 2)
+    put_seg(mut row1, mut c1, max_w, LOGO0, "1;35")
+    if h > 1 {
+        emit_row(mut frame, 1, row1)
+    }
+    let row2 = ""
+    let c2: u64 = 0
+    pad_col(mut row2, mut c2, max_w, 2)
+    put_seg(mut row2, mut c2, max_w, LOGO1, "1;35")
+    if h > 2 {
+        emit_row(mut frame, 2, row2)
+    }
+    if h > 3 {
+        emit_row(mut frame, 3, "")
     }
 
-    let li: u64 = 0
-    while li < logo_rows {
-        let row_y = top_pad + li
-        if row_y < h {
-            let rendered = fontlab.logo.render_row(plate.rows[li], s.color_mode, 2, max_w)
-            emit_row(mut frame, row_y, rendered)
-        }
-        li += 1
-    }
-
-    let gap1_row = top_pad + logo_rows
-    if gap1_row < h {
-        emit_row(mut frame, gap1_row, "")
-    }
-
-    // Tabs row.
-    let tabs_row = top_pad + logo_rows + 1
+    // Tabs row 4.
     let tabs = ""
     let ct: u64 = 0
     pad_col(mut tabs, mut ct, max_w, 2)
@@ -861,19 +839,18 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
         pad_col(mut tabs, mut ct, max_w, x_before + name_len + 3)
         i += 1
     }
-    if tabs_row < h {
-        emit_row(mut frame, tabs_row, tabs)
+    if h > 4 {
+        emit_row(mut frame, 4, tabs)
     }
-    let gap2_row = top_pad + logo_rows + 2
-    if gap2_row < h {
-        emit_row(mut frame, gap2_row, "")
+    if h > 5 {
+        emit_row(mut frame, 5, "")
     }
 
-    // List viewport. On very short terminals (< list_start + FOOTER_ROWS + 1), reserve the
+    // List viewport. On very short terminals (< LIST_START + FOOTER_ROWS + 1), reserve the
     // available rows for the list and omit the tall footer rather than overwriting the header.
-    let show_footer = h >= list_start + FOOTER_ROWS + 1
+    let show_footer = h >= LIST_START + FOOTER_ROWS + 1
     let footer_top = if show_footer { h - FOOTER_ROWS } else { h }
-    let list_h = if footer_top > list_start { footer_top - list_start } else { 0 }
+    let list_h = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
     let row_n = s.row_count()
     if row_n == 0 && s.tab == 2 {
         let line = ""
@@ -881,12 +858,12 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
         pad_col(mut line, mut col, max_w, 2)
         put_seg(mut line, mut col, max_w,
             "No Chromium/Electron apps detected. Press a to add an executable name or path.", "2")
-        if list_start < footer_top {
-            emit_row(mut frame, list_start, line)
+        if LIST_START < footer_top {
+            emit_row(mut frame, LIST_START, line)
         }
         let i2: u64 = 1
         while i2 < list_h {
-            let r = list_start + i2
+            let r = LIST_START + i2
             if r < footer_top {
                 emit_row(mut frame, r, "")
             }
@@ -904,7 +881,7 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
                     line = s.draw_entry_line(entry, row_idx == cur, max_w)
                 }
             }
-            let screen_row = list_start + i3
+            let screen_row = LIST_START + i3
             if screen_row < footer_top {
                 emit_row(mut frame, screen_row, line)
             }
@@ -1047,12 +1024,10 @@ priv fn Screen.draw(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sy
     // Update top using the same formula, then render using stored top.
     let row_n = s.row_count()
     if row_n > 0 {
-        let (rh, cw) = fontlab.posix.term_size()
+        let (rh, _) = fontlab.posix.term_size()
         let h = frame_height(rh)
-        let w = frame_width(cw)
-        let (_, _, list_start) = s.header_layout(h, w)
         let footer_top = if h > FOOTER_ROWS { h - FOOTER_ROWS } else { 0 }
-        let list_h_raw = if footer_top > list_start { footer_top - list_start } else { 0 }
+        let list_h_raw = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
         let list_h = if list_h_raw < 3 { 3 } else { list_h_raw }
         let cur = s.cursors[s.tab]
         let mut_top = s.tops[s.tab]
@@ -1796,6 +1771,7 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
                 },
                 .App(app) => s.toggle_app(app),
                 .Heading(_) => ()
+                .Spacer => ()
             }
         }
         return true
@@ -1874,36 +1850,6 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
     }
     if k == 33 {
         s.sudo_apply()
-        return true
-    }
-    if k == 49 {
-        s.logo_kind = .Heart
-        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
-        s.message = s.logo_status_msg()
-        return true
-    }
-    if k == 50 {
-        s.logo_kind = .Belfry
-        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
-        s.message = s.logo_status_msg()
-        return true
-    }
-    if k == 51 {
-        s.logo_kind = .Brimstone
-        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
-        s.message = s.logo_status_msg()
-        return true
-    }
-    if k == 52 {
-        s.logo_kind = .Drop
-        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
-        s.message = s.logo_status_msg()
-        return true
-    }
-    if k == 118 {
-        s.logo_size = fontlab.logo.next_size(s.logo_size)
-        let _ = fontlab.logo.save_prefs(s.p, s.logo_kind, s.logo_size)
-        s.message = s.logo_status_msg()
         return true
     }
     if k == 113 || k == 3 {
