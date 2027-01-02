@@ -4,3 +4,6 @@ chromium/fontlab-text-shim.so
 chromium/libpango-1.0.so.0
 chromium/.pango-stub.so
 prototypes/
+*.mp4
+video/
+/design.md
