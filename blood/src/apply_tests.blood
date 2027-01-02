@@ -47,7 +47,7 @@ test "uninstall removes outputs and purge removes stores" {
         let web = p.web_conf()
         let fonts_marker = std.path.join(p.installed_fonts(), "inter/Inter-Regular.ttf")
         let sources_marker = std.path.join(p.sources(), "inter/manifest.json")
-        let cache_marker = std.path.join(p.cache_dir(), "update-check.json")
+        let cache_marker = std.path.join(p.cache_dir(), "builds/marker")
         let config_marker = std.path.join(p.config_dir(), "state.toml")
         touch_file(render.clone())?
         touch_file(web.clone())?
@@ -119,6 +119,8 @@ test "preview compare_setup writes isolated config and env" {
         assert env.lookup("LD_PRELOAD").is_none()
         assert env.lookup("FONTLAB_TEXT_CONF").is_none()
         assert fontlab.fsutil.is_file(conf)
+        let conf_xml = fontlab.fsutil.read_text_lossy(conf)?
+        assert conf_xml.contains(std.path.join(d, "render.conf"))
         assert fontlab.fsutil.is_file(std.path.join(d, "render.conf"))
         assert fontlab.fsutil.is_dir(std.path.join(d, "fonts"))
 
@@ -265,5 +267,55 @@ test "wave3 regressions: symlinked font walk, numeric XML entity, state trim, an
         }
         assert rolled_back
         assert fontlab.fsutil.file_exists(keep_file)
+    }
+}
+
+test "pre-merge audit regressions: state parser, crc32, gtk4 dedupe, compare text conf" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        // Known-answer IEEE CRC-32 check vector.
+        assert fontlab.ziputil.crc32_ieee(std.bytes.of_str("123456789")) == 0xCBF43926u32
+
+        // Legacy web_fonts=default migrates to system.
+        assert fontlab.state.normalize("web_fonts", "default") == "system"
+
+        // Unterminated quote and trailing junk rejected in state parser.
+        let unterminated_err = try {
+            let _ = fontlab.state.parse_state_text("hinting = \"slight\n")?
+            false
+        } catch {
+            fontlab.state.StateError { .. } => true
+        }
+        assert unterminated_err
+
+        let trailing_err = try {
+            let _ = fontlab.state.parse_state_text("hinting = \"slight\" bogus\n")?
+            false
+        } catch {
+            fontlab.state.StateError { .. } => true
+        }
+        assert trailing_err
+
+        // GTK4 merge deduplicates repeated managed keys and handles multiple [Settings] sections.
+        let dup_ini = "[Settings]\ngtk-xft-hintstyle=hintfull\ngtk-xft-hintstyle=hintmedium\nfoo=bar\n[Settings]\ngtk-xft-rgba=rgb\n"
+        let vals = fontlab.desktop.gtk4_settings_values(fontlab.settings.defaults())
+        let merged = fontlab.desktop.merge_gtk4_settings(dup_ini, .Some(vals))
+        assert merged.contains("foo=bar")
+        assert merged.contains("gtk-xft-hintstyle=hintslight")
+        assert !merged.contains("hintfull")
+        assert !merged.contains("hintmedium")
+        assert !merged.contains("gtk-xft-rgba=rgb")
+        let cleared = fontlab.desktop.merge_gtk4_settings(merged, .None)
+        assert cleared.contains("foo=bar")
+        assert !cleared.contains("gtk-xft-")
+
+        // compare_setup always isolates FONTLAB_TEXT_CONF when a shim is present (even if darkening is off).
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cmp-shim-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        touch_file(p.shim())?
+        let env = fontlab.preview.compare_setup(p, fontlab.settings.defaults())?
+        let expected_tc = std.path.join(p.preview_dir(), "compare/chromium-text.conf")
+        assert (env.get("FONTLAB_TEXT_CONF") ?? "") == expected_tc
+        assert fontlab.fsutil.is_file(expected_tc)
     }
 }

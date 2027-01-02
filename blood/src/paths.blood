@@ -27,12 +27,12 @@ priv fn detect_repo_dir(data_root: str) -> str needs { std.sys.Process, std.sys.
     if !self_p.is_empty() {
         let resolved = std.sys.Fs.resolve(self_p) catch { std.sys.IoError { .. } => self_p }
         let cur = std.path.parent(resolved) catch { NotFound => "" }
-        // Walk up up to 4 levels looking for chromium/text-shim.c
+        // Walk up up to 4 levels looking for a fontlab checkout (chromium/text-shim.c + blood/package.blood)
         if !cur.is_empty() {
             for _ in 0..4 {
                 let probe = std.path.join(cur, "chromium/text-shim.c")
-                let ok = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
-                if ok {
+                let pkg = std.path.join(cur, "blood/package.blood")
+                if fontlab.fsutil.is_file(probe) && fontlab.fsutil.is_file(pkg) {
                     return cur
                 }
                 cur = std.path.parent(cur) catch { NotFound => break }
@@ -42,8 +42,7 @@ priv fn detect_repo_dir(data_root: str) -> str needs { std.sys.Process, std.sys.
     if !data_root.is_empty() {
         let installed_src = std.path.join(data_root, "fontlab/src")
         let probe = std.path.join(installed_src, "chromium/text-shim.c")
-        let ok = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
-        if ok {
+        if fontlab.fsutil.is_file(probe) {
             return installed_src
         }
     }
@@ -75,12 +74,7 @@ pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs, fon
         config_root: cfg,
         data_root: data,
         cache_root: cache,
-        environment_file: "/etc/environment",
-        system_fontconfig_dir: "/etc/fonts/conf.d",
-        system_proxy_dir: "/usr/lib/fontlab",
-        ld_so_conf_d_file: "/etc/ld.so.conf.d/00-fontlab.conf",
         repo_dir: repo,
-        is_test_home: false,
     }
 }
 

@@ -265,15 +265,16 @@ pub fn weight_faces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<WeightFace> need
         let var_dir = std.path.join(root, "variable")
         let reg_var = std.path.join(var_dir, "JetBrainsMono[wght].ttf")
         let ital_var = std.path.join(var_dir, "JetBrainsMono-Italic[wght].ttf")
+        let have_reg_var = fontlab.fsutil.is_file(reg_var)
+        let have_ital_var = fontlab.fsutil.is_file(ital_var)
         let seen = std.Set.new<str>()
         let faces: Vec<WeightFace> = []
         for pair in system_file_pairs(p) {
             let base_name = fontlab.fsutil.basename(pair.regular)
-            if seen.contains(base_name) {
+            if !seen.insert(base_name.clone()) {
                 continue
             }
-            seen.insert(base_name.clone())
-            if fontlab.fsutil.is_file(reg_var) {
+            if have_reg_var {
                 faces.push(WeightFace {
                     base: pair.regular.clone(),
                     variable: reg_var.clone(),
@@ -281,7 +282,7 @@ pub fn weight_faces(p: fontlab.paths.Paths, pkg_id: str) -> Vec<WeightFace> need
                     axes: [],
                 })
             }
-            if fontlab.fsutil.is_file(ital_var) {
+            if have_ital_var {
                 faces.push(WeightFace {
                     base: pair.italic.clone(),
                     variable: ital_var.clone(),
@@ -335,7 +336,12 @@ pub fn download_file(url: str, dest: str, expected_sha256: str, on_progress: (st
     let name = url_name(url)
     on_progress("downloading $name")
     let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
     std.sys.arg(mut cmd, "-A")
     std.sys.arg(mut cmd, "fontlab")
     std.sys.arg(mut cmd, "--connect-timeout")
@@ -345,7 +351,7 @@ pub fn download_file(url: str, dest: str, expected_sha256: str, on_progress: (st
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, dest)
     std.sys.arg(mut cmd, url)
-    let output = std.sys.Process.run(cmd) catch {
+    let _ = std.sys.Process.run(cmd) catch {
         std.sys.IoError { kind, .. } => {
             fontlab.fsutil.remove_file(dest)
             fail PackageError { message: "download failed (is curl installed?): ${kind.message()}" }
@@ -359,10 +365,12 @@ pub fn download_file(url: str, dest: str, expected_sha256: str, on_progress: (st
             fail PackageError { message: "download failed ($name): $detail" }
         }
     }
-    let _ = output
     if !expected_sha256.is_empty() {
         let data = std.sys.Fs.read(dest) catch {
-            std.sys.IoError { .. } => fail PackageError { message: "downloaded file missing: $dest" }
+            std.sys.IoError { .. } => {
+                fontlab.fsutil.remove_file(dest)
+                fail PackageError { message: "downloaded file missing: $dest" }
+            }
         }
         let got = fontlab.fsutil.sha256_hex(data)
         if got != expected_sha256 {
@@ -387,7 +395,7 @@ priv fn build_inter(work: str, stage: str, on_progress: (str) -> ()) -> str need
         std.sys.IoError { .. } => fail PackageError { message: "could not read Inter archive" }
     }
     fontlab.ziputil.extract_zip_bytes(data, release) catch {
-        fontlab.ziputil.ZipError { .. } => fail PackageError { message: "could not extract Inter archive" }
+        fontlab.ziputil.ZipError { message } => fail PackageError { message: "could not extract Inter archive: $message" }
     }
     let dir400 = std.path.join(stage, "400")
     let dirvar = std.path.join(stage, "variable")
@@ -401,12 +409,17 @@ priv fn build_inter(work: str, stage: str, on_progress: (str) -> ()) -> str need
     let entries = std.sys.Fs.list(ttf) catch {
         std.sys.IoError { .. } => fail PackageError { message: "Inter archive is missing extras/ttf" }
     }
+    let copied_static: u64 = 0
     for e in entries {
         if e.kind is .File {
             if fontlab.fsutil.glob_match("Inter-*.ttf", e.name) {
                 copy_file(std.path.join(ttf, e.name), std.path.join(dir400, e.name))?
+                copied_static += 1
             }
         }
+    }
+    if copied_static == 0 {
+        fail PackageError { message: "Inter archive is missing static Inter-*.ttf files" }
     }
     let var_files: Vec<str> = ["InterVariable.ttf", "InterVariable-Italic.ttf"]
     for v in var_files {
@@ -424,7 +437,7 @@ priv fn build_jbm(work: str, stage: str, on_progress: (str) -> ()) -> str needs 
         std.sys.IoError { .. } => fail PackageError { message: "could not read JetBrains Mono archive" }
     }
     fontlab.ziputil.extract_zip_bytes(data, release) catch {
-        fontlab.ziputil.ZipError { .. } => fail PackageError { message: "could not extract JetBrains Mono archive" }
+        fontlab.ziputil.ZipError { message } => fail PackageError { message: "could not extract JetBrains Mono archive: $message" }
     }
     let dirvar = std.path.join(stage, "variable")
     std.sys.Fs.make_dir_all(dirvar) catch {
@@ -490,7 +503,8 @@ pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) ->
     std.sys.Fs.make_dir_all(sources) catch {
         std.sys.IoError { .. } => fail PackageError { message: "could not create $sources" }
     }
-    let stage = std.path.join(sources, ".${pkg_id}.stage")
+    let pid = std.sys.Process.pid()
+    let stage = std.path.join(sources, ".${pkg_id}.stage.$pid")
     fontlab.fsutil.remove_tree_ignore(stage)
     std.sys.Fs.make_dir_all(stage) catch {
         std.sys.IoError { .. } => fail PackageError { message: "could not create $stage" }
@@ -502,7 +516,7 @@ pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) ->
             fail PackageError { message: "could not create $cache" }
         }
     }
-    let work = std.path.join(cache, "${pkg_id}-work.${std.sys.Process.pid()}")
+    let work = std.path.join(cache, "${pkg_id}-work.$pid")
     fontlab.fsutil.remove_tree_ignore(work)
     std.sys.Fs.make_dir_all(work) catch {
         std.sys.IoError { .. } => {
@@ -537,5 +551,8 @@ pub fn install(p: fontlab.paths.Paths, pkg_id: str, on_progress: (str) -> ()) ->
 }
 
 pub fn remove(p: fontlab.paths.Paths, pkg_id: str) needs { std.sys.Fs } {
+    if by_id(pkg_id).is_none() {
+        return
+    }
     fontlab.fsutil.remove_tree_ignore(pkg_root(p, pkg_id))
 }

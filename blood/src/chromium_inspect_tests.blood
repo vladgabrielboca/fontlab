@@ -82,6 +82,7 @@ priv fn write_status(sdir: str, proc: str, work: str, pid: i32, spec: TestStatus
         std.sys.Fs.make_dir_all(target_parent)?
         write_text_file(target, "")?
         write_text_file(std.path.join(target_parent, "icudtl.dat"), "")?
+    write_text_file(std.path.join(target_parent, "resources.pak"), "")?
         let link = std.path.join(pdir, "exe")
         if std.sys.Fs.exists(link) catch { std.sys.IoError { .. } => false } {
             std.sys.Fs.remove(link)?
@@ -103,6 +104,7 @@ priv fn write_untracked(proc: str, work: str, pid: i32, exe: str, maps: str, ext
     std.sys.Fs.make_dir_all(target_parent)?
     write_text_file(target, "")?
     write_text_file(std.path.join(target_parent, "icudtl.dat"), "")?
+    write_text_file(std.path.join(target_parent, "resources.pak"), "")?
     std.sys.Fs.symlink(target, std.path.join(pdir, "exe"))?
     write_text_file(std.path.join(pdir, "maps"), maps)?
     let cmdline = std.bytes.Bytes.new()

@@ -102,8 +102,12 @@ pub fn icon_rules() -> str {
 }
 
 pub fn hint_edits(style: str, indent: str) -> str {
-    let enabled = if style == "none" { "false" } else { "true" }
-    "${indent}<edit name=\"hinting\" mode=\"assign\"><bool>$enabled</bool></edit>\n${indent}<edit name=\"hintstyle\" mode=\"assign\"><const>hint$style</const></edit>\n"
+    let safe_style = match style {
+        "none" | "slight" | "medium" | "full" => style
+        _ => "slight"
+    }
+    let enabled = if safe_style == "none" { "false" } else { "true" }
+    "${indent}<edit name=\"hinting\" mode=\"assign\"><bool>$enabled</bool></edit>\n${indent}<edit name=\"hintstyle\" mode=\"assign\"><const>hint$safe_style</const></edit>\n"
 }
 
 priv fn aliases_in(names: [str], target: str) -> str {
@@ -541,6 +545,9 @@ pub fn system_sans_rewrites(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.
     for name in names {
         let path = std.path.join(d, name)
         let text = fontlab.fsutil.read_text_lossy(path) catch { std.sys.IoError { .. } => continue }
+        if !text.contains("sans-serif") && !text.contains("system-ui") {
+            continue
+        }
         scan_file_rewrites(text, mut found)
     }
     found
@@ -562,7 +569,24 @@ pub fn web_conf(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> needs 
     out.push("  <!-- prepend+strong keeps the rest of the list, so CJK, emoji and icons still fall back. -->\n")
     out.push(aliases_in(SANS_NAMES, family))
     let rewrites = system_sans_rewrites(p)
-    out.push(aliases_in(rewrites, family))
+    let extra: Vec<str> = []
+    for rw in rewrites {
+        if rw == family || extra.contains(rw) {
+            continue
+        }
+        let in_sans = false
+        for sn in SANS_NAMES {
+            if sn == rw {
+                in_sans = true
+                break
+            }
+        }
+        if in_sans {
+            continue
+        }
+        extra.push(rw.clone())
+    }
+    out.push(aliases_in(extra, family))
     out.push("</fontconfig>\n")
     .Some(out)
 }

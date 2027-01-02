@@ -47,14 +47,14 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 ## Pure-Blood TTF builder (`blood/src/ttf.blood`, `fonts.blood`)
 
 - `packages.blood` fetches stock archives (SHA-256 verified) into `~/.local/share/fontlab/sources/<id>/`.
-- `ttf.blood` runs in parallel via `std.tasks.par_map` with no Python or `fontTools` dependency:
+- `fonts.realize()` runs `ttf.blood` builds in parallel via `std.tasks.par_map` with no Python or `fontTools` dependency:
   - `instance` (Inter): evaluates variable outlines (`gvar`/`fvar`/`avar`/`HVAR`) at target `wght` + fixed `opsz=14`, copies stock `name`/`OS/2` identity so apps treat it as weight `400`, drops stale hinting.
   - `graft` (JetBrains Mono): keeps the installed base face (preserving Nerd Font icons), grafts updated glyph outlines from the variable font, strips incompatible bytecode.
 - Results cache under `~/.cache/fontlab/builds/<family>-i-<hash>/` keyed on `BUILDER_VERSION`, method, axes, weight, and input fingerprints. `fonts.newer_than()` bumps folder mtime past the current whole second so `fc-cache` sees rapid applies.
 
 ## Chromium FreeType hook (`chromium/text-shim.c`)
 
-### Two loading modes
+### Loading modes and transition safety
 
 1. **OS-wide `libpango-1.0.so.0` ELF proxy (recommended, `fontlab apply --system`):**
    - Chromium, Electron, CEF (`libcef.so`), and AppImages all directly link `libpango-1.0.so.0` ahead of `libc.so.6`. CLI tools (`bash`, `git`, `cc`, `python3`) do not. Non-Chromium Pango-linked GUI apps/daemons (e.g. compositor, IME, GTK portals) map the proxy passively and return from `shim_init()` in microseconds without hooking or registering `pthread_atfork`.
@@ -72,9 +72,9 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 - **Gamma/contrast & fontconfig:** at `FREETYPE=1` + `gamma=1.0, contrast=0.0`, `copy_mask_with_preblend()` skips Skia's `fPreBlend.fG` LUT (`memcpy` only) and disables `__libc_start_main`/`sendmsg`/`exec*` argv rewriting. For other gamma/contrast values, injects `--text-contrast`/`--text-gamma` via `__libc_start_main` (browser UI), `sendmsg` (`base::Pickle` zygote fork), and `exec*`/`posix_spawn`. Sets `FONTCONFIG_FILE` to `chromium-fonts.conf` inside Chromium only and strips it from children via `child_env()`.
 - **App discovery & inspection (`blood/c/sys.c`):** `fontlab_discover_apps()` walks app roots in parallel pthreads (`fstatat` on `icudtl.dat` + `d_type` filtering); `fontlab_probe_shim_batch()` probes binaries in parallel via `fontlab_probe_elf()`; `fontlab_pid_maps_shim()` streams `/proc/<pid>/maps` with `memmem` to detect both `fontlab-text-shim.so` and `fontlab/libpango-1.0.so.0`.
 
-## Performance vs. `master` (Python)
+## Performance: v1 (Python) vs. v2 (Blood)
 
-| Metric | Python (`master`) | Blood (`exp/os-wide-proxy`) |
+| Metric | v1 (Python) | v2 (Blood) |
 | --- | ---: | ---: |
 | Non-GUI CLI spawn tax (`/usr/bin/true`) | +105 us (`LD_PRELOAD`) | **~0 us** (OS-wide proxy, zero `LD_PRELOAD`) |
 | `fontlab status` (median) | ~28 ms | **0.89 ms** |

@@ -3,6 +3,7 @@ namespace fontlab.preview
 pub struct PreviewHandle {
     pub name: str
     pub pid: Option<i32>
+    pub start_time: str = ""
 }
 
 priv const SAMPLE: str = "The quick brown fox jumps over the lazy dog. Sphinx of black quartz, judge my vow. il1I| 0Oo rn m cl d 1234567890"
@@ -116,9 +117,11 @@ pub fn page(st: Map<str, str>, label: str) -> str {
         panels.push("</section>")
     }
 
-    let out = PAGE_TEMPLATE.replace("{{LABEL}}", html_escape(label))
+    // Replace structural placeholders before {{LABEL}} so user labels containing
+    // literal braces cannot expand into template tokens.
+    let out = PAGE_TEMPLATE.replace("{{PANELS}}", panels)
     out = out.replace("{{SETTINGS}}", html_escape(settings_line))
-    out = out.replace("{{PANELS}}", panels)
+    out = out.replace("{{LABEL}}", html_escape(label))
     out.push("\n")
     out
 }
@@ -209,6 +212,7 @@ priv fn strip_confd_includes(raw: str) -> str {
 priv fn run_fc_cache(font_dir: str, env: Map<str, str>) needs { std.sys.Process } {
     let cmd = std.sys.command("fc-cache")
     std.sys.arg(mut cmd, font_dir)
+    std.sys.timeout(mut cmd, 30_000_000_000)
     cmd.env = .Some(env_vec(env))
     cmd.stdout = .Null
     cmd.stderr = .Null
@@ -308,7 +312,13 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
 
     let rules = ""
     rules.push(fontlab.chromium_conf.grayscale_rule(p, eff))
-    rules.push(fontlab.chromium_conf.hint_rule(p, eff))
+    let hint_xml = fontlab.chromium_conf.hint_rule(p, eff)
+    rules.push(hint_xml)
+    if !hint_xml.is_empty() && fontlab.chromium_conf.darkening_curve(p, eff).is_some() {
+        rules.push(fontlab.fontconfig.darkening_rejects_xml())
+    } else {
+        rules.push(fontlab.chromium_conf.darkening_shields(p, eff))
+    }
     rules.push(fontlab.chromium_conf.system_ui_rule(p, eff))
     let conf = std.path.join(d, "fonts.conf")
     let private_conf = fontlab.chromium_conf.private_fonts_conf(p, rules, user, font_dir)
@@ -323,7 +333,7 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
     let keyfile = std.path.join(d, "xdg/glib-2.0/settings/keyfile")
     let keyfile_parent = std.path.parent(keyfile) catch { NotFound => d.clone() }
     std.sys.Fs.make_dir_all(keyfile_parent)?
-    let hint = eff.get("chromium_hinting") ?? "slight"
+    let hint = eff.get("hinting") ?? "slight"
     let key_text = "[org/gnome/desktop/interface]\nfont-antialiasing='grayscale'\nfont-hinting='${hint}'\nfont-rendering='manual'\n"
     std.sys.Fs.write(keyfile, std.bytes.of_str(key_text))?
     env.insert("GSETTINGS_BACKEND", "keyfile")
@@ -332,63 +342,87 @@ pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str>
 
     let _ = env.remove("LD_PRELOAD")
     let _ = env.remove("FONTLAB_TEXT_CONF")
-    let text_opt: Option<str> = if has_shim {
-        fontlab.chromium_conf.text_conf(p, eff)
-    } else {
-        .None
-    }
-    if text_opt is .Some(text) {
-        if !text.is_empty() {
-            let text_path = std.path.join(d, "chromium-text.conf")
-            std.sys.Fs.write(text_path, std.bytes.of_str(text))?
-            env.insert("FONTLAB_TEXT_CONF", text_path)
-            if fontlab.fsutil.file_exists(p.shim()) {
-                env.insert("LD_PRELOAD", p.shim())
-            }
+    if has_shim {
+        let text_opt = fontlab.chromium_conf.text_conf(p, eff)
+        let text_body = text_opt ?? ""
+        let text_path = std.path.join(d, "chromium-text.conf")
+        std.sys.Fs.write(text_path, std.bytes.of_str(text_body))?
+        // Always point FONTLAB_TEXT_CONF at the isolated file when a shim/proxy is active
+        // so the compare browser does not inherit the live ~/.config/fontlab/chromium-text.conf.
+        env.insert("FONTLAB_TEXT_CONF", text_path)
+        if !text_body.is_empty() && !ctx.system_proxy && fontlab.fsutil.file_exists(p.shim()) {
+            env.insert("LD_PRELOAD", p.shim())
         }
     }
     env
 }
 
 pub fn new_handle(name: str) -> PreviewHandle {
-    PreviewHandle { name: name.clone(), pid: .None }
+    PreviewHandle { name: name.clone(), pid: .None, start_time: "" }
+}
+
+priv fn proc_stat_info(pid: i32) -> Option<(u8, str)> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let stat_path = "/proc/${pid}/stat"
+    let text = fontlab.fsutil.read_text_lossy(stat_path) catch { std.sys.IoError { .. } => return .None }
+    // Parse after the LAST ')' in /proc/<pid>/stat so comm names containing ')' work.
+    let close_idx: Option<u64> = .None
+    let ri = text.len()
+    while ri > 0 {
+        ri -= 1
+        if text.byte(ri) == ')' {
+            close_idx = .Some(ri)
+            break
+        }
+    }
+    let .Some(cidx) = close_idx else {
+        return .None
+    }
+    let rest = text[(cidx + 1)..text.len()]
+    let fields = rest.split_whitespace()
+    if fields.len() < 20 || fields[0].is_empty() {
+        return .None
+    }
+    .Some((fields[0].byte(0), fields[19].clone()))
 }
 
 pub fn PreviewHandle.is_running(h: PreviewHandle) -> bool needs { std.sys.Fs } {
-    if h.pid is .Some(pid) {
-        if pid <= 0 {
-            return false
-        }
-        let dir = "/proc/${pid}"
-        if !fontlab.fsutil.file_exists(dir) {
-            return false
-        }
-        let stat_path = "/proc/${pid}/stat"
-        let text = fontlab.fsutil.read_text_lossy(stat_path) catch { std.sys.IoError { .. } => return false }
-        // Parse after the LAST ')' in /proc/<pid>/stat so comm names containing ')' work.
-        let close_idx: Option<u64> = .None
-        let ri = text.len()
-        while ri > 0 {
-            ri -= 1
-            if text.byte(ri) == ')' {
-                close_idx = .Some(ri)
-                break
-            }
-        }
-        let .Some(cidx) = close_idx else {
-            return true
-        }
-        let i = cidx + 1
-        while i < text.len() {
-            let ch = text.byte(i)
-            if ch != ' ' {
-                return ch != 'Z'
-            }
-            i += 1
-        }
-        return true
+    let .Some(pid) = h.pid else {
+        return false
     }
-    false
+    let .Some(info) = proc_stat_info(pid) else {
+        return false
+    }
+    if info.0 == 'Z' {
+        return false
+    }
+    if !h.start_time.is_empty() && info.1 != h.start_time {
+        return false
+    }
+    true
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn encode_file_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0Fu8))
+            out.push_byte(hex_digit_upper(b & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
 }
 
 priv fn preview_profile(p: fontlab.paths.Paths, name: str) -> str {
@@ -414,7 +448,7 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
             let m = current_env()
             let _ = m.remove("FONTLAB_TEXT_CONF")
             let _ = m.remove("FONTCONFIG_FILE")
-            if fontlab.fsutil.file_exists(p.shim()) {
+            if !fontlab.chromium_conf.system_proxy_installed(p) && fontlab.fsutil.file_exists(p.shim()) {
                 let cur = m.lookup("LD_PRELOAD")
                 let merged = fontlab.chromium_conf.merged_ld_preload(cur, .Some(p.shim()))
                 if merged is .Some(v) {
@@ -440,7 +474,7 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
     std.sys.arg(mut cmd, "--no-first-run")
     std.sys.arg(mut cmd, "--no-default-browser-check")
     std.sys.arg(mut cmd, "--class=fontlab-${h.name}")
-    std.sys.arg(mut cmd, "--app=file://${html_path}")
+    std.sys.arg(mut cmd, "--app=file://${encode_file_url_path(html_path)}")
     cmd.env = .Some(env_vec(env))
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_io(cmd, opts) catch {
@@ -457,7 +491,12 @@ pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<
             return .Some("failed to launch ${browser_path}: ${error}")
         }
     }
-    h.pid = .Some(pid.to_i32())
+    let pid_i32 = pid.to_i32()
+    h.pid = .Some(pid_i32)
+    h.start_time = match proc_stat_info(pid_i32) {
+        .Some(info) => info.1,
+        .None => "",
+    }
     .None
 }
 
@@ -466,24 +505,28 @@ pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: M
         fontlab.fonts.FontError { message } => return .Some(message),
         std.sys.IoError { kind, path } => return .Some("compare setup failed: ${kind} (${path})")
     }
-    h.show(p, st, label, .Some(env))
+    let ctx = fontlab.availability.detect(p)
+    let (eff, _) = ctx.effective(st)
+    h.show(p, eff, label, .Some(env))
 }
 
 pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
     if !h.is_running() {
         h.pid = .None
+        h.start_time = ""
         return
     }
     if h.pid is .Some(pid) {
         let _ = fontlab.posix.killpg(pid, 15)
         let checks: u64 = 0
-        while h.is_running() && checks < 100 {
+        while (h.is_running() || fontlab.posix.killpg(pid, 0)) && checks < 100 {
             std.time.sleep(std.time.millis(20))
             checks += 1
         }
-        if h.is_running() {
+        if h.is_running() || fontlab.posix.killpg(pid, 0) {
             let _ = fontlab.posix.killpg(pid, 9)
         }
     }
     h.pid = .None
+    h.start_time = ""
 }

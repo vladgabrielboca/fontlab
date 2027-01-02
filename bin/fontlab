@@ -16,15 +16,26 @@ INSTALL = os.path.join(REPO, "install.sh")
 
 def main() -> int:
     print("fontlab: migrating from v1 (Python) to v2 (native Blood)...", file=sys.stderr)
-    r = subprocess.run([INSTALL, "--no-apply"], cwd=REPO)
-    if r.returncode != 0 or not os.access(NATIVE, os.X_OK):
+    try:
+        r = subprocess.run(["bash", INSTALL, "--no-apply"], cwd=REPO)
+    except OSError as exc:
+        print(f"fontlab: automatic migration failed ({exc}). Re-run ./install.sh from the repo.", file=sys.stderr)
+        return 1
+    if r.returncode != 0 or not os.path.isfile(NATIVE) or not os.access(NATIVE, os.X_OK):
         print(
             "fontlab: automatic migration failed. Re-run ./install.sh from the repo "
             "or download a release archive from GitHub Releases.",
             file=sys.stderr,
         )
         return r.returncode or 1
-    os.execv(NATIVE, [NATIVE, *sys.argv[1:]])
+    if os.path.realpath(NATIVE) == os.path.realpath(__file__):
+        print("fontlab: refusing to re-exec migration shim in a loop.", file=sys.stderr)
+        return 1
+    try:
+        os.execv(NATIVE, [NATIVE, *sys.argv[1:]])
+    except OSError as exc:
+        print(f"fontlab: failed to launch {NATIVE} ({exc}). Re-run ./install.sh.", file=sys.stderr)
+        return 1
     return 0
 
 

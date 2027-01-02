@@ -21,7 +21,7 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
 - Set `TMPDIR=/tmp` and `XDG_RUNTIME_DIR=/tmp`. Longer temp paths crash Chromium with `FATAL: process_singleton_posix.cc: Socket path too long`.
 - Mirror Blood `preview.compare_setup()` in your temp dir:
   - Build or symlink only the font files needed for the test into `<tmp>/fonts/<family>/`.
-  - Write `<tmp>/render.conf`, `<tmp>/web.conf`, and `<tmp>/fonts.conf` via `chromium_conf.private_fonts_conf()` (the way `preview.compare_setup()` does it).
+  - Write `<tmp>/render.conf` and `<tmp>/web.conf` from `fontconfig.confs()`, and `<tmp>/fonts.conf` via `chromium_conf.private_fonts_conf()` (the way `preview.compare_setup()` does it).
   - Run `fc-cache <font_dir>` with `FONTCONFIG_FILE=<tmp>/fonts.conf`.
 - Pop `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `FONTLAB_TEXT_CONF` from `env`.
   - To test the OS-wide `libpango-1.0.so.0` proxy without installing it system-wide, set `LD_LIBRARY_PATH=$PWD/chromium` (with `LD_PRELOAD` unset) and `FONTLAB_TEXT_CONF=<tmp>/chromium-text.conf`.
@@ -35,7 +35,7 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
 - Run Firefox or Zen (`/opt/zen-browser-bin/zen-bin`) with `--headless --no-remote --profile <tmp>/profile --window-size=640,460 --screenshot=<out.png> file://<html_path>`.
 - Write `user_pref("layout.css.devPixelsPerPx", "1.0");` to `<tmp>/profile/user.js`.
 - Set `MOZ_DISABLE_CONTENT_SANDBOX=1` so the isolated `FONTCONFIG_FILE` and `FREETYPE_PROPERTIES` reach content processes, and unset `LD_PRELOAD` and `FONTLAB_TEXT_CONF`.
-- Use Blood `desktop.freetype_properties()` strings (`"all"`, `"strong"`, or `"truetype:interpreter-version=35"`) for `FREETYPE_PROPERTIES`.
+- Use `desktop.freetype_properties(p, st)` for `freetype_darkening` choices (`keep`, `off`, `cff`, `all`, `strong`, `strong_small`), and append raw properties like `truetype:interpreter-version=35` directly when testing bytecode hinting.
 
 ## Test page
 

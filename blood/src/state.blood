@@ -16,7 +16,7 @@ pub fn is_removed_key(key: str) -> bool {
 pub fn removed_choice(key: str, value: str) -> Option<str> {
     if key == "web_fonts" {
         return match value {
-            "ubuntu" | "sf" => .Some("system")
+            "default" | "ubuntu" | "sf" => .Some("system")
             "windows" => .Some("inter")
             _ => .None
         }
@@ -72,18 +72,27 @@ pub fn validate(key: str, value: str) fails { StateError } {
     fail StateError { message: "$key: '$value' is not allowed. Choices: ${std.text.join(s.choices, " ")}" }
 }
 
-priv fn parse_toml_value(raw_val: str) -> str {
+priv fn parse_toml_value(raw_val: str) -> str fails { StateError } {
     let v = raw_val.trim()
+    if v.is_empty() {
+        return ""
+    }
+    let first = v.byte(0)
     // Strip inline comment outside quotes
-    if v.len() >= 2 && v.byte(0) == '"' {
+    if first == '"' {
         let out = std.bytes.Bytes.new()
         let i: u64 = 1
+        let closed = false
         while i < v.len() {
             let b = v.byte(i)
-            if b == '\\' && i + 1 < v.len() {
+            if b == '\\' {
+                if i + 1 >= v.len() {
+                    fail StateError { message: "unterminated escape in state file" }
+                }
                 let nxt = v.byte(i + 1)
                 if nxt == 'n' { out.push_byte('\n') }
                 else if nxt == 't' { out.push_byte('\t') }
+                else if nxt == 'r' { out.push_byte('\r') }
                 else if nxt == '"' { out.push_byte('"') }
                 else if nxt == '\\' { out.push_byte('\\') }
                 else { out.push_byte(nxt) }
@@ -91,15 +100,30 @@ priv fn parse_toml_value(raw_val: str) -> str {
                 continue
             }
             if b == '"' {
+                closed = true
+                i += 1
                 break
             }
             out.push_byte(b)
             i += 1
         }
+        if !closed {
+            fail StateError { message: "unterminated string in state file" }
+        }
+        let trailing = v[i..v.len()].trim()
+        if !trailing.is_empty() && !trailing.starts_with("#") {
+            fail StateError { message: "unexpected trailing content in state file: $trailing" }
+        }
         return out.into_str_lossy()
     }
-    if v.len() >= 2 && v.byte(0) == '\'' {
-        let end = v.find_from("'", 1) catch { NotFound => v.len() }
+    if first == '\'' {
+        let end = v.find_from("'", 1) catch {
+            NotFound => fail StateError { message: "unterminated string in state file" }
+        }
+        let trailing = v[(end + 1)..v.len()].trim()
+        if !trailing.is_empty() && !trailing.starts_with("#") {
+            fail StateError { message: "unexpected trailing content in state file: $trailing" }
+        }
         return v[1..end].clone()
     }
     let hash = v.find("#") catch { NotFound => v.len() }
@@ -119,7 +143,8 @@ pub fn parse_state_text(text: str) -> Map<str, str> fails { StateError } {
         if is_removed_key(key) {
             continue
         }
-        let val = normalize(key, parse_toml_value(raw_val))
+        let parsed_val = parse_toml_value(raw_val)?
+        let val = normalize(key, parsed_val)
         validate(key, val)?
         st.insert(key, val)
     }
@@ -134,6 +159,20 @@ pub fn read(path: str) -> Map<str, str> needs { std.sys.Fs } fails { StateError 
     parse_state_text(text)?
 }
 
+priv fn toml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '"' { out.push_str("\\\"") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
 pub fn format_state(st: Map<str, str>, header: str) -> str {
     let lines: Vec<str> = ["# $header"]
     let group = ""
@@ -143,7 +182,7 @@ pub fn format_state(st: Map<str, str>, header: str) -> str {
             lines.push("")
             lines.push("# $group")
         }
-        let val = st.get(s.key) ?? s.default
+        let val = toml_escape(st.get(s.key) ?? s.default)
         lines.push("${s.key} = \"$val\"")
     }
     "${std.text.join(lines, "\n")}\n"
@@ -191,7 +230,7 @@ pub fn save(p: fontlab.paths.Paths, st: Map<str, str>) needs { std.sys.Fs } fail
 }
 
 pub fn is_valid_preset_name(name: str) -> bool {
-    if name.is_empty() { return false }
+    if name.is_empty() || name.len() > 128 { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
         let alnum = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
@@ -219,8 +258,11 @@ pub fn list_presets(p: fontlab.paths.Paths) -> Vec<str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => return [] }
     let names: Vec<str> = []
     for e in entries {
-        if e.name.ends_with(".toml") {
-            names.push(e.name[0..(e.name.len() - 5)].clone())
+        if e.kind is .File && e.name.ends_with(".toml") {
+            let stem = e.name[0..(e.name.len() - 5)].clone()
+            if is_valid_preset_name(stem) {
+                names.push(stem)
+            }
         }
     }
     names.sort()
@@ -247,8 +289,4 @@ pub fn delete_preset(p: fontlab.paths.Paths, name: str) needs { std.sys.Fs } fai
     std.sys.Fs.remove(path) catch {
         std.sys.IoError { kind, .. } => fail StateError { message: "could not delete preset '$name': ${kind.message()}" }
     }
-}
-
-pub fn get_val(st: Map<str, str>, key: str) -> str {
-    st.get(key) ?? ""
 }

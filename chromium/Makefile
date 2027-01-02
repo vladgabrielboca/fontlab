@@ -42,16 +42,21 @@ REAL_PANGO ?= ${shell \
 all: fontlab-text-shim.so $(if $(REAL_PANGO),libpango-1.0.so.0,clean-proxy)
 
 clean-proxy:
-	@rm -f libpango-1.0.so.0
+	@rm -f libpango-1.0.so.0 .pango-stub.so
 
-fontlab-text-shim.so: text-shim.c
-	$(CC) $(COMMON_CFLAGS) $(COMMON_LDFLAGS) -o $@ $< $(COMMON_LIBS)
+fontlab-text-shim.so: text-shim.c Makefile
+	@tmp=".fontlab-text-shim.so.$$$$.tmp"; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	$(CC) $(COMMON_CFLAGS) $(COMMON_LDFLAGS) -o "$$tmp" $< $(COMMON_LIBS) && \
+	mv -f "$$tmp" $@
 
-libpango-1.0.so.0: text-shim.c
+libpango-1.0.so.0: text-shim.c Makefile
 	@test -n "$(REAL_PANGO)" || { echo "error: matching $(ARCH) system libpango-1.0.so.0 not found" >&2; exit 1; }
-	$(CC) -shared -x c /dev/null -Wl,-soname,$(REAL_PANGO) -o .pango-stub.so
-	$(CC) $(COMMON_CFLAGS) -DFONTLAB_PANGO_PROXY -Wl,-soname,libpango-1.0.so.0 -Wl,--no-as-needed .pango-stub.so $(COMMON_LDFLAGS) -o $@ $< $(COMMON_LIBS)
-	rm -f .pango-stub.so
+	@stub=".pango-stub.$$$$.so"; tmp=".libpango-1.0.so.0.$$$$.tmp"; \
+	trap 'rm -f "$$stub" "$$tmp"' EXIT; \
+	$(CC) -shared -x c /dev/null -Wl,-soname,$(REAL_PANGO) -o "$$stub" && \
+	$(CC) $(COMMON_CFLAGS) -DFONTLAB_PANGO_PROXY -Wl,-soname,libpango-1.0.so.0 -Wl,--no-as-needed "$$stub" $(COMMON_LDFLAGS) -o "$$tmp" $< $(COMMON_LIBS) && \
+	mv -f "$$tmp" $@
 
 clean:
-	rm -f fontlab-text-shim.so libpango-1.0.so.0 .pango-stub.so
+	rm -f fontlab-text-shim.so libpango-1.0.so.0 .pango-stub*.so .*.tmp

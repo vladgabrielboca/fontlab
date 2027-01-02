@@ -16,7 +16,7 @@ Keep CLI, TUI, `apply()`, `preview.compare_setup()`, `availability.Context`, and
    - Bump `fonts.BUILDER_VERSION` whenever builder output changes so caches rebuild on next `apply`.
 
 2. **Package (`blood/src/packages.blood`)**:
-   - Define `PackageInfo` (`id`, `name`, `summary`, `optional`, `weight_key`, `variable_files`) and wire its branches in `build_package()`, `weight_faces()`, `replaces()`, `blocker()`, and `availability.needs()`.
+   - Define `PackageInfo` (`id`, `name`, `summary`, `optional`, `weight_key`, `variable_files`) and wire its branches in `build_package()`, `weight_faces()`, and `replaces()`, adding `blocker()` only for special preinstalled-font requirements (`availability.needs()` derives automatically from `weight_key`).
    - Pin downloads by SHA-256. Store stock files in `400/` (omit when system font is the 400 base) and variable fonts in `variable/`. Use a PID-unique work dir during builds, mark staged files `0o444`, and swap atomically via `replace_dir()`.
    - Return replaced system font paths from `replaces()` so `70-fontlab-render.conf` hides them with `<rejectfont><glob>`.
 

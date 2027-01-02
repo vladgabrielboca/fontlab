@@ -21,7 +21,7 @@ Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code,
 ## What it does
 
 - Restores FreeType rendering in Chromium, Electron, and CEF apps, including web fonts and variable fonts. Rendering matches Firefox and Zen.
-- System-wide setup (`--system`) is the recommended mode. No `LD_PRELOAD`, no startup cost for CLI tools, and only Chromium, Electron, and CEF apps load the shim. Rootless `LD_PRELOAD` is a fallback that maps the shim into every process and can fail on some apps.
+- System-wide setup (`--system`) is the recommended mode. No `LD_PRELOAD`, no startup cost for CLI tools, and only Chromium, Electron, and CEF apps activate the FreeType hook (other Pango-linked GUI apps map the proxy passively). Rootless `LD_PRELOAD` is a fallback that maps the shim into every process and can fail on some apps.
 - Stem darkening for `slight` and `none` hinting, with `lucidglyph`, `freetype`, `strong_small`, and `match` presets.
 - Heavier regular variable UI fonts in browser tabs and toolbars, without changing web page text.
 - One config for fontconfig, GNOME/GTK4, Qt Quick, static font weights, presets, and `/etc/environment`.
@@ -32,7 +32,7 @@ Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code,
 ## Requirements
 
 - Linux x86-64 for the Chromium FreeType hook.
-- `fontconfig`, `gcc` (or `cc`), `make`, and `curl`.
+- `fontconfig`, `gcc` (or `cc`), `make`, `curl`, `tar`, and `sha256sum`.
 - [Blood](https://github.com/anomalyco/blood) compiler only if building from source (prebuilt x86-64 binaries are on [Releases](https://github.com/vladgabrielboca/fontlab/releases)).
 - Flatpak and Snap apps use their own runtime libraries and ignore the hook.
 
@@ -52,7 +52,7 @@ cd fontlab
 ./install.sh --system
 ```
 
-`--system` is the recommended install. It is faster and cheaper than `LD_PRELOAD`: only Chromium-family apps load the shim, and CLI tools pay no startup cost. It needs sudo once and no logout or login.
+`--system` is the recommended install. It is faster and cheaper than `LD_PRELOAD`: only Chromium-family apps activate the FreeType hook, and CLI tools pay no startup cost. It needs sudo once and no logout or login.
 
 For a rootless install:
 
@@ -107,7 +107,7 @@ For how it works, ABI notes, maintenance steps, and benchmark data, see [docs/](
 ./uninstall.sh --system --purge    # also delete downloaded packages, presets, state, and cache
 ```
 
-`uninstall.sh` does not modify `/etc/environment`. If `system_env` is not `keep`, remove the `FREETYPE_PROPERTIES` and `QT_NO_SYNTHESIZED_BOLD` lines yourself.
+`uninstall.sh` does not modify `/etc/environment`. If `freetype_darkening` or `qt_no_synth_bold` is not `keep`, remove the `FREETYPE_PROPERTIES` and `QT_NO_SYNTHESIZED_BOLD` lines yourself.
 
 ## Credits & License
 

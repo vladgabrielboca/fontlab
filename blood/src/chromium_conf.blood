@@ -127,7 +127,15 @@ pub fn freetype_curve(properties: Option<str>) -> Option<[i32; 8]> {
     for i in 0..8u64 {
         let tok = parts[i].trim()
         let n = std.num.parse_i32(tok) catch { _ => return .Some(default_freetype_curve()) }
+        if n < 0 || n > 100000 {
+            return .Some(default_freetype_curve())
+        }
         curve[i] = n
+    }
+    // Mirror chromium/text-shim.c parse_darken_params() constraints: monotonic x, y <= 500.
+    if curve[0] > curve[2] || curve[2] > curve[4] || curve[4] > curve[6] ||
+       curve[1] > 500 || curve[3] > 500 || curve[5] > 500 || curve[7] > 500 {
+        return .Some(default_freetype_curve())
     }
     .Some(curve)
 }
@@ -170,13 +178,7 @@ pub fn ui_var_font(p: fontlab.paths.Paths, st: Map<str, str>) -> Option<str> nee
             }
             pkg.variable_files[0].clone()
         }
-        .None => {
-            if pkg_id == "inter" {
-                "InterVariable.ttf"
-            } else {
-                return .None
-            }
-        }
+        .None => return .None,
     }
     let dir = std.path.join(fontlab.packages.pkg_root(p, pkg_id), "variable")
     let path = std.path.join(dir, var_name)
@@ -323,8 +325,9 @@ priv fn system_ui_rule_with(p: fontlab.paths.Paths, st: Map<str, str>, gs_all: O
         return ""
     }
     let ui_x = fontlab.fsutil.xml_escape(ui)
+    let ui_c = fontlab.fsutil.xml_comment_safe(ui)
     let target_x = fontlab.fsutil.xml_escape(target)
-    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_x. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
+    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_c. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
 }
 
 pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -343,8 +346,9 @@ pub fn system_ui_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { 
         return ""
     }
     let ui_x = fontlab.fsutil.xml_escape(ui)
+    let ui_c = fontlab.fsutil.xml_comment_safe(ui)
     let target_x = fontlab.fsutil.xml_escape(target)
-    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_x. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
+    "  <!-- CSS system-ui: Chromium asks for the GTK UI font, $ui_c. -->\n  <match target=\"pattern\">\n    <test name=\"family\" qual=\"any\"><string>$ui_x</string></test>\n    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$target_x</string></edit>\n  </match>\n"
 }
 
 pub fn hint_rule(p: fontlab.paths.Paths, st: Map<str, str>) -> str needs { std.sys.Fs } {
@@ -460,6 +464,9 @@ pub fn private_fonts_conf(p: fontlab.paths.Paths, rules: str, user_confs: Vec<st
         }
     }
     if !rules_added {
+        for uc in user_confs {
+            body.push("  <include ignore_missing=\"yes\">${fontlab.fsutil.xml_escape(uc)}</include>\n")
+        }
         body.push(rules)
     }
     body.push("  <selectfont><rejectfont><glob>${fontlab.fsutil.xml_escape(p.installed_fonts())}/*</glob></rejectfont></selectfont>\n")
@@ -506,9 +513,30 @@ pub fn session_env_text(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> O
 pub fn merged_ld_preload(current: Option<str>, shim: Option<str>) -> Option<str> {
     let items: Vec<str> = []
     if current is .Some(cur) {
-        for part in cur.split(":") {
-            if !part.is_empty() && !part.contains("fontlab-text-shim.so") {
-                items.push(part.clone())
+        // ld.so accepts both ':' and whitespace as LD_PRELOAD separators.
+        let i: u64 = 0
+        while i < cur.len() {
+            while i < cur.len() {
+                let b = cur.byte(i)
+                if b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let start = i
+            while i < cur.len() {
+                let b = cur.byte(i)
+                if b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    break
+                }
+                i += 1
+            }
+            if i > start {
+                let part = cur[start..i]
+                if fontlab.fsutil.basename(part) != "fontlab-text-shim.so" {
+                    items.push(part.clone())
+                }
             }
         }
     }
@@ -609,16 +637,7 @@ priv fn session_block_text(p: fontlab.paths.Paths) -> Option<str> needs { std.sy
 }
 
 pub fn uwsm_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
-    match session_block_text(p) {
-        .Some(s) => {
-            if !s.starts_with("# fontlab start") {
-                false
-            } else {
-                !s.is_empty()
-            }
-        }
-        .None => false,
-    }
+    session_block_text(p).is_some()
 }
 
 pub fn session_qml_env_enabled(p: fontlab.paths.Paths) -> bool needs { std.sys.Fs } {
@@ -704,6 +723,45 @@ priv fn build_error_message(prefix: str, out: std.sys.Output) -> str {
     }
 }
 
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn unescape_ansi_c_quoted(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            let nxt = raw.byte(i + 1)
+            if nxt == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nxt == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nxt == 't' { out.push_byte('\t'); i += 2; continue }
+            if nxt == '\\' { out.push_byte('\\'); i += 2; continue }
+            if nxt == '\'' { out.push_byte('\''); i += 2; continue }
+            if nxt == '"' { out.push_byte('"'); i += 2; continue }
+            if nxt == 'x' && i + 3 < raw.len() {
+                if hex_digit_val(raw.byte(i + 2)) is .Some(hi) {
+                    if hex_digit_val(raw.byte(i + 3)) is .Some(lo) {
+                        out.push_byte((hi << 4) | lo)
+                        i += 4
+                        continue
+                    }
+                }
+            }
+            out.push_byte(nxt)
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
 priv fn systemd_env() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if find_executable("systemctl").is_none() {
         return .None
@@ -719,14 +777,14 @@ priv fn systemd_env() -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs, 
         let key = line[0..eq].clone()
         let mut_val = line[(eq + 1)..line.len()].clone()
         if mut_val.len() >= 3 && mut_val.starts_with("$'") && mut_val.ends_with("'") {
-            mut_val = mut_val[2..(mut_val.len() - 1)].clone()
+            mut_val = unescape_ansi_c_quoted(mut_val[2..(mut_val.len() - 1)])
         }
         env.insert(key, mut_val)
     }
     .Some(env)
 }
 
-priv fn sync_systemd_session_env(p: fontlab.paths.Paths, enabled: bool, qml_native: bool, unset_qml: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn sync_systemd_session_env(p: fontlab.paths.Paths, enabled: bool, qml_native: bool, unset_qml: bool, env_d_changed: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if p.is_test_home {
         return false
     }
@@ -734,6 +792,11 @@ priv fn sync_systemd_session_env(p: fontlab.paths.Paths, enabled: bool, qml_nati
         if h != p.home {
             return false
         }
+    }
+    if env_d_changed && find_executable("systemctl").is_some() {
+        // Reload user generators so removing/updating environment.d/90-fontlab.conf
+        // takes effect in systemd's active environment before unset/set-environment.
+        let _ = run_argv_ok(["systemctl", "--user", "daemon-reload"])
     }
     let env = match systemd_env() {
         .Some(m) => m,
@@ -903,7 +966,7 @@ pub fn remove_system_proxy(p: fontlab.paths.Paths, interactive: bool) -> bool ne
     }
     std.sys.arg(mut cmd, "sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "set -e; LDCONFIG=$(command -v ldconfig || ([ -x /sbin/ldconfig ] && echo /sbin/ldconfig) || ([ -x /usr/sbin/ldconfig ] && echo /usr/sbin/ldconfig) || true); rm -f \"$1\" \"$2\"; rmdir \"$3\" 2>/dev/null || true; [ -n \"$$LDCONFIG\" ] && \"$$LDCONFIG\"")
+    std.sys.arg(mut cmd, "set -e; LDCONFIG=$(command -v ldconfig || ([ -x /sbin/ldconfig ] && echo /sbin/ldconfig) || ([ -x /usr/sbin/ldconfig ] && echo /usr/sbin/ldconfig) || true); rm -f \"$1\" \"$2\"; rmdir \"$3\" 2>/dev/null || true; if [ -n \"$$LDCONFIG\" ]; then \"$$LDCONFIG\"; fi")
     std.sys.arg(mut cmd, "_")
     std.sys.arg(mut cmd, p.ld_so_conf_d_file.clone())
     std.sys.arg(mut cmd, p.system_proxy_so())
@@ -921,15 +984,18 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
     let env_d = p.environment_d_conf()
     let env_text = environment_d_text(p, on, qml_native)
     let changed = false
+    let env_d_changed = false
     match env_text {
         .Some(t) => {
             if fontlab.fsutil.write_if_changed(env_d, t)? {
                 changed = true
+                env_d_changed = true
             }
         }
         .None => {
             if fontlab.fsutil.remove_file(env_d) {
                 changed = true
+                env_d_changed = true
             }
         }
     }
@@ -973,7 +1039,7 @@ pub fn apply_session_env(p: fontlab.paths.Paths, on: bool, qml_native: bool) -> 
         let live_lp = std.sys.Env.var("LD_PRELOAD") ?? ""
         if on { !live_lp.contains(p.shim()) } else { live_lp.contains("fontlab-text-shim.so") }
     }
-    if need_systemd && sync_systemd_session_env(p, on, qml_native, unset_qml) {
+    if need_systemd && sync_systemd_session_env(p, on, qml_native, unset_qml, env_d_changed) {
         changed = true
     }
     changed
@@ -1050,6 +1116,9 @@ pub fn remove_all(p: fontlab.paths.Paths) -> bool needs { std.sys.Env, std.sys.F
 }
 
 pub fn shim_source_hash(src_dir: str) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys } {
+    if src_dir.is_empty() || !src_dir.starts_with("/") {
+        return .None
+    }
     let c_file = std.path.join(src_dir, "text-shim.c")
     if !fontlab.fsutil.is_file(c_file) {
         return .None
@@ -1074,6 +1143,9 @@ pub fn shim_source_hash(src_dir: str) -> Option<str> needs { std.sys.Fs, fontlab
 }
 
 pub fn shim_stale(p: fontlab.paths.Paths, src_dir: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys } {
+    if src_dir.is_empty() || !src_dir.starts_with("/") {
+        return false
+    }
     if !fontlab.fsutil.file_exists(p.shim()) && !fontlab.fsutil.file_exists(p.system_proxy_so()) {
         return false
     }
@@ -1104,6 +1176,9 @@ pub fn shim_stale(p: fontlab.paths.Paths, src_dir: str) -> bool needs { std.sys.
 }
 
 pub fn build_shim(p: fontlab.paths.Paths, src_dir: str, force: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys } fails { ShimBuildError } {
+    if src_dir.is_empty() || !src_dir.starts_with("/") {
+        fail ShimBuildError { message: "shim source directory is unavailable" }
+    }
     let d = src_dir
     let c_file = std.path.join(d, "text-shim.c")
     if !fontlab.fsutil.is_file(c_file) {

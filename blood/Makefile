@@ -5,7 +5,9 @@ OUT ?= fontlab
 
 all: $(OUT)
 
-$(OUT): package.blood c/sys.c src/*.blood
+.DELETE_ON_ERROR:
+
+$(OUT): Makefile package.blood c/sys.c src/*.blood
 	"$(BLOOD)" build --opt=z --lto=full -o "$(OUT)"
 
 check:

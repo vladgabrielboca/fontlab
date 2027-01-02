@@ -23,7 +23,7 @@ priv fn le_u32(data: [u8], off: u64) -> Option<u64> {
 }
 
 priv fn safe_rel_path(name: str) -> Option<str> {
-    if name.is_empty() {
+    if name.is_empty() || name.contains("\0") {
         return .None
     }
     if name.byte(0) == '/' {
@@ -81,8 +81,15 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
         if sig == 0x06054b50 {
             let cmt_len = le_u16(data, pos + 20) ?? 0
             if pos + 22 + cmt_len == len {
-                eocd = .Some(pos)
-                break
+                let c_off = le_u32(data, pos + 16) ?? 0
+                let c_sz = le_u32(data, pos + 12) ?? 0
+                let c_tot = le_u16(data, pos + 10) ?? 0
+                let looks_valid = c_off <= pos && c_sz <= pos - c_off &&
+                    (c_tot == 0 || (c_sz >= 46 && (le_u32(data, c_off) ?? 0) == 0x02014b50))
+                if looks_valid || c_tot == 65535 || c_off == 4294967295 || c_sz == 4294967295 {
+                    eocd = .Some(pos)
+                    break
+                }
             }
         }
     }
@@ -132,6 +139,14 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
         let name_len = le_u16(data, cd_pos + 28) ?? 0
         let extra_len = le_u16(data, cd_pos + 30) ?? 0
         let comment_len = le_u16(data, cd_pos + 32) ?? 0
+        let ver_made_by = le_u16(data, cd_pos + 4) ?? 0
+        let ext_attrs = le_u32(data, cd_pos + 38) ?? 0
+        if (ver_made_by >> 8) == 3 {
+            let mode = (ext_attrs >> 16) & 0o170000
+            if mode == 0o120000 {
+                fail ZipError { message: "symlink zip entries are not supported" }
+            }
+        }
         let local_off = le_u32(data, cd_pos + 42) ?? 0
         if comp_size == 4294967295 || uncomp_size == 4294967295 || local_off == 4294967295 {
             fail ZipError { message: "zip64 entries are not supported" }
@@ -205,6 +220,9 @@ pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails {
         }
         cd_pos = name_start + name_len + extra_len + comment_len
         index += 1
+    }
+    if cd_pos != cd_end {
+        fail ZipError { message: "trailing bytes in central directory" }
     }
     ()
 }

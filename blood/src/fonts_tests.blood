@@ -382,7 +382,7 @@ test "fonts newer_than bumps mtime only in the same whole second" {
         assert st1.modified.ns == t + 1_000_000_000
         fontlab.fonts.newer_than(dir, t + 2_000_000_000)
         let st2 = std.sys.Fs.stat(dir)?
-        assert st2.modified.ns == t + 1_000_000_000
+        assert st2.modified.ns == t + 3_000_000_000
     }
 }
 

@@ -57,12 +57,29 @@ priv fn strip_env_quotes(s: str) -> str {
     s[a..b].clone()
 }
 
+priv const MANAGED_VARS: [str; 2] = ["FREETYPE_PROPERTIES", "QT_NO_SYNTHESIZED_BOLD"]
+
+priv const GTK4_MANAGED_KEYS: [str; 5] = [
+    "gtk-font-rendering",
+    "gtk-xft-antialias",
+    "gtk-xft-hinting",
+    "gtk-xft-hintstyle",
+    "gtk-xft-rgba",
+]
+
+priv const OWN_FT_PREFIXES: [str; 8] = [
+    "cff:no-stem-darkening=",
+    "cff:darkening-parameters=",
+    "autofitter:no-stem-darkening=",
+    "autofitter:darkening-parameters=",
+    "type1:no-stem-darkening=",
+    "type1:darkening-parameters=",
+    "t1cid:no-stem-darkening=",
+    "t1cid:darkening-parameters=",
+]
+
 priv fn is_managed_env_key(key: str) -> bool {
     key == "FREETYPE_PROPERTIES" || key == "QT_NO_SYNTHESIZED_BOLD"
-}
-
-priv fn managed_vars() -> Vec<str> {
-    ["FREETYPE_PROPERTIES", "QT_NO_SYNTHESIZED_BOLD"]
 }
 
 priv fn line_key(line: str) -> str {
@@ -107,19 +124,9 @@ priv fn line_has_key(line: str, key: str) -> bool {
     j < line.len() && line.byte(j) == '='
 }
 
-priv fn gtk4_managed_keys() -> Vec<str> {
-    [
-        "gtk-font-rendering",
-        "gtk-xft-antialias",
-        "gtk-xft-hinting",
-        "gtk-xft-hintstyle",
-        "gtk-xft-rgba",
-    ]
-}
-
-priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
-    for i in 0..xs.len() {
-        if xs[i] == needle {
+priv fn is_gtk4_managed_key(key: str) -> bool {
+    for k in GTK4_MANAGED_KEYS {
+        if k == key {
             return true
         }
     }
@@ -127,18 +134,8 @@ priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
 }
 
 priv fn is_own_property(token: str) -> bool {
-    let prefixes: Vec<str> = [
-        "cff:no-stem-darkening=",
-        "cff:darkening-parameters=",
-        "autofitter:no-stem-darkening=",
-        "autofitter:darkening-parameters=",
-        "type1:no-stem-darkening=",
-        "type1:darkening-parameters=",
-        "t1cid:no-stem-darkening=",
-        "t1cid:darkening-parameters=",
-    ]
-    for i in 0..prefixes.len() {
-        if token.starts_with(prefixes[i]) {
+    for pfx in OWN_FT_PREFIXES {
+        if token.starts_with(pfx) {
             return true
         }
     }
@@ -209,7 +206,7 @@ pub fn restart_shell() needs { std.sys.Process } fails { DesktopError } {
 pub fn gsettings_values(st: Map<str, str>) -> Map<str, str> {
     let values: Map<str, str> = Map.new()
     values.insert("font-antialiasing", "grayscale")
-    values.insert("font-hinting", st.get("hinting") ?? "")
+    values.insert("font-hinting", st.get("hinting") ?? "slight")
     values.insert("font-rendering", "manual")
     values
 }
@@ -361,12 +358,12 @@ pub fn apply_gsettings(st: Map<str, str>) -> bool needs { std.sys.Env, std.sys.F
 
 pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if gsettings_available() {
-        let keys: Vec<str> = ["font-antialiasing", "font-rgba-order", "font-hinting", "font-rendering"]
-        for i in 0..keys.len() {
+        let keys: [str; 3] = ["font-antialiasing", "font-hinting", "font-rendering"]
+        for key in keys {
             let cmd = std.sys.command("gsettings")
             std.sys.arg(mut cmd, "reset")
             std.sys.arg(mut cmd, SCHEMA)
-            std.sys.arg(mut cmd, keys[i])
+            std.sys.arg(mut cmd, key)
             std.sys.timeout(mut cmd, GSETTINGS_TIMEOUT_NS)
             let _ = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
@@ -376,7 +373,7 @@ pub fn reset_gsettings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 }
 
 pub fn gtk4_settings_values(st: Map<str, str>) -> Map<str, str> {
-    let hinting = st.get("hinting") ?? ""
+    let hinting = st.get("hinting") ?? "slight"
     let values: Map<str, str> = Map.new()
     values.insert("gtk-font-rendering", "manual")
     values.insert("gtk-xft-antialias", "1")
@@ -386,110 +383,159 @@ pub fn gtk4_settings_values(st: Map<str, str>) -> Map<str, str> {
     values
 }
 
+priv fn trim_trailing_blank_lines(lines: Vec<str>) -> Vec<str> {
+    let end = lines.len()
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1
+    }
+    let out: Vec<str> = Vec.with_capacity(end)
+    for i in 0..end {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
 pub fn merge_gtk4_settings(current: str, values: Option<Map<str, str>>) -> str {
     let lines = current.lines()
-    let start: Option<u64> = .None
-    let end = lines.len()
-    for i in 0..lines.len() {
-        let s = lines[i].trim()
-        if s == "[Settings]" {
-            start = .Some(i)
-        } else if start is .Some(_) && s.starts_with("[") && s.ends_with("]") {
-            end = i
-            break
-        }
-    }
     match values {
         .None => {
-            if start is .None {
+            let out: Vec<str> = []
+            let i: u64 = 0
+            let saw_settings = false
+            while i < lines.len() {
+                if lines[i].trim() == "[Settings]" {
+                    saw_settings = true
+                    let sec_end = i + 1
+                    while sec_end < lines.len() {
+                        let t = lines[sec_end].trim()
+                        if t.starts_with("[") && t.ends_with("]") {
+                            break
+                        }
+                        sec_end += 1
+                    }
+                    let kept: Vec<str> = []
+                    let any_nonblank = false
+                    for j in (i + 1)..sec_end {
+                        let ln = lines[j]
+                        if !is_gtk4_managed_key(line_key(ln)) {
+                            if !ln.trim().is_empty() {
+                                any_nonblank = true
+                            }
+                            kept.push(ln.clone())
+                        }
+                    }
+                    if any_nonblank {
+                        out.push(lines[i].clone())
+                        for kln in move kept {
+                            out.push(kln)
+                        }
+                    }
+                    i = sec_end
+                } else {
+                    out.push(lines[i].clone())
+                    i += 1
+                }
+            }
+            if !saw_settings {
                 return current.clone()
             }
-            let s_idx = start ?? 0
-            let managed = gtk4_managed_keys()
-            let section: Vec<str> = []
-            for j in (s_idx + 1)..end {
-                let ln = lines[j]
-                let key = line_key(ln)
-                if !contains_str(managed, key) {
-                    section.push(ln.clone())
-                }
-            }
-            let out: Vec<str> = []
-            for j in 0..s_idx {
-                out.push(lines[j].clone())
-            }
-            let any_section = false
-            for j in 0..section.len() {
-                if !section[j].trim().is_empty() {
-                    any_section = true
-                }
-            }
-            if any_section {
-                out.push("[Settings]")
-                for j in 0..section.len() {
-                    out.push(section[j].clone())
-                }
-            }
-            for j in end..lines.len() {
-                out.push(lines[j].clone())
-            }
-            let any_out = false
-            for j in 0..out.len() {
-                if !out[j].trim().is_empty() {
-                    any_out = true
-                }
-            }
-            if !any_out {
+            let cleaned = trim_trailing_blank_lines(out)
+            if cleaned.is_empty() {
                 return ""
             }
-            let joined = std.text.join(out, "\n")
-            let trimmed = joined.trim_end()
-            "${trimmed}\n"
+            "${std.text.join(cleaned, "\n")}\n"
         }
         .Some(vals) => {
-            let s_idx = if start is .Some(v) {
-                v
-            } else {
-                if !lines.is_empty() && !lines[lines.len() - 1].trim().is_empty() {
-                    lines.push("")
-                }
-                lines.push("[Settings]")
-                lines.len() - 1
-            }
-            let sec_end = if start is .Some(_) { end } else { lines.len() }
-            let section: Vec<str> = []
-            for j in (s_idx + 1)..sec_end {
-                section.push(lines[j].clone())
-            }
-            let keys = vals.keys()
-            for ki in 0..keys.len() {
-                let key = keys[ki]
-                let val = vals.get(key) ?? ""
-                let found = false
-                for idx in 0..section.len() {
-                    if line_has_key(section[idx], key) {
-                        section[idx] = "${key}=${val}"
-                        found = true
-                        break
-                    }
-                }
-                if !found {
-                    section.push("${key}=${val}")
-                }
-            }
             let out: Vec<str> = []
-            for j in 0..(s_idx + 1) {
-                out.push(lines[j].clone())
+            let i: u64 = 0
+            let primary_done = false
+            let val_keys = vals.keys()
+            while i < lines.len() {
+                if lines[i].trim() == "[Settings]" {
+                    let sec_end = i + 1
+                    while sec_end < lines.len() {
+                        let t = lines[sec_end].trim()
+                        if t.starts_with("[") && t.ends_with("]") {
+                            break
+                        }
+                        sec_end += 1
+                    }
+                    if !primary_done {
+                        primary_done = true
+                        out.push(lines[i].clone())
+                        let written: Set<str> = Set.new()
+                        for j in (i + 1)..sec_end {
+                            let ln = lines[j]
+                            let matched_key: Option<str> = .None
+                            for ki in 0..val_keys.len() {
+                                if line_has_key(ln, val_keys[ki]) {
+                                    matched_key = .Some(val_keys[ki].clone())
+                                    break
+                                }
+                            }
+                            if matched_key is .Some(mk) {
+                                if !written.contains(mk.clone()) {
+                                    let v = vals.get(mk) ?? ""
+                                    out.push("${mk}=${v}")
+                                    written.insert(mk)
+                                }
+                            } else {
+                                out.push(ln.clone())
+                            }
+                        }
+                        for ki in 0..val_keys.len() {
+                            let key = val_keys[ki]
+                            if !written.contains(key.clone()) {
+                                let v = vals.get(key) ?? ""
+                                out.push("${key}=${v}")
+                            }
+                        }
+                    } else {
+                        // Subsequent [Settings] section: strip duplicate managed keys.
+                        let kept: Vec<str> = []
+                        let any_nonblank = false
+                        for j in (i + 1)..sec_end {
+                            let ln = lines[j]
+                            let dup = false
+                            for ki in 0..val_keys.len() {
+                                if line_has_key(ln, val_keys[ki]) {
+                                    dup = true
+                                    break
+                                }
+                            }
+                            if !dup {
+                                if !ln.trim().is_empty() {
+                                    any_nonblank = true
+                                }
+                                kept.push(ln.clone())
+                            }
+                        }
+                        if any_nonblank {
+                            out.push(lines[i].clone())
+                            for kln in move kept {
+                                out.push(kln)
+                            }
+                        }
+                    }
+                    i = sec_end
+                } else {
+                    out.push(lines[i].clone())
+                    i += 1
+                }
             }
-            for j in 0..section.len() {
-                out.push(section[j].clone())
+            if !primary_done {
+                if !out.is_empty() && !out[out.len() - 1].trim().is_empty() {
+                    out.push("")
+                }
+                out.push("[Settings]")
+                for ki in 0..val_keys.len() {
+                    let key = val_keys[ki]
+                    let v = vals.get(key) ?? ""
+                    out.push("${key}=${v}")
+                }
             }
-            for j in sec_end..lines.len() {
-                out.push(lines[j].clone())
-            }
-            let joined = std.text.join(out, "\n")
-            let trimmed = joined.trim_end()
-            "${trimmed}\n"
+            let cleaned = trim_trailing_blank_lines(out)
+            "${std.text.join(cleaned, "\n")}\n"
         }
     }
 }
@@ -574,7 +620,7 @@ pub fn environment_text(current_text: str, st: Map<str, str>) -> str {
         }
         lines.push(ln.clone())
     }
-    for var in managed_vars() {
+    for var in MANAGED_VARS {
         let current = old.lookup(var)
         let desired = desired_value(var, current, st)
         if desired is .Some(v) {
@@ -597,7 +643,7 @@ pub fn environment_pending(p: fontlab.paths.Paths, st: Map<str, str>) -> bool ne
         let v = raw.get(key) ?? ""
         norm.insert(key.clone(), std.text.join(v.split_whitespace(), " "))
     }
-    for var in managed_vars() {
+    for var in MANAGED_VARS {
         let current = norm.lookup(var)
         let desired = desired_value(var, current, st)
         if !opt_str_eq(desired, current) {

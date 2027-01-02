@@ -7,14 +7,6 @@ pub struct Context {
     pub x86_64: bool
 }
 
-priv fn fallback_weight_key(pkg_id: str) -> Option<str> {
-    match pkg_id {
-        "inter" => .Some("ui_weight")
-        "jbm" => .Some("mono_weight")
-        _ => .None
-    }
-}
-
 pub fn needs(s: fontlab.settings.Setting) -> Vec<str> {
     if !s.needs.is_empty() {
         return s.needs.clone()
@@ -23,14 +15,15 @@ pub fn needs(s: fontlab.settings.Setting) -> Vec<str> {
     for pkg in fontlab.packages.unlocking(s.key) {
         out.push(pkg.id.clone())
     }
-    if out.is_empty() {
-        if s.key == "ui_weight" {
-            out.push("inter")
-        } else if s.key == "mono_weight" {
-            out.push("jbm")
-        }
-    }
     out
+}
+
+priv fn nonempty_file(path: str) -> bool needs { std.sys.Fs } {
+    if !fontlab.fsutil.is_file(path) {
+        return false
+    }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.len > 0
 }
 
 pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.posix.Sys } {
@@ -41,7 +34,7 @@ pub fn detect(p: fontlab.paths.Paths) -> Context needs { std.sys.Fs, fontlab.pos
         }
     }
     let sys_proxy = fontlab.chromium_conf.system_proxy_installed(p)
-    let shim = fontlab.fsutil.file_exists(p.shim()) || sys_proxy
+    let shim = nonempty_file(p.shim()) || sys_proxy
     let x86_64 = fontlab.posix.arch_is_x86_64()
     Context {
         manifests: manifests,
@@ -67,12 +60,7 @@ priv fn need_name(need: str) -> str {
             return pkg.name.clone()
         }
     }
-    match need {
-        "inter" => "Inter"
-        "jbm" => "JetBrains Mono"
-        "googlesans" => "Google Sans Flex"
-        _ => need.clone()
-    }
+    need.clone()
 }
 
 priv fn is_x86_64_only(key: str) -> bool {
@@ -139,15 +127,12 @@ pub fn Context.choices(ctx: Context, s: fontlab.settings.Setting) -> Vec<str> {
 pub fn Context.effective(ctx: Context, st: Map<str, str>) -> (Map<str, str>, Vec<str>) {
     let out = st.clone()
     let notices: Vec<str> = []
-    for key in st.keys() {
-        let value = st.get(key) ?? ""
-        let .Some(s) = fontlab.settings.by_key(key) else {
-            continue
-        }
+    for s in fontlab.settings.all() {
+        let value = st.get(s.key) ?? s.default
         if value != s.default {
-            if ctx.blocker(key, value) is .Some(reason) {
-                out.insert(key.clone(), s.default.clone())
-                notices.push("${key}=${value} skipped (${reason}), using ${s.default}")
+            if ctx.blocker(s.key, value) is .Some(reason) {
+                out.insert(s.key.clone(), s.default.clone())
+                notices.push("${s.key}=${value} skipped (${reason}), using ${s.default}")
             }
         }
     }
@@ -159,16 +144,10 @@ pub fn unlocks(pkg_id: str) -> Vec<str> {
     for s in fontlab.settings.all() {
         let matched = false
         let pkgs = fontlab.packages.unlocking(s.key)
-        if !pkgs.is_empty() {
-            for pkg in pkgs {
-                if pkg.id == pkg_id {
-                    matched = true
-                    break
-                }
-            }
-        } else if fallback_weight_key(pkg_id) is .Some(weight_key) {
-            if weight_key == s.key {
+        for pkg in pkgs {
+            if pkg.id == pkg_id {
                 matched = true
+                break
             }
         }
         if matched {

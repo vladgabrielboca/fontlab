@@ -42,7 +42,6 @@ pub struct RunningApp {
 
 priv const EXCLUDE_HEADER: str = "# Chromium/Electron/CEF apps excluded from the fontlab shim.\n# One executable name (e.g. 1password) or full path per line.\n"
 priv const STATUS_STRUCT_SIZE: u64 = 104
-priv const MIN_ELF_SIZE: u64 = 20 * 1024 * 1024
 
 priv struct Group {
     exe: str
@@ -69,20 +68,8 @@ priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
-    match path_stat_follow(path) {
-        .Some(st) => st.kind is .File
-        .None => false
-    }
-}
-
 priv fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
     path_stat_follow(path).is_some()
-}
-
-priv fn path_is_symlink(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
-    st.kind is .Symlink
 }
 
 priv fn path_exists_any(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -227,10 +214,10 @@ pub fn probe_rc_result(rc: i32) -> ProbeResult {
     }
     let detail = match rc {
         -1 => "unreadable or not x86-64 ELF"
-        -2 => "Skia LCD table not found"
+        -2 => "Skia LCD table not found or not unique"
         -3 => "Skia LCD table reference ambiguous"
         -4 => "SkFontationsScalerContext::generateImage not found in 3 hops"
-        -5 => "SkFontationsScalerContext::generateImage prologue not patchable"
+        -5 => "SkFontationsScalerContext prologue or field offsets unrecognized"
         -101 => "rebuild shim with ./install.sh to probe apps"
         -100 => "shim probe unavailable"
         _ => "probe failed ($rc)"
@@ -238,7 +225,10 @@ pub fn probe_rc_result(rc: i32) -> ProbeResult {
     ProbeResult { ok: false, detail: detail }
 }
 
-priv fn active_probe_so(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs } {
+priv fn active_probe_so(p: fontlab.paths.Paths) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys } {
+    if fontlab.chromium_conf.system_proxy_installed(p) && path_exists_follow(p.system_proxy_so()) {
+        return .Some(p.system_proxy_so())
+    }
     if path_exists_follow(p.shim()) {
         return .Some(p.shim())
     }
@@ -445,6 +435,11 @@ pub fn default_status_dir() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("FONTLAB_STATUS_DIR") is .Some(override_dir) {
         if override_dir.starts_with("/") {
             return .Some(override_dir)
+        }
+    }
+    if std.sys.Env.var("FONTLAB_TEXT_CONF") is .Some(tc) {
+        if !tc.is_empty() {
+            return .None
         }
     }
     if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
@@ -662,14 +657,18 @@ priv fn cmdline_has_type_flag(cmdline: [u8]) -> bool {
 
 priv fn chromium_dir(d: str) -> bool needs { std.sys.Fs } {
     if path_exists_follow(std.path.join(d, "icudtl.dat")) {
-        return true
+        return path_exists_follow(std.path.join(d, "resources.pak")) ||
+            path_exists_follow(std.path.join(d, "v8_context_snapshot.bin")) ||
+            path_exists_follow(std.path.join(d, "chrome_100_percent.pak")) ||
+            path_exists_follow(std.path.join(d, "libcef.so"))
     }
     if d == "/usr/lib" || d == "/usr/lib64" || d == "/usr/lib32" || d == "/usr/libexec" ||
         d == "/usr/bin" || d == "/usr/local/lib" || d == "/usr/local/lib64" ||
         d == "/usr/local/libexec" || d == "/usr/local/bin" {
         return false
     }
-    path_exists_follow(std.path.join(d, "cef/icudtl.dat"))
+    path_exists_follow(std.path.join(d, "cef/icudtl.dat")) &&
+        path_exists_follow(std.path.join(d, "cef/libcef.so"))
 }
 
 priv fn untracked_chromium_procs(tracked_exes: [str], proc_root: str) -> Vec<UntrackedProc> needs { std.sys.Fs, fontlab.posix.Sys } {
@@ -889,24 +888,26 @@ pub fn running_apps(p: fontlab.paths.Paths, ft_expected: bool, ui_expected: bool
             counts = "${format_commas(total_ft)} glyphs"
         }
         let partial = total_fb >= 10 && total_fb * 20 > (if total_ft > 1 { total_ft } else { 1 })
+        let config_mismatch = (ft_expected != any_use_ft) || (browser_count > 0 && ui_expected != (ui_w > 0))
+        let mismatch_note = if config_mismatch { "; config changed — restart app" } else { "" }
         if partial {
             results.push(RunningApp {
                 name: exe.clone(),
                 ok: false,
-                detail: "FreeType partial — ${counts}, ${format_commas(total_fb)} Skia fallback${layout}${stale_note}",
+                detail: "FreeType partial — ${counts}, ${format_commas(total_fb)} Skia fallback${layout}${stale_note}${mismatch_note}",
             })
         } else if total_ft == 0 {
             results.push(RunningApp {
                 name: exe.clone(),
-                ok: !stale,
-                detail: "FreeType hooked (0 glyphs yet)${layout}${mode_tag}${stale_note}",
+                ok: !stale && !config_mismatch,
+                detail: "FreeType hooked (0 glyphs yet)${layout}${mode_tag}${stale_note}${mismatch_note}",
             })
         } else {
             let fb_note = if total_fb > 0 { ", ${format_commas(total_fb)} fallback" } else { "" }
             results.push(RunningApp {
                 name: exe.clone(),
-                ok: !stale,
-                detail: "FreeType active — ${counts}${fb_note}${layout}${mode_tag}${stale_note}",
+                ok: !stale && !config_mismatch,
+                detail: "FreeType active — ${counts}${fb_note}${layout}${mode_tag}${stale_note}${mismatch_note}",
             })
         }
     }

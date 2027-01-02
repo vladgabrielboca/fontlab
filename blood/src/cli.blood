@@ -12,6 +12,8 @@ examples:
   fontlab doctor                   check this system
 """
 
+pub const USAGE_LINE: str = "usage: fontlab [-h] [-V] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache} ..."
+
 pub const USAGE: str = """
 usage: fontlab [-h] [-V] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache} ...
 
@@ -21,9 +23,10 @@ commands:
   status                show every setting
   list                  show every setting's choices
   get keys [keys ...]   print values
-  set key=value ...     change settings and apply
-  apply                 make the system match state.toml
-  preset {save,load,list,delete} [name]
+  set [--system] key=value ...
+                        change settings and apply
+  apply [--system]      make the system match state.toml
+  preset {save,load,list,delete} [--system] [name]
                         save, load, list or delete named settings
   fonts [install|remove] [package]
                         list, install or remove font packages
@@ -33,7 +36,7 @@ commands:
   preview [--compare PRESET]
                         open the preview window once
   uninstall [--purge] [--system]
-                        remove everything fontlab wrote (use --system to remove OS-wide proxy)
+                        remove configs and fonts (use ./uninstall.sh to also remove the command and shim; /etc/environment stays untouched)
   clean-cache           delete cached font builds
 
 options:
@@ -81,12 +84,12 @@ priv fn pad_end(s: str, width: u64) -> str {
     out_s
 }
 
-priv fn print_usage() needs { std.sys.Stdio } {
+pub fn print_usage() needs { std.sys.Stdio } {
     out("$USAGE\n$EPILOG")
 }
 
 priv fn usage_error(msg: str) needs { std.sys.Stdio } {
-    errln("usage: fontlab [-h] [-V] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache} ...")
+    errln(USAGE_LINE)
     errln("fontlab: $msg")
 }
 
@@ -107,6 +110,14 @@ priv fn apply_state(p: fontlab.paths.Paths, st: Map<str, str>, system: bool) -> 
 
 priv fn looks_like_program(arg: str) -> bool {
     arg == "fontlab" || arg.ends_with("/fontlab")
+}
+
+priv fn is_known_command(cmd: str) -> bool {
+    match cmd {
+        "status" | "list" | "get" | "set" | "apply" | "preset" | "fonts" |
+        "exclude" | "doctor" | "preview" | "uninstall" | "clean-cache" => true
+        _ => false
+    }
 }
 
 priv fn wants_help(args: [str]) -> bool {
@@ -139,9 +150,6 @@ priv fn cmd_status(p: fontlab.paths.Paths) -> () needs { std.sys.Fs, std.sys.Std
             .None => if value == s.default { "" } else { "   (default ${s.default})" }
         }
         println("  ${pad_end(s.key, 20)} $value$note")
-    }
-    if group == "Chromium" && !excluded.is_empty() {
-        println("  ${pad_end("excluded apps", 20)} ${std.text.join(excluded, ", ")}")
     }
 }
 
@@ -178,12 +186,15 @@ priv fn cmd_get(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Fs, s
         fail UsageError { message: "the following arguments are required: keys" }
     }
     let st = fontlab.state.load(p)?
+    let out_vals: Vec<str> = Vec.with_capacity(keys.len())
     for key in keys {
         let default = match fontlab.settings.by_key(key) {
             .Some(s) => s.default
             .None => fail fontlab.state.StateError { message: "unknown setting '$key'" }
         }
-        let value = st.get(key) ?? default
+        out_vals.push(st.get(key) ?? default)
+    }
+    for value in out_vals {
         println(value)
     }
 }
@@ -214,7 +225,12 @@ priv fn cmd_set(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, 
         let value = fontlab.state.normalize(key, raw_value)
         fontlab.state.validate(key, value)?
         if ctx.blocker(key, value) is .Some(reason) {
-            fail fontlab.state.StateError { message: "$key=$value: $reason. See: fontlab fonts" }
+            let hint = if reason.contains("shim") || reason.contains("x86_64") {
+                ""
+            } else {
+                ". See: fontlab fonts"
+            }
+            fail fontlab.state.StateError { message: "$key=$value: $reason$hint" }
         }
         st.insert(key, value)
     }
@@ -260,6 +276,9 @@ priv fn cmd_preset(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.En
     }
     let name = if pos.len() >= 2 { pos[1].clone() } else { "" }
     if action == "list" {
+        if pos.len() > 1 {
+            fail UsageError { message: "unrecognized arguments: ${pos[1]}" }
+        }
         let names = fontlab.state.list_presets(p)
         if names.is_empty() {
             println("no presets")
@@ -332,6 +351,10 @@ priv fn cmd_fonts(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env
         .None => fail fontlab.state.StateError { message: "fonts $action needs a package: ${std.text.join(ids, " ")}" }
     }
     if action == "remove" {
+        if fontlab.packages.manifest(p, pkg.id).is_none() {
+            println("${pkg.name} is not installed")
+            return
+        }
         fontlab.packages.remove(p, pkg.id)
         println("removed ${pkg.name}")
         let st = fontlab.state.load(p)?
@@ -358,6 +381,9 @@ priv fn cmd_exclude(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.F
     }
     let apps: Vec<str> = if pos.is_empty() { [] } else { pos.slice(1, pos.len()) }
     if action == "list" {
+        if !apps.is_empty() {
+            fail UsageError { message: "unrecognized arguments: ${std.text.join(apps, " ")}" }
+        }
         let entries = fontlab.chromium_inspect.load_excluded(p)
         if entries.is_empty() {
             println("no excluded apps")
@@ -370,14 +396,26 @@ priv fn cmd_exclude(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.F
         fail fontlab.state.StateError { message: "exclude $action needs at least one executable name or path" }
     }
     if action == "add" {
-        let changed: Vec<str> = []
+        // Validate every entry before mutating the exclusions file.
+        let normalized: Vec<str> = []
         for app in apps {
-            let added = fontlab.chromium_inspect.add_excluded(p, app) catch {
+            let val = fontlab.chromium_inspect.normalize_exclude_entry(app) catch {
+                fontlab.chromium_inspect.ExcludeError { message } => fail fontlab.state.StateError { message: message }
+            }
+            normalized.push(val)
+        }
+        let entries = fontlab.chromium_inspect.load_excluded(p)
+        let changed: Vec<str> = []
+        for val in normalized {
+            if !entries.contains(val) {
+                entries.push(val.clone())
+                changed.push(val.clone())
+            }
+        }
+        if !changed.is_empty() {
+            let _ = fontlab.chromium_inspect.save_excluded(p, entries) catch {
                 fontlab.chromium_inspect.ExcludeError { message } => fail fontlab.state.StateError { message: message }
                 _ => ?
-            }
-            if added {
-                changed.push(app.trim().clone())
             }
         }
         if changed.is_empty() {
@@ -429,11 +467,12 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     let has_fc = fontlab.fsutil.which("fc-cache").is_some()
     let ctx = fontlab.availability.detect(p)
     let st = fontlab.state.load(p)?
-    let excluded = if ctx.shim { fontlab.chromium_inspect.load_excluded(p) } else { [] }
+    let (eff, _) = ctx.effective(st)
+    let excluded = fontlab.chromium_inspect.load_excluded(p)
     let apps = if ctx.shim { fontlab.chromium_inspect.discover_apps(p, .None) } else { [] }
 
     doctor_line(true, "fontlab ${fontlab.version.VERSION} (native Blood build)")
-    doctor_line(true, "TTF builder: pure Blood (no Python/fontTools needed)")
+    doctor_line(true, "TTF builder: pure Blood")
     doctor_line(has_fc, "fontconfig (fc-cache)")
     doctor_line(fontlab.desktop.gsettings_avail_collect(gs_slot), "gsettings (GNOME interface schema; optional)")
 
@@ -442,6 +481,8 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     } else {
         std.path.join(p.chromium_src_dir(), "text-shim.c")
     }
+    let has_proxy_so = fontlab.fsutil.is_file(p.system_proxy_so())
+    let has_ld_conf = fontlab.fsutil.is_file(p.ld_so_conf_d_file)
     if ctx.system_proxy {
         if fontlab.chromium_conf.shim_stale(p, p.chromium_src_dir()) {
             doctor_line(false, "OS-wide Chromium proxy ${p.system_proxy_so()} is older than $src_file: run fontlab apply --system")
@@ -450,6 +491,15 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
         } else {
             doctor_line(true, "OS-wide Chromium proxy ${p.system_proxy_so()} (zero LD_PRELOAD)")
         }
+    } else if has_proxy_so || has_ld_conf {
+        let missing = if !has_proxy_so {
+            "missing ${p.system_proxy_so()}"
+        } else if !has_ld_conf {
+            "missing ${p.ld_so_conf_d_file}"
+        } else {
+            "not active in ld.so.cache"
+        }
+        doctor_line(false, "OS-wide Chromium proxy incomplete ($missing): run fontlab apply --system")
     } else if ctx.shim && fontlab.chromium_conf.shim_stale(p, p.chromium_src_dir()) {
         doctor_line(false, "Chromium shim ${p.shim()} is older than $src_file: run fontlab apply")
     } else {
@@ -459,11 +509,19 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     if ctx.shim {
         if ctx.system_proxy {
             let preload_left = fontlab.chromium_conf.session_env_enabled(p)
-            doctor_line(!preload_left, if preload_left {
-                "LD_PRELOAD still configured in ${p.environment_d_conf()}: run fontlab apply to clean up"
+            let live_preload = fontlab.chromium_conf.session_shim_active()
+            if preload_left {
+                let where = if fontlab.fsutil.file_exists(p.environment_d_conf()) {
+                    p.environment_d_conf()
+                } else {
+                    p.session_env_conf()
+                }
+                doctor_line(false, "LD_PRELOAD still configured in $where: run fontlab apply to clean up")
+            } else if live_preload {
+                doctor_line(false, "LD_PRELOAD still set in this login (config cleaned; log out and back in for 0 ms CLI overhead)")
             } else {
-                "LD_PRELOAD not set (0 ms CLI process overhead)"
-            })
+                doctor_line(true, "LD_PRELOAD not set (0 ms CLI process overhead)")
+            }
         } else if !fontlab.chromium_conf.session_env_enabled(p) {
             doctor_line(false, "shim not in session env (${p.environment_d_conf()}): run fontlab apply")
         } else {
@@ -546,8 +604,8 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
                 println("   $mark ${pad_end(r.0, 14)} ${r.1} (${r.3})")
             }
         }
-        let ft_on = fontlab.chromium_conf.darkening_curve(p, st).is_some()
-        let ui_choice = st.get("browser_ui_darkening") ?? "off"
+        let ft_on = fontlab.chromium_conf.darkening_curve(p, eff).is_some()
+        let ui_choice = eff.get("browser_ui_darkening") ?? "off"
         let ui_on = fontlab.settings.ui_weight_value(ui_choice).is_some()
         let live = fontlab.chromium_inspect.running_apps(p, ft_on, ui_on, .None, "/proc", .Some(excluded))
         if !live.is_empty() {
@@ -570,11 +628,11 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
         }
     }
     for pkg in fontlab.packages.all() {
-        let installed = fontlab.packages.manifest(p, pkg.id).is_some()
+        let installed = ctx.manifests.contains(pkg.id)
         let status_text = if installed { "installed" } else { "not installed" }
         doctor_line(installed || pkg.optional, "font package ${pkg.id}: $status_text")
     }
-    doctor_line(!fontlab.desktop.environment_pending(p, st), "/etc/environment matches the state")
+    doctor_line(!fontlab.desktop.environment_pending(p, eff), "/etc/environment matches the state")
 }
 
 priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.state.StateError, UsageError } {
@@ -586,10 +644,18 @@ priv fn cmd_preview(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.E
             if i + 1 >= args.len() {
                 fail UsageError { message: "argument --compare: expected one argument" }
             }
-            compare = .Some(args[i + 1].clone())
+            let val = args[i + 1].clone()
+            if val.is_empty() || val.starts_with("-") {
+                fail UsageError { message: "argument --compare: expected one argument" }
+            }
+            compare = .Some(val)
             i += 2
         } else if a.starts_with("--compare=") {
-            compare = .Some(a[10..a.len()].clone())
+            let val = a[10..a.len()].clone()
+            if val.is_empty() || val.starts_with("-") {
+                fail UsageError { message: "argument --compare: expected one argument" }
+            }
+            compare = .Some(val)
             i += 1
         } else {
             fail UsageError { message: "unrecognized arguments: $a" }
@@ -698,6 +764,10 @@ priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs {
     }
 }
 
+priv fn roots_valid(p: fontlab.paths.Paths) -> bool {
+    !p.home.is_empty() && !p.config_root.is_empty() && !p.data_root.is_empty() && !p.cache_root.is_empty()
+}
+
 pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
     let start: u64 = 0
     if args.len() > 1 && looks_like_program(args[0]) {
@@ -705,13 +775,13 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
     }
     let cli = args.slice(start, args.len())
     if cli.is_empty() {
-        if p.home.is_empty() && p.config_root.is_empty() {
+        if !roots_valid(p) {
             errln("fontlab: could not determine home directory (set HOME)")
             return 1
         }
         return fontlab.tui.run(p)
     }
-    if cli[0] == "help" || cli[0] == "-h" || cli[0] == "--help" || wants_help(cli) {
+    if cli[0] == "help" || cli[0] == "-h" || cli[0] == "--help" || (is_known_command(cli[0]) && wants_help(cli)) {
         print_usage()
         return 0
     }
@@ -719,7 +789,7 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
         println("fontlab ${fontlab.version.VERSION}")
         return 0
     }
-    if p.home.is_empty() && p.config_root.is_empty() {
+    if !roots_valid(p) {
         errln("fontlab: could not determine home directory (set HOME)")
         return 1
     }
@@ -745,8 +815,12 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
             errln("fontlab: $message")
             1
         }
-        std.sys.IoError { kind, .. } => {
-            errln("fontlab: ${kind.message()}")
+        std.sys.IoError { kind, path } => {
+            if path.is_empty() {
+                errln("fontlab: ${kind.message()}")
+            } else {
+                errln("fontlab: $path: ${kind.message()}")
+            }
             1
         }
     }

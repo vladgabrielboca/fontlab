@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -61,54 +62,98 @@ typedef int (*probe_fn_t)(const char *);
 static pthread_mutex_t probe_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *cached_dl = NULL;
 static probe_fn_t cached_fn = NULL;
+static uint64_t cached_dev = 0;
 static uint64_t cached_ino = 0;
 static int64_t cached_mtime_ns = 0;
+static char cached_path[PATH_MAX];
+static int cached_inflight = 0;
 
-int32_t fontlab_probe_shim(const char *so_path, const char *elf_path) {
+static int acquire_probe_fn(const char *so_path, probe_fn_t *fn_out) {
     struct stat st;
-    if (stat(so_path, &st) != 0) return -100;
-    int64_t mns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-    probe_fn_t fn = NULL;
     pthread_mutex_lock(&probe_lock);
-    if (!cached_dl || cached_ino != (uint64_t)st.st_ino || cached_mtime_ns != mns) {
-        if (cached_dl) {
+    if (stat(so_path, &st) != 0) {
+        pthread_mutex_unlock(&probe_lock);
+        return -100;
+    }
+    int64_t mns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    int same = cached_dl &&
+               cached_dev == (uint64_t)st.st_dev &&
+               cached_ino == (uint64_t)st.st_ino &&
+               cached_mtime_ns == mns &&
+               strcmp(cached_path, so_path) == 0;
+    if (!same) {
+        if (cached_dl && cached_inflight == 0) {
             dlclose(cached_dl);
             cached_dl = NULL;
             cached_fn = NULL;
+            cached_path[0] = '\0';
         }
         void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
         if (!h) {
             pthread_mutex_unlock(&probe_lock);
             return -100;
         }
-        probe_fn_t sym = (probe_fn_t)dlsym(h, "fontlab_probe_elf");
-        if (!sym) {
+        void *raw_sym = dlsym(h, "fontlab_probe_elf");
+        if (!raw_sym) {
             dlclose(h);
             pthread_mutex_unlock(&probe_lock);
             return -101;
         }
+        probe_fn_t sym = NULL;
+        memcpy(&sym, &raw_sym, sizeof(sym));
         cached_dl = h;
         cached_fn = sym;
+        cached_dev = (uint64_t)st.st_dev;
         cached_ino = (uint64_t)st.st_ino;
         cached_mtime_ns = mns;
+        snprintf(cached_path, sizeof(cached_path), "%s", so_path);
     }
-    fn = cached_fn;
+    cached_inflight++;
+    *fn_out = cached_fn;
     pthread_mutex_unlock(&probe_lock);
-    return (int32_t)fn(elf_path);
+    return 0;
 }
 
-/* Probe multiple ELF binaries in parallel using pthreads (one newline-separated list).
+static void release_probe_fn(void) {
+    pthread_mutex_lock(&probe_lock);
+    if (cached_inflight > 0) cached_inflight--;
+    pthread_mutex_unlock(&probe_lock);
+}
+
+int32_t fontlab_probe_shim(const char *so_path, const char *elf_path) {
+    probe_fn_t fn = NULL;
+    int rc = acquire_probe_fn(so_path, &fn);
+    if (rc != 0) return (int32_t)rc;
+    int32_t res = (int32_t)fn(elf_path);
+    release_probe_fn();
+    return res;
+}
+
+/* Probe multiple ELF binaries in parallel using a bounded worker pool (up to 4 threads).
  * Writes each result (int32_t) into out[0..count-1].
  */
 struct batch_item {
-    probe_fn_t fn;
     const char *path;
     int32_t result;
 };
 
+struct batch_pool {
+    probe_fn_t fn;
+    struct batch_item *items;
+    int32_t n;
+    int32_t next;
+    pthread_mutex_t mu;
+};
+
 static void *batch_worker(void *arg) {
-    struct batch_item *it = (struct batch_item *)arg;
-    it->result = (int32_t)it->fn(it->path);
+    struct batch_pool *pool = (struct batch_pool *)arg;
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        int32_t idx = pool->next++;
+        pthread_mutex_unlock(&pool->mu);
+        if (idx >= pool->n) break;
+        pool->items[idx].result = (int32_t)pool->fn(pool->items[idx].path);
+    }
     return NULL;
 }
 
@@ -119,51 +164,26 @@ int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int3
     int warm_set = 0;
     char *copy = NULL;
     struct batch_item *items = NULL;
-    pthread_t *threads = NULL;
-    int *started = NULL;
 
-    struct stat st;
-    if (stat(so_path, &st) != 0) {
-        for (int32_t i = 0; i < max_n; i++) out[i] = -100;
+    probe_fn_t fn = NULL;
+    int rc = acquire_probe_fn(so_path, &fn);
+    if (rc != 0) {
+        for (int32_t i = 0; i < max_n; i++) out[i] = (int32_t)rc;
         return max_n;
     }
-    int64_t mns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-    probe_fn_t fn = NULL;
-    pthread_mutex_lock(&probe_lock);
-    if (!cached_dl || cached_ino != (uint64_t)st.st_ino || cached_mtime_ns != mns) {
-        if (cached_dl) { dlclose(cached_dl); cached_dl = NULL; cached_fn = NULL; }
-        void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) {
-            pthread_mutex_unlock(&probe_lock);
-            for (int32_t i = 0; i < max_n; i++) out[i] = -100;
-            return max_n;
-        }
-        probe_fn_t sym = (probe_fn_t)dlsym(h, "fontlab_probe_elf");
-        if (!sym) {
-            dlclose(h);
-            pthread_mutex_unlock(&probe_lock);
-            for (int32_t i = 0; i < max_n; i++) out[i] = -101;
-            return max_n;
-        }
-        cached_dl = h;
-        cached_fn = sym;
-        cached_ino = (uint64_t)st.st_ino;
-        cached_mtime_ns = mns;
-    }
-    fn = cached_fn;
-    pthread_mutex_unlock(&probe_lock);
 
     copy = strdup(paths_nl);
     items = calloc((size_t)max_n, sizeof *items);
-    threads = calloc((size_t)max_n, sizeof *threads);
-    started = calloc((size_t)max_n, sizeof *started);
-    if (!copy || !items || !threads || !started) {
+    if (!copy || !items) {
         goto done;
     }
 
     if (warm) {
         const char *prev_warm = getenv("FONTLAB_WARM_CACHE");
-        if (prev_warm) saved_warm = strdup(prev_warm);
+        if (prev_warm) {
+            saved_warm = strdup(prev_warm);
+            if (!saved_warm) goto done;
+        }
         setenv("FONTLAB_WARM_CACHE", "1", 1);
         warm_set = 1;
     }
@@ -173,29 +193,45 @@ int32_t fontlab_probe_shim_batch(const char *so_path, const char *paths_nl, int3
     while (*p && n < max_n) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = '\0';
-        items[n].fn = fn;
         items[n].path = p;
         items[n].result = -1;
         n++;
         if (!nl) break;
         p = nl + 1;
     }
-    for (int32_t i = 0; i < n; i++) {
-        if (n > 1 && pthread_create(&threads[i], NULL, batch_worker, &items[i]) == 0) {
-            started[i] = 1;
-        } else {
-            items[i].result = (int32_t)fn(items[i].path);
+    if (n <= 1) {
+        if (n == 1) items[0].result = (int32_t)fn(items[0].path);
+    } else {
+        int nworkers = n < 4 ? (int)n : 4;
+        struct batch_pool pool = {
+            .fn = fn,
+            .items = items,
+            .n = n,
+            .next = 0,
+            .mu = PTHREAD_MUTEX_INITIALIZER,
+        };
+        pthread_t threads[4];
+        int started[4] = {0};
+        for (int i = 0; i < nworkers; i++) {
+            if (pthread_create(&threads[i], NULL, batch_worker, &pool) == 0) {
+                started[i] = 1;
+            }
         }
+        /* Also drain any remaining work if thread creation failed. */
+        int any_started = 0;
+        for (int i = 0; i < nworkers; i++) any_started |= started[i];
+        if (!any_started) batch_worker(&pool);
+        for (int i = 0; i < nworkers; i++) {
+            if (started[i]) pthread_join(threads[i], NULL);
+        }
+        pthread_mutex_destroy(&pool.mu);
     }
     for (int32_t i = 0; i < n; i++) {
-        if (started[i]) pthread_join(threads[i], NULL);
         out[i] = items[i].result;
     }
     ret = n;
 
 done:
-    free(started);
-    free(threads);
     free(items);
     free(copy);
     if (warm_set) {
@@ -203,6 +239,7 @@ done:
         else unsetenv("FONTLAB_WARM_CACHE");
     }
     free(saved_warm);
+    release_probe_fn();
     return ret;
 }
 
@@ -237,7 +274,7 @@ static void term_restore_async_safe(void) {
     if (raw_active) {
         raw_active = 0;
         (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
-        static const char seq[] = "\x1b[?25h\x1b[?1049l";
+        static const char seq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
         ssize_t r = write(STDOUT_FILENO, seq, sizeof(seq) - 1);
         (void)r;
     }
@@ -284,14 +321,13 @@ int32_t fontlab_term_enter_raw(void) {
     if (!isatty(STDIN_FILENO)) return -1;
     if (tcgetattr(STDIN_FILENO, &orig_termios) != 0) return -1;
     raw_termios = orig_termios;
-    raw_termios.c_iflag &= ~(uint32_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw_termios.c_iflag &= ~(uint32_t)(BRKINT | ICRNL | INLCR | IGNCR | INPCK | ISTRIP | IXON | IXOFF | PARMRK);
     raw_termios.c_oflag &= ~(uint32_t)(OPOST);
+    raw_termios.c_cflag &= ~(uint32_t)(CSIZE | PARENB);
     raw_termios.c_cflag |= (uint32_t)(CS8);
-    raw_termios.c_lflag &= ~(uint32_t)(ECHO | ICANON | IEXTEN | ISIG);
-    raw_termios.c_cc[VMIN] = 0;
+    raw_termios.c_lflag &= ~(uint32_t)(ECHO | ECHONL | ICANON | IEXTEN | ISIG);
+    raw_termios.c_cc[VMIN] = 1;
     raw_termios.c_cc[VTIME] = 0;
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios) != 0) return -1;
-    raw_active = 1;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_winch;
@@ -306,10 +342,27 @@ int32_t fontlab_term_enter_raw(void) {
     sa.sa_handler = handle_cont;
     sigaction(SIGCONT, &sa, &old_sa_cont);
     sigs_installed = 1;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios) != 0) {
+        sigs_installed = 0;
+        sigaction(SIGWINCH, &old_sa_winch, NULL);
+        sigaction(SIGINT, &old_sa_int, NULL);
+        sigaction(SIGTERM, &old_sa_term, NULL);
+        sigaction(SIGHUP, &old_sa_hup, NULL);
+        sigaction(SIGQUIT, &old_sa_quit, NULL);
+        sigaction(SIGTSTP, &old_sa_tstp, NULL);
+        sigaction(SIGCONT, &old_sa_cont, NULL);
+        return -1;
+    }
+    raw_active = 1;
     return 0;
 }
 
 int32_t fontlab_term_leave_raw(void) {
+    int rc = 0;
+    if (raw_active) {
+        raw_active = 0;
+        rc = tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios) == 0 ? 0 : -1;
+    }
     if (sigs_installed) {
         sigs_installed = 0;
         sigaction(SIGWINCH, &old_sa_winch, NULL);
@@ -320,9 +373,7 @@ int32_t fontlab_term_leave_raw(void) {
         sigaction(SIGTSTP, &old_sa_tstp, NULL);
         sigaction(SIGCONT, &old_sa_cont, NULL);
     }
-    if (!raw_active) return 0;
-    raw_active = 0;
-    return tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios) == 0 ? 0 : -1;
+    return rc;
 }
 
 int32_t fontlab_term_size(int32_t *rows, int32_t *cols) {
@@ -353,7 +404,14 @@ int32_t fontlab_term_size(int32_t *rows, int32_t *cols) {
  *   1009 : PageUp
  *   1010 : PageDown
  */
+static int pushback_byte = -1;
+
 static int read_byte_timeout(int timeout_ms) {
+    if (pushback_byte >= 0) {
+        int b = pushback_byte;
+        pushback_byte = -1;
+        return b;
+    }
     struct pollfd pfd;
     pfd.fd = STDIN_FILENO;
     pfd.events = POLLIN;
@@ -371,7 +429,7 @@ static int read_byte_timeout(int timeout_ms) {
     unsigned char ch = 0;
     ssize_t n = read(STDIN_FILENO, &ch, 1);
     if (n == 1) return (int)ch;
-    if (n == 0) return -3;
+    if (n == 0) return (pfd.revents & POLLHUP) ? -3 : -1;
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return -1;
     return -3;
 }
@@ -441,6 +499,7 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
         if (b2 == 'F') return 1008;
         return -1;
     }
+    pushback_byte = b1;
     return 27;
 }
 
@@ -457,7 +516,11 @@ int32_t fontlab_pid_maps_shim(const char *maps_path) {
     int32_t flags = 0;
     for (;;) {
         ssize_t n = read(fd, buf + carry, sizeof(buf) - 1 - carry);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         size_t total = carry + (size_t)n;
         buf[total] = '\0';
         char *line = buf;
@@ -476,8 +539,6 @@ int32_t fontlab_pid_maps_shim(const char *maps_path) {
             }
             if (hit && memmem(line, len, "(deleted)", 9) != NULL) {
                 flags |= 4;
-                close(fd);
-                return flags;
             }
             line = nl + 1;
         }
@@ -752,7 +813,10 @@ static void disc_walk(const char *dir, int depth, int max_depth, int profile_roo
             if (disc_lib_matches(nm)) {
                 struct stat st;
                 if (fstatat(df, nm, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
-                    if (nlibs < 16) libs[nlibs++] = strdup(nm);
+                    if (nlibs < 16) {
+                        char *dup = strdup(nm);
+                        if (dup) libs[nlibs++] = dup;
+                    }
                 }
             } else if (nlibs == 0 && strcmp(nm, "chromedriver") != 0 &&
                        !disc_is_helper_exe(nm) && !disc_is_shared_lib(nm)) {
@@ -760,7 +824,10 @@ static void disc_walk(const char *dir, int depth, int max_depth, int profile_roo
                 if (fstatat(df, nm, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
                     S_ISREG(st.st_mode) && st.st_size >= 20LL * 1024 * 1024 &&
                     disc_elf_head_ok(df, nm)) {
-                    if (nbins < 16) bins[nbins++] = strdup(nm);
+                    if (nbins < 16) {
+                        char *dup = strdup(nm);
+                        if (dup) bins[nbins++] = dup;
+                    }
                 }
             }
         }
@@ -768,6 +835,18 @@ static void disc_walk(const char *dir, int depth, int max_depth, int profile_roo
 
         const char *slash = strrchr(dir, '/');
         const char *dir_base = slash ? slash + 1 : dir;
+        char parent_label[PATH_MAX];
+        if (strcmp(dir_base, "cef") == 0 && slash && slash > dir) {
+            const char *p = slash - 1;
+            while (p > dir && *p != '/') p--;
+            const char *pstart = (*p == '/') ? p + 1 : p;
+            size_t plen = (size_t)(slash - pstart);
+            if (plen > 0 && plen < sizeof(parent_label)) {
+                memcpy(parent_label, pstart, plen);
+                parent_label[plen] = '\0';
+                dir_base = parent_label;
+            }
+        }
         char **chosen = nlibs > 0 ? libs : bins;
         int nchosen = nlibs > 0 ? nlibs : nbins;
         for (int i = 0; i < nchosen; i++) {
@@ -886,11 +965,26 @@ int32_t fontlab_bg_spawn3(const char *prog, const char *a1, const char *a2) {
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addclose(&fa, pfd[0]);
-    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    int fa_err = 0;
+    if (pfd[1] != STDOUT_FILENO) {
+        fa_err |= posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+        fa_err |= posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    }
+    fa_err |= posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (pfd[0] != STDOUT_FILENO && pfd[0] != STDERR_FILENO) {
+        fa_err |= posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    }
+    if (fa_err != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
     char *argv[4];
     argv[0] = (char *)prog;
     argv[1] = (a1 && *a1) ? (char *)a1 : NULL;
@@ -910,31 +1004,79 @@ int32_t fontlab_bg_spawn3(const char *prog, const char *a1, const char *a2) {
     return slot;
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
 int32_t fontlab_bg_collect(int32_t slot, char *out_buf, int32_t out_cap) {
     if (slot < 0 || slot >= 4 || !bg_slots[slot].active) return -1;
     int fd = bg_slots[slot].fd;
     pid_t pid = bg_slots[slot].pid;
     bg_slots[slot].active = 0;
+
+    int64_t deadline = monotonic_ms() + 5000LL;
+    int timed_out = 0;
     size_t total = 0;
-    if (out_buf && out_cap > 0) {
-        while (total + 1 < (size_t)out_cap) {
+    char drain[1024];
+
+    for (;;) {
+        int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            timed_out = 1;
+            break;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            timed_out = 1;
+            break;
+        }
+        if (out_buf && out_cap > 0 && total + 1 < (size_t)out_cap) {
             ssize_t n = read(fd, out_buf + total, (size_t)out_cap - 1 - total);
             if (n < 0) { if (errno == EINTR) continue; break; }
             if (n == 0) break;
             total += (size_t)n;
+        } else {
+            ssize_t n = read(fd, drain, sizeof(drain));
+            if (n < 0) { if (errno == EINTR) continue; break; }
+            if (n == 0) break;
         }
-        out_buf[total] = '\0';
     }
-    /* Drain any excess stdout so child never blocks on SIGPIPE/write. */
-    char drain[1024];
-    for (;;) {
-        ssize_t n = read(fd, drain, sizeof(drain));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-    }
+    if (out_buf && out_cap > 0) out_buf[total] = '\0';
     close(fd);
+
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
+    pid_t w = -1;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+        return -1;
+    }
+    /* Wait for child exit within the same deadline. */
+    for (;;) {
+        w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (monotonic_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+            return -1;
+        }
+        struct timespec ts = { 0, 5000000L }; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (w != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
     return (int32_t)total;
 }

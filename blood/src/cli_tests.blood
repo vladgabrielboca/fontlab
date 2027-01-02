@@ -275,3 +275,41 @@ test "cli exclude and clean-cache" {
         assert cache_out.ends_with(" cached builds\n")
     }
 }
+
+test "cli pre-merge audit regressions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cli-reg-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // Unknown command with --help exits 2 instead of printing global help.
+        assert fontlab.cli.run(p, ["bogus", "--help"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        // get validates all keys before printing any value.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert fontlab.cli.run(p, ["get", "gamma", "nope"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        // preset list / exclude list reject extra positional args.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert fontlab.cli.run(p, ["preset", "list", "extra"]) == 2
+        assert fontlab.cli.run(p, ["exclude", "list", "extra"]) == 2
+
+        // preview --compare rejects empty or flag-like values as usage errors.
+        assert fontlab.cli.run(p, ["preview", "--compare", "--bogus"]) == 2
+        assert fontlab.cli.run(p, ["preview", "--compare="]) == 2
+
+        // exclude add validates every entry atomically before saving.
+        assert fontlab.cli.run(p, ["exclude", "add", "good", "bad/relative"]) == 1
+        assert fontlab.chromium_inspect.load_excluded(p).is_empty()
+
+        // fonts remove on uninstalled package reports not installed.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert fontlab.cli.run(p, ["fonts", "remove", "inter"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("is not installed")
+    }
+}

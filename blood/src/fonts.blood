@@ -110,6 +110,8 @@ priv fn plan_key(family_id: str, weight: str, faces: Vec<fontlab.packages.Weight
         one.push_str("[")
         one.push_str(json_quote(f.base))
         one.push_str(", ")
+        one.push_str(json_quote(f.variable))
+        one.push_str(", ")
         one.push_str(json_quote(f.method))
         one.push_str(", ")
         one.push_str(axes_array(f.axes))
@@ -234,8 +236,6 @@ pub fn plan(p: fontlab.paths.Paths, st: Map<str, str>) -> Vec<FontSet> needs { s
 }
 
 priv struct PendingFace {
-    family_id: str,
-    family_name: str,
     inst: str,
     tmp: str,
     name: str,
@@ -299,10 +299,11 @@ priv fn run_build_job(job: BuildJob) -> BuildOut {
     }
 }
 
-pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.tasks.Tasks } fails { FontError } {
+pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { FontError } {
     let final: Map<str, Vec<str>> = Map.new()
     let pending: Vec<PendingFace> = []
     let building: Vec<str> = []
+    let pid = std.sys.Process.pid()
     for fs in sets {
         if !fs.has_builds() {
             let files: Vec<str> = []
@@ -326,10 +327,8 @@ pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) ->
                 continue
             }
             pending.push(PendingFace {
-                family_id: fs.family.id.clone(),
-                family_name: fs.family.name.clone(),
                 inst: inst.clone(),
-                tmp: "${inst}.tmp",
+                tmp: "${inst}.tmp.$pid",
                 name: name.clone(),
                 method: f.method.clone(),
                 axes: f.axes.clone(),
@@ -468,14 +467,19 @@ priv fn matches_installed(p: fontlab.paths.Paths, fs: FontSet) -> bool needs { s
     }
     let names = expected.items_view()
     for name in names {
-        if !fontlab.fsutil.file_exists(std.path.join(d, name)) {
+        let full = std.path.join(d, name)
+        if !fontlab.fsutil.is_file(full) {
+            return false
+        }
+        let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return false }
+        if st.len == 0 {
             return false
         }
     }
     true
 }
 
-pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.tasks.Tasks } fails { FontError } {
+pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { FontError } {
     let sets = plan(p, st)
     let todo: Vec<FontSet> = []
     for fs in sets {
@@ -534,8 +538,9 @@ pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> 
     for orphan in orphans {
         fontlab.fsutil.remove_tree_ignore(orphan)
     }
+    let pid = std.sys.Process.pid()
     for fs in todo {
-        let stage = std.path.join(root, ".${fs.family.id}.stage")
+        let stage = std.path.join(root, ".${fs.family.id}.stage.$pid")
         fontlab.fsutil.remove_tree_ignore(stage)
         defer fontlab.fsutil.remove_tree_ignore(stage)
         std.sys.Fs.make_dir_all(stage) catch {
@@ -574,7 +579,7 @@ pub fn newer_than(dir: str, old_ns: i64) needs { std.sys.Fs } {
     }
     let sec: i64 = 1_000_000_000
     let old_sec = old_ns / sec
-    if st.modified.ns / sec == old_sec {
+    if st.modified.ns / sec <= old_sec {
         let t = (old_sec + 1) * sec
         std.sys.Fs.set_times(dir, .At { value: std.time.Timestamp { ns: t } }, .At { value: std.time.Timestamp { ns: t } }) catch {
             std.sys.IoError { .. } => ()

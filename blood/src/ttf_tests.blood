@@ -850,10 +850,6 @@ priv fn tt_out_u32(data: [u8], at: u64) -> u32 {
         | data[at + 3].to_u32()
 }
 
-priv fn tt_out_i32(data: [u8], at: u64) -> i32 {
-    tt_out_u32(data, at).to_i32()
-}
-
 @derive(Copy)
 priv struct OutRec {
     tag: u32
@@ -1406,7 +1402,7 @@ test "synthetic graft replaces shared glyphs and remaps composites" {
     assert tt_out_u16(out, head.off + 44) == 1
     let hhea = tt_get(recs, T_HHEA)
     assert tt_out_u16(out, hhea.off + 10) == 600
-    assert tt_out_i16(out, hhea.off + 12) == 0
+    assert tt_out_i16(out, hhea.off + 12) == 7
     assert tt_out_i16(out, hhea.off + 14) == 50
     assert tt_out_i16(out, hhea.off + 16) == 450
     assert tt_out_u16(out, hhea.off + 34) == 7
@@ -1540,6 +1536,17 @@ test "ttf rejects unsupported containers, avar v2, and non-increasing end_pts wi
         fontlab.ttf.TtfError { message } => { err_otto = message; [] }
     }
     assert err_otto.contains("OTTO")
+
+    // Malformed avar v2 must return TtfError cleanly.
+    let vf_avar2 = tt_make_variable_font(true, false, false)
+    let recs_a2 = tt_parse_out(vf_avar2)
+    let avar_rec = tt_get(recs_a2, T_AVAR)
+    vf_avar2.put_u16_be(avar_rec.off, 2u16)
+    let err_a2 = ""
+    let _: Vec<u8> = fontlab.ttf.at_weight(base, vf_avar2, "instance", axes.clone(), 650.0) catch {
+        fontlab.ttf.TtfError { message } => { err_a2 = message; [] }
+    }
+    assert err_a2.contains("avar")
 
     // Malformed non-increasing contour endpoints must return TtfError (not bounds_check panic).
     let vf = tt_make_variable_font(true, false, false)

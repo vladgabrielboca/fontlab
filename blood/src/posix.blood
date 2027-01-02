@@ -134,9 +134,7 @@ pub fn real_pango_path() -> Option<str> needs { Sys } {
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    for i in 0..n.to_u64() {
-        out.push_byte(buf[i])
-    }
+    out.push_bytes(buf[0..n.to_u64()])
     .Some(out.into_str_lossy())
 }
 
@@ -154,9 +152,7 @@ pub fn home_dir() -> Option<str> needs { Sys } {
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    for i in 0..n.to_u64() {
-        out.push_byte(buf[i])
-    }
+    out.push_bytes(buf[0..n.to_u64()])
     .Some(out.into_str_lossy())
 }
 
@@ -171,9 +167,7 @@ pub fn discover_apps_native(roots_spec: str) -> str needs { Sys } {
         return ""
     }
     let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    for i in 0..n.to_u64() {
-        out.push_byte(buf[i])
-    }
+    out.push_bytes(buf[0..n.to_u64()])
     out.into_str_lossy()
 }
 
@@ -197,8 +191,6 @@ pub fn bg_collect(slot: i32) -> Option<str> needs { Sys } {
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    for i in 0..n.to_u64() {
-        out.push_byte(buf[i])
-    }
+    out.push_bytes(buf[0..n.to_u64()])
     .Some(out.into_str_lossy())
 }

@@ -48,35 +48,75 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build and test
+        shell: bash
         run: |
+          set -euo pipefail
+          bash -n install.sh uninstall.sh
           blood --version
           make -C chromium
           make -C blood test
 
       - name: Build portable release binary
+        shell: bash
         env:
           BLOOD_CPU: generic
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          set -euo pipefail
           make -B -C blood
-          ./blood/fontlab --version
+          got="$(./blood/fontlab --version)"
+          echo "$got"
+          if [ "$got" != "fontlab ${VERSION}" ]; then
+            echo "Expected 'fontlab ${VERSION}', got '${got}'" >&2
+            exit 1
+          fi
           file ./blood/fontlab
           ldd ./blood/fontlab
           objdump -T ./blood/fontlab | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
       - name: Package release archive
+        shell: bash
         env:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -euo pipefail
           stage="fontlab-${TAG}-linux-x86_64"
+          rm -rf dist
           mkdir -p "dist/${stage}/blood" "dist/${stage}/chromium"
           cp blood/fontlab "dist/${stage}/blood/fontlab"
           cp chromium/text-shim.c chromium/Makefile "dist/${stage}/chromium/"
           cp install.sh uninstall.sh README.md LICENSE "dist/${stage}/"
           chmod 755 "dist/${stage}/blood/fontlab" "dist/${stage}/install.sh" "dist/${stage}/uninstall.sh"
-          tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${stage}.tar.gz" "${stage}"
           (cd dist && sha256sum "${stage}.tar.gz" > SHA256SUMS)
           cat dist/SHA256SUMS
+
+      - name: Smoke test release archive
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="fontlab-${TAG}-linux-x86_64"
+          tmp_home="$(mktemp -d)"
+          tmp_extract="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home" "$tmp_extract"' EXIT
+          tar -xzf "dist/${stage}.tar.gz" -C "$tmp_extract"
+          env -u LD_PRELOAD -u DBUS_SESSION_BUS_ADDRESS \
+            HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            XDG_CACHE_HOME="$tmp_home/.cache" \
+            GSETTINGS_BACKEND=keyfile \
+            PATH="$tmp_home/.local/bin:/usr/bin:/bin" \
+            bash -c '
+              set -euo pipefail
+              cd "$1"
+              ./install.sh
+              "$HOME/.local/bin/fontlab" status >/dev/null
+              "$HOME/.local/bin/fontlab" apply | grep -q "already applied"
+              ./uninstall.sh --purge
+            ' _ "$tmp_extract/${stage}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
