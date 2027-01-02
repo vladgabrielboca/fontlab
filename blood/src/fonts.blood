@@ -1,0 +1,602 @@
+namespace fontlab.fonts
+
+pub struct FontError {
+    pub message: str
+}
+
+pub struct FontSet {
+    pub family: fontlab.packages.PackageInfo
+    pub key: str
+    pub sources: Vec<str>
+    pub replaces: Vec<str>
+    pub weight: str
+    pub faces: Vec<fontlab.packages.WeightFace>
+}
+
+pub const KEEP_BUILDS: u64 = 32
+pub const BUILDER_VERSION: u64 = 10
+pub const MARKER: str = ".fontlab-key"
+
+pub fn FontSet.is_empty(fs: FontSet) -> bool { fs.sources.is_empty() && fs.faces.is_empty() }
+pub fn FontSet.rejects(fs: FontSet) -> Vec<str> { if fs.is_empty() { [] } else { fs.replaces.clone() } }
+pub fn FontSet.has_builds(fs: FontSet) -> bool { !fs.faces.is_empty() }
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit((b >> 4) & 15u8))
+            out.push_byte(hex_digit(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn json_f64(v: f64) -> str {
+    let s = std.text.show(v)
+    if s.contains(".") || s.contains("e") || s.contains("E") || s.contains("n") || s.contains("N") {
+        s
+    } else {
+        "${s}.0"
+    }
+}
+
+priv fn axes_array(axes: Vec<fontlab.packages.AxisPin>) -> str {
+    let pairs: Vec<str> = []
+    for a in axes {
+        let one = std.bytes.Bytes.new()
+        one.push_str("[")
+        one.push_str(json_quote(a.tag))
+        one.push_str(", ")
+        one.push_str(json_f64(a.value))
+        one.push_str("]")
+        pairs.push(one.into_str_lossy())
+    }
+    pairs.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(pairs[i])
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn axes_object(axes: Vec<fontlab.packages.AxisPin>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let first = true
+    for a in axes {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str(json_quote(a.tag))
+        out.push_str(": ")
+        out.push_str(json_f64(a.value))
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+priv fn key_hash(text: str) -> str {
+    let hex = fontlab.fsutil.sha256_hex(std.bytes.of_str(text))
+    hex[0..12].clone()
+}
+
+priv fn plan_key(family_id: str, weight: str, faces: Vec<fontlab.packages.WeightFace>, inputs: Vec<str>) -> str needs { std.sys.Fs } {
+    let specs: Vec<str> = []
+    for f in faces {
+        let one = std.bytes.Bytes.new()
+        one.push_str("[")
+        one.push_str(json_quote(f.base))
+        one.push_str(", ")
+        one.push_str(json_quote(f.variable))
+        one.push_str(", ")
+        one.push_str(json_quote(f.method))
+        one.push_str(", ")
+        one.push_str(axes_array(f.axes))
+        one.push_str("]")
+        specs.push(one.into_str_lossy())
+    }
+    specs.sort()
+    let input_pairs: Vec<str> = []
+    for path in inputs {
+        let one = std.bytes.Bytes.new()
+        one.push_str("[")
+        one.push_str(json_quote(path))
+        one.push_str(", ")
+        one.push_str(json_quote(fontlab.packages.fingerprint(path)))
+        one.push_str("]")
+        input_pairs.push(one.into_str_lossy())
+    }
+    input_pairs.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_u64(BUILDER_VERSION)
+    out.push_str(", ")
+    out.push_str(json_quote(family_id))
+    out.push_str(", ")
+    out.push_str(json_quote(weight))
+    out.push_str(", [")
+    for i in 0..specs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(specs[i])
+    }
+    out.push_str("], [")
+    for i in 0..input_pairs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(input_pairs[i])
+    }
+    out.push_str("]")
+    key_hash(out.into_str_lossy())
+}
+
+priv fn instance_key(family_id: str, f: fontlab.packages.WeightFace, weight: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_u64(BUILDER_VERSION)
+    out.push_str(", ")
+    out.push_str(json_quote(family_id))
+    out.push_str(", ")
+    out.push_str(json_quote(f.method))
+    out.push_str(", ")
+    out.push_str(axes_object(f.axes))
+    out.push_str(", ")
+    out.push_str(json_quote(weight))
+    out.push_str(", ")
+    out.push_str(json_quote(f.base))
+    out.push_str(", ")
+    out.push_str(json_quote(fontlab.packages.fingerprint(f.base)))
+    out.push_str(", ")
+    out.push_str(json_quote(f.variable))
+    out.push_str(", ")
+    out.push_str(json_quote(fontlab.packages.fingerprint(f.variable)))
+    out.push_str("]")
+    key_hash(out.into_str_lossy())
+}
+
+pub fn instance_dir(p: fontlab.paths.Paths, family_id: str, f: fontlab.packages.WeightFace, weight: str) -> str needs { std.sys.Fs } {
+    std.path.join(p.builds_dir(), "${family_id}-i-${instance_key(family_id, f, weight)}")
+}
+
+pub fn plan(p: fontlab.paths.Paths, st: Map<str, str>) -> Vec<FontSet> needs { std.sys.Fs } {
+    let out: Vec<FontSet> = []
+    for family in fontlab.packages.all() {
+        if !fontlab.packages.is_installed(p, family.id) {
+            out.push(FontSet {
+                family: family.clone(),
+                key: "",
+                sources: [],
+                replaces: [],
+                weight: "400",
+                faces: [],
+            })
+            continue
+        }
+        let weight: str = if family.weight_key is .Some(wk) {
+            st.get(wk) ?? "400"
+        } else {
+            "400"
+        }
+        let faces: Vec<fontlab.packages.WeightFace> = if weight != "400" {
+            fontlab.packages.weight_faces(p, family.id)
+        } else {
+            []
+        }
+        let final_weight = if faces.is_empty() { "400" } else { weight.clone() }
+        let rebuilt = std.Set.new<str>()
+        for f in faces {
+            rebuilt.insert(f.base.clone())
+        }
+        let sources: Vec<str> = []
+        for bf in fontlab.packages.base_files(p, family.id) {
+            if !rebuilt.contains(bf) {
+                sources.push(bf.clone())
+            }
+        }
+        let inputs: Vec<str> = []
+        for s in sources {
+            inputs.push(s.clone())
+        }
+        for f in faces {
+            inputs.push(f.base.clone())
+            inputs.push(f.variable.clone())
+        }
+        let key = plan_key(family.id, final_weight, faces, inputs)
+        out.push(FontSet {
+            family: family.clone(),
+            key,
+            sources,
+            replaces: fontlab.packages.replaces(p, family.id),
+            weight: final_weight,
+            faces,
+        })
+    }
+    out
+}
+
+priv struct PendingFace {
+    inst: str,
+    tmp: str,
+    name: str,
+    method: str,
+    axes: Vec<fontlab.packages.AxisPin>,
+    weight: str,
+    base: str,
+    variable: str,
+}
+
+priv fn is_cache_hit(inst: str, out: str) -> bool needs { std.sys.Fs } {
+    if !fontlab.fsutil.file_exists(std.path.join(inst, MARKER)) {
+        return false
+    }
+    if !fontlab.fsutil.is_file(out) {
+        return false
+    }
+    let st = std.sys.Fs.stat(out) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.len > 0
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { FontError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail FontError { message: "could not read $path" }
+    }
+}
+
+priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { FontError } {
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { .. } => fail FontError { message: "could not write $path" }
+    }
+}
+
+priv struct BuildJob {
+    inst: str,
+    tmp: str,
+    name: str,
+    method: str,
+    coords: Vec<fontlab.ttf.AxisCoord>,
+    wght: f64,
+    base_bytes: Vec<u8>,
+    var_bytes: Vec<u8>,
+}
+
+priv struct BuildOut {
+    inst: str,
+    tmp: str,
+    name: str,
+    data: Option<Vec<u8>>,
+    err: str,
+}
+
+priv fn run_build_job(job: BuildJob) -> BuildOut {
+    try {
+        let built = fontlab.ttf.at_weight(job.base_bytes, job.var_bytes, job.method, job.coords, job.wght)?
+        BuildOut { inst: job.inst.clone(), tmp: job.tmp.clone(), name: job.name.clone(), data: .Some(built), err: "" }
+    } catch {
+        fontlab.ttf.TtfError { message } => BuildOut { inst: job.inst.clone(), tmp: job.tmp.clone(), name: job.name.clone(), data: .None, err: message }
+    }
+}
+
+pub fn realize(p: fontlab.paths.Paths, sets: Vec<FontSet>, on_progress: (str) -> ()) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { FontError } {
+    let final: Map<str, Vec<str>> = Map.new()
+    let pending: Vec<PendingFace> = []
+    let building: Vec<str> = []
+    let pid = std.sys.Process.pid()
+    for fs in sets {
+        if !fs.has_builds() {
+            let files: Vec<str> = []
+            for s in fs.sources {
+                files.push(s.clone())
+            }
+            final.insert(fs.family.id.clone(), files)
+            continue
+        }
+        let files: Vec<str> = []
+        let before = pending.len()
+        for f in fs.faces {
+            let inst = instance_dir(p, fs.family.id, f, fs.weight)
+            let name = fontlab.fsutil.basename(f.base).clone()
+            let out = std.path.join(inst, name)
+            files.push(out.clone())
+            if is_cache_hit(inst, out) {
+                std.sys.Fs.set_times(inst, .Now, .Now) catch {
+                    std.sys.IoError { .. } => ()
+                }
+                continue
+            }
+            pending.push(PendingFace {
+                inst: inst.clone(),
+                tmp: "${inst}.tmp.$pid",
+                name: name.clone(),
+                method: f.method.clone(),
+                axes: f.axes.clone(),
+                weight: fs.weight.clone(),
+                base: f.base.clone(),
+                variable: f.variable.clone(),
+            })
+        }
+        for s in fs.sources {
+            files.push(s.clone())
+        }
+        final.insert(fs.family.id.clone(), files)
+        if pending.len() > before {
+            building.push(fs.family.name.clone())
+        }
+    }
+    if !pending.is_empty() {
+        let names = std.text.join(building, ", ")
+        on_progress("building $names")
+        let jobs: Vec<BuildJob> = Vec.with_capacity(pending.len())
+        for pf in pending {
+            let coords: Vec<fontlab.ttf.AxisCoord> = []
+            for a in pf.axes {
+                coords.push(fontlab.ttf.AxisCoord { tag: a.tag.clone(), value: a.value })
+            }
+            let wght = std.num.parse_f64(pf.weight) catch {
+                std.Malformed { .. } => fail FontError { message: "bad weight ${pf.weight}" }
+            }
+            jobs.push(BuildJob {
+                inst: pf.inst.clone(),
+                tmp: pf.tmp.clone(),
+                name: pf.name.clone(),
+                method: pf.method.clone(),
+                coords: coords,
+                wght: wght,
+                base_bytes: read_bytes(pf.base)?,
+                var_bytes: read_bytes(pf.variable)?,
+            })
+        }
+        let results: Vec<BuildOut> = if jobs.len() > 1 {
+            std.tasks.par_map(jobs, |j| run_build_job(j))
+        } else {
+            [run_build_job(jobs[0])]
+        }
+        for res in move results {
+            let .Some(built) = res.data else {
+                fail FontError { message: "could not build ${res.name}: ${res.err}" }
+            }
+            fontlab.fsutil.remove_tree_ignore(res.tmp)
+            std.sys.Fs.make_dir_all(res.tmp) catch {
+                std.sys.IoError { .. } => fail FontError { message: "could not create ${res.tmp}" }
+            }
+            write_bytes(std.path.join(res.tmp, res.name), built)?
+            let key_name = fontlab.fsutil.basename(res.inst)
+            write_bytes(std.path.join(res.tmp, MARKER), std.bytes.of_str("${key_name}\n"))?
+            fontlab.fsutil.remove_tree_ignore(res.inst)
+            std.sys.Fs.rename(res.tmp, res.inst) catch {
+                std.sys.IoError { .. } => fail FontError { message: "could not install ${res.name}" }
+            }
+        }
+        prune_builds(p)
+    }
+    final
+}
+
+priv struct BuildAge {
+    mtime: i64,
+    path: str,
+}
+
+pub fn prune_builds(p: fontlab.paths.Paths) needs { std.sys.Fs } {
+    let bdir = p.builds_dir()
+    if !fontlab.fsutil.is_dir(bdir) {
+        return
+    }
+    let entries = std.sys.Fs.list(bdir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let builds: Vec<BuildAge> = []
+    for e in entries {
+        if !(e.kind is .Dir) {
+            continue
+        }
+        let full = std.path.join(bdir, e.name)
+        if e.name.ends_with(".tmp") {
+            fontlab.fsutil.remove_tree_ignore(full)
+        } else {
+            let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => continue }
+            builds.push(BuildAge { mtime: st.modified.ns, path: full })
+        }
+    }
+    if builds.len() <= KEEP_BUILDS {
+        return
+    }
+    builds.sort_by { a, b =>
+        if a.mtime < b.mtime { .Less } else if a.mtime > b.mtime { .Greater } else { .Equal }
+    }
+    let drop_n = builds.len() - KEEP_BUILDS
+    for i in 0..drop_n {
+        fontlab.fsutil.remove_tree_ignore(builds[i].path)
+    }
+}
+
+priv fn installed_key(p: fontlab.paths.Paths, family_id: str) -> Option<str> needs { std.sys.Fs } {
+    let marker = std.path.join(std.path.join(p.installed_fonts(), family_id), MARKER)
+    if !fontlab.fsutil.file_exists(marker) {
+        return .None
+    }
+    let text = fontlab.fsutil.read_text_lossy(marker) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(text.trim().clone())
+}
+
+priv fn matches_installed(p: fontlab.paths.Paths, fs: FontSet) -> bool needs { std.sys.Fs } {
+    let got = installed_key(p, fs.family.id)
+    if fs.is_empty() {
+        if got.is_some() {
+            return false
+        }
+        return true
+    }
+    let .Some(k) = got else {
+        return false
+    }
+    if k != fs.key {
+        return false
+    }
+    let d = std.path.join(p.installed_fonts(), fs.family.id)
+    let expected = std.Set.new<str>()
+    for s in fs.sources {
+        expected.insert(fontlab.fsutil.basename(s).clone())
+    }
+    for f in fs.faces {
+        expected.insert(fontlab.fsutil.basename(f.base).clone())
+    }
+    let names = expected.items_view()
+    for name in names {
+        let full = std.path.join(d, name)
+        if !fontlab.fsutil.is_file(full) {
+            return false
+        }
+        let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return false }
+        if st.len == 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn install(p: fontlab.paths.Paths, st: Map<str, str>, on_progress: (str) -> ()) -> (bool, Vec<FontSet>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { FontError } {
+    let sets = plan(p, st)
+    let todo: Vec<FontSet> = []
+    for fs in sets {
+        if !matches_installed(p, fs) {
+            todo.push(fs.clone())
+        }
+    }
+    let root = p.installed_fonts()
+    let known = std.Set.new<str>()
+    for fs in sets {
+        known.insert(fs.family.id.clone())
+    }
+    let orphans: Vec<str> = []
+    if fontlab.fsutil.is_dir(root) {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch {
+            std.sys.IoError { .. } => []
+        }
+        for e in entries {
+            if e.kind is .Dir {
+                if (e.name.starts_with(".") && (e.name.ends_with(".stage") || e.name.ends_with(".old")))
+                    || (!e.name.starts_with(".") && !known.contains(e.name))
+                {
+                    orphans.push(std.path.join(root, e.name))
+                }
+            }
+        }
+    }
+    if todo.is_empty() && orphans.is_empty() {
+        return (false, sets)
+    }
+    let to_realize: Vec<FontSet> = []
+    for fs in todo {
+        if !fs.is_empty() {
+            to_realize.push(fs.clone())
+        }
+    }
+    let files = realize(p, to_realize, on_progress)?
+    std.sys.Fs.make_dir_all(root) catch {
+        std.sys.IoError { .. } => fail FontError { message: "could not create $root" }
+    }
+    let dirs: Vec<str> = [root.clone()]
+    for fs in todo {
+        dirs.push(std.path.join(root, fs.family.id))
+    }
+    let before_paths: Vec<str> = []
+    let before_ns: Vec<i64> = []
+    for d in dirs {
+        if fontlab.fsutil.is_dir(d) {
+            let dst = std.sys.Fs.stat(d) catch {
+                std.sys.IoError { .. } => continue
+            }
+            before_paths.push(d.clone())
+            before_ns.push(dst.modified.ns)
+        }
+    }
+    for orphan in orphans {
+        fontlab.fsutil.remove_tree_ignore(orphan)
+    }
+    let pid = std.sys.Process.pid()
+    for fs in todo {
+        let stage = std.path.join(root, ".${fs.family.id}.stage.$pid")
+        fontlab.fsutil.remove_tree_ignore(stage)
+        defer fontlab.fsutil.remove_tree_ignore(stage)
+        std.sys.Fs.make_dir_all(stage) catch {
+            std.sys.IoError { .. } => fail FontError { message: "could not create $stage" }
+        }
+        if !fs.is_empty() {
+            let flist: Vec<str> = files.get(fs.family.id) catch {
+                NotFound => []
+            }
+            for f in flist {
+                let target = std.path.join(stage, fontlab.fsutil.basename(f).clone())
+                fontlab.fsutil.link_or_copy(f, target) catch {
+                    std.sys.IoError { .. } => fail FontError { message: "could not link $f" }
+                }
+            }
+            let marker = std.path.join(stage, MARKER)
+            let marker_text = "${fs.key}\n"
+            std.sys.Fs.write(marker, std.bytes.of_str(marker_text)) catch {
+                std.sys.IoError { .. } => fail FontError { message: "could not write marker for ${fs.family.id}" }
+            }
+        }
+        let target_dir = std.path.join(root, fs.family.id)
+        fontlab.fsutil.replace_dir(stage, target_dir) catch {
+            std.sys.IoError { .. } => fail FontError { message: "could not install ${fs.family.id}" }
+        }
+    }
+    for i in 0..before_paths.len() {
+        newer_than(before_paths[i], before_ns[i])
+    }
+    (true, sets)
+}
+
+pub fn newer_than(dir: str, old_ns: i64) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let sec: i64 = 1_000_000_000
+    let old_sec = old_ns / sec
+    if st.modified.ns / sec <= old_sec {
+        let t = (old_sec + 1) * sec
+        std.sys.Fs.set_times(dir, .At { value: std.time.Timestamp { ns: t } }, .At { value: std.time.Timestamp { ns: t } }) catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    ()
+}
+
+pub fn clean_cache(p: fontlab.paths.Paths) -> u64 needs { std.sys.Fs } {
+    let d = p.builds_dir()
+    if !fontlab.fsutil.is_dir(d) {
+        return 0
+    }
+    let entries = std.sys.Fs.list(d) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    let count = entries.len()
+    fontlab.fsutil.remove_tree_ignore(d)
+    count
+}

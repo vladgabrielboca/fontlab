@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve and verify version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"/\1/p' blood/src/version.blood | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "Could not read VERSION from blood/src/version.blood" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ref_tag="${GITHUB_REF#refs/tags/}"
+            if [ "$ref_tag" != "$tag" ]; then
+              echo "Tag ${ref_tag} does not match blood/src/version.blood (${tag})" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc make fontconfig libpango-1.0-0 libfreetype6
+
+      - name: Install Blood compiler
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh uninstall.sh
+          blood --version
+          make -C chromium
+          make -C blood test
+
+      - name: Build portable release binary
+        shell: bash
+        env:
+          BLOOD_CPU: generic
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          make -B -C blood
+          got="$(./blood/fontlab --version)"
+          echo "$got"
+          if [ "$got" != "fontlab ${VERSION}" ]; then
+            echo "Expected 'fontlab ${VERSION}', got '${got}'" >&2
+            exit 1
+          fi
+          file ./blood/fontlab
+          ldd ./blood/fontlab
+          objdump -T ./blood/fontlab | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="fontlab-${TAG}-linux-x86_64"
+          rm -rf dist
+          mkdir -p "dist/${stage}/blood" "dist/${stage}/chromium"
+          cp blood/fontlab "dist/${stage}/blood/fontlab"
+          cp chromium/text-shim.c chromium/Makefile "dist/${stage}/chromium/"
+          cp install.sh uninstall.sh README.md LICENSE "dist/${stage}/"
+          chmod 755 "dist/${stage}/blood/fontlab" "dist/${stage}/install.sh" "dist/${stage}/uninstall.sh"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${stage}.tar.gz" "${stage}"
+          (cd dist && sha256sum "${stage}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Smoke test release archive
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="fontlab-${TAG}-linux-x86_64"
+          tmp_home="$(mktemp -d)"
+          tmp_extract="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home" "$tmp_extract"' EXIT
+          tar -xzf "dist/${stage}.tar.gz" -C "$tmp_extract"
+          env -u LD_PRELOAD -u DBUS_SESSION_BUS_ADDRESS \
+            HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            XDG_CACHE_HOME="$tmp_home/.cache" \
+            GSETTINGS_BACKEND=keyfile \
+            PATH="$tmp_home/.local/bin:/usr/bin:/bin" \
+            bash -c '
+              set -euo pipefail
+              cd "$1"
+              ./install.sh
+              "$HOME/.local/bin/fontlab" status >/dev/null
+              "$HOME/.local/bin/fontlab" apply | grep -q "already applied"
+              ./uninstall.sh --purge
+            ' _ "$tmp_extract/${stage}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fontlab-${{ steps.ver.outputs.tag }}-linux-x86_64
+          path: |
+            dist/fontlab-${{ steps.ver.outputs.tag }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="fontlab-${TAG}-linux-x86_64"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${stage}.tar.gz" dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" "dist/${stage}.tar.gz" dist/SHA256SUMS \
+              --title "fontlab ${TAG}" \
+              --generate-notes
+          fi

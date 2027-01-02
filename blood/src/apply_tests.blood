@@ -1,0 +1,321 @@
+namespace fontlab.apply_tests
+
+priv fn touch_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str("x"))?
+}
+
+test "report summary formats changed steps" {
+    let empty = fontlab.apply.Report { changed: [], notices: [] }
+    assert fontlab.apply.Report.summary(empty) == "already applied"
+    let with_notices = fontlab.apply.Report { changed: [], notices: ["note"] }
+    assert fontlab.apply.Report.summary(with_notices) == "already applied"
+    let changed = fontlab.apply.Report { changed: ["fonts", "chromium"], notices: [] }
+    assert fontlab.apply.Report.summary(changed) == "applied: fonts, chromium"
+}
+
+test "apply runs orchestration in temp home and is idempotent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let st = fontlab.settings.defaults()
+        let steps: Vec<str> = []
+        let first = fontlab.apply.apply(p, st.clone(), false, { msg => steps.push(msg.clone()) })?
+        assert steps.contains("fonts")
+        assert steps.contains("fontconfig")
+        assert steps.contains("chromium")
+        assert steps.contains("gsettings")
+        assert steps.contains("gtk4")
+        assert first.changed.contains("fontconfig")
+        let second = fontlab.apply.apply(p, st.clone(), false, { _msg => () })?
+        assert second.changed.is_empty()
+        assert fontlab.apply.Report.summary(second) == "already applied"
+        fontlab.apply.fc_cache(p)
+    }
+}
+
+test "uninstall removes outputs and purge removes stores" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-uninstall-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let render = p.render_conf()
+        let web = p.web_conf()
+        let fonts_marker = std.path.join(p.installed_fonts(), "inter/Inter-Regular.ttf")
+        let sources_marker = std.path.join(p.sources(), "inter/manifest.json")
+        let cache_marker = std.path.join(p.cache_dir(), "builds/marker")
+        let config_marker = std.path.join(p.config_dir(), "state.toml")
+        touch_file(render.clone())?
+        touch_file(web.clone())?
+        touch_file(fonts_marker.clone())?
+        touch_file(sources_marker.clone())?
+        touch_file(cache_marker.clone())?
+        touch_file(config_marker.clone())?
+
+        let removed = fontlab.apply.uninstall(p, false)
+        assert removed.contains(render.clone())
+        assert removed.contains(web.clone())
+        assert removed.contains(p.installed_fonts())
+        assert !fontlab.fsutil.file_exists(render)
+        assert !fontlab.fsutil.file_exists(web)
+        assert !fontlab.fsutil.file_exists(fonts_marker)
+        assert fontlab.fsutil.file_exists(sources_marker)
+        assert fontlab.fsutil.file_exists(cache_marker)
+        assert fontlab.fsutil.file_exists(config_marker)
+
+        let purged = fontlab.apply.uninstall(p, true)
+        assert purged.contains(p.sources())
+        assert purged.contains(p.cache_dir())
+        assert purged.contains(p.config_dir())
+        assert !fontlab.fsutil.file_exists(sources_marker)
+        assert !fontlab.fsutil.file_exists(cache_marker)
+        assert !fontlab.fsutil.file_exists(config_marker)
+    }
+}
+
+test "preview page renders template, rows, backgrounds and escaping" {
+    let st = fontlab.settings.defaults()
+    let label = "a <b> & \"q\" 'x'"
+    let html = fontlab.preview.page(st, label)
+    assert html.starts_with("<!doctype html>\n<html>")
+    assert html.ends_with("</html>\n")
+    let escaped = "a &lt;b&gt; &amp; &quot;q&quot; &#x27;x&#x27;"
+    assert html.contains("<title>fontlab: ${escaped}</title>")
+    assert html.contains("<header><b>${escaped}</b>   hinting=slight   mono_hinting=slight")
+    assert html.contains("ui_weight=400   mono_weight=400   web_fonts=system")
+    assert html.contains("<section class=\"black\"><h2>black #000</h2>")
+    assert html.contains("<section class=\"dark\"><h2>dark grey #24272e</h2>")
+    assert html.contains("<section class=\"white\"><h2>white #fff</h2>")
+    assert html.contains("<section class=\"grey\"><h2>light grey #f0f0f0</h2>")
+    assert html.contains("<p class=\"s11\" title=\"sans-serif 11px\">The quick brown fox jumps over the lazy dog.")
+    assert html.contains("<p class=\"s14 ui\" title=\"system-ui 14px\">")
+    assert html.contains("<p class=\"glyphs\">abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ &amp;@#%*(){}[]</p>")
+    assert html.contains("<div class=\"panels\">")
+    assert html.len() > 4000
+}
+
+test "preview compare_setup writes isolated config and env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-compare-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let st = fontlab.settings.defaults()
+        let user_fc = path_of_user_fc(p)
+        touch_file(user_fc.clone())?
+        std.sys.Fs.write(user_fc.clone(), std.bytes.of_str("<fontconfig><include ignore_missing=\"yes\">conf.d</include><alias/></fontconfig>"))?
+        touch_file(std.path.join(p.fontconfig_dir(), "10-mine.conf"))?
+
+        let env = fontlab.preview.compare_setup(p, st.clone())?
+        let d = std.path.join(p.preview_dir(), "compare")
+        let conf = std.path.join(d, "fonts.conf")
+        assert (env.get("FONTCONFIG_FILE") ?? "") == conf
+        assert (env.get("GSETTINGS_BACKEND") ?? "") == "keyfile"
+        assert (env.get("XDG_CONFIG_HOME") ?? "") == std.path.join(d, "xdg")
+        assert (env.get("GTK_USE_PORTAL") ?? "") == "0"
+        assert env.lookup("LD_PRELOAD").is_none()
+        assert env.lookup("FONTLAB_TEXT_CONF").is_none()
+        assert fontlab.fsutil.is_file(conf)
+        let conf_xml = fontlab.fsutil.read_text_lossy(conf)?
+        assert conf_xml.contains(std.path.join(d, "render.conf"))
+        assert fontlab.fsutil.is_file(std.path.join(d, "render.conf"))
+        assert fontlab.fsutil.is_dir(std.path.join(d, "fonts"))
+
+        let keyfile = std.path.join(d, "xdg/glib-2.0/settings/keyfile")
+        let key_text = fontlab.fsutil.read_text_lossy(keyfile)?
+        assert key_text.contains("font-antialiasing='grayscale'")
+        assert key_text.contains("font-hinting='slight'")
+        assert key_text.contains("font-rendering='manual'")
+
+        let sanitized = fontlab.fsutil.read_text_lossy(std.path.join(d, "user-fonts.conf"))?
+        assert !sanitized.contains("conf.d")
+        assert sanitized.contains("<alias/>")
+    }
+}
+
+priv fn path_of_user_fc(p: fontlab.paths.Paths) -> str {
+    let fc_parent = std.path.parent(p.fontconfig_dir()) catch { NotFound => p.fontconfig_dir() }
+    std.path.join(fc_parent, "fonts.conf")
+}
+
+test "preview handle checks proc and stops spawned child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let h0 = fontlab.preview.new_handle("preview")
+        assert !h0.is_running()
+        let own_pid = std.sys.Process.pid().to_i32()
+        let h1 = fontlab.preview.PreviewHandle { name: "live", pid: .Some(own_pid) }
+        assert h1.is_running()
+        let h2 = fontlab.preview.PreviewHandle { name: "gone", pid: .Some(2_000_000_000) }
+        assert !h2.is_running()
+
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid: u32 = 0
+        match move child.detach() {
+            .Ok(p) => {
+                pid = p
+            }
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error } = e
+                child.abort()
+                let _ = error
+            }
+        }
+        let hs = fontlab.preview.PreviewHandle { name: "sleep", pid: .Some(pid.to_i32()) }
+        assert hs.is_running()
+        hs.stop()
+        assert !hs.is_running()
+        assert hs.pid.is_none()
+    }
+}
+
+test "apply propagates gtk4 write failure instead of reporting already applied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-err-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        // Make gtk4_settings path a directory so write fails with IoError.
+        std.sys.Fs.make_dir_all(p.gtk4_settings())?
+        let err = ""
+        let _ = fontlab.apply.apply(p, fontlab.settings.defaults(), false, { _m => () }) catch {
+            fontlab.apply.ApplyError { message } => {
+                err = message
+                fontlab.apply.Report { changed: [], notices: [] }
+            }
+        }
+        assert err.contains("gtk4")
+    }
+}
+
+test "apply preserves pending proxy notice and gates /etc/environment on --system" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-apply-notices-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        // Install proxy v1, then stage proxy v2 so system_proxy_pending is true.
+        std.sys.Fs.make_dir_all(p.runtime_dir())?
+        touch_file(p.shim())?
+        std.sys.Fs.write(p.runtime_proxy_so(), std.bytes.of_str("proxy-v1"))?
+        assert fontlab.chromium_conf.install_system_proxy(p, true)
+        std.sys.Fs.write(p.runtime_proxy_so(), std.bytes.of_str("proxy-v2-newer"))?
+
+        let st = fontlab.settings.defaults()
+        st.insert("freetype_darkening", "strong")
+        let rep = fontlab.apply.apply(p, st, false, { _m => () })?
+        let saw_proxy_note = false
+        let saw_env_note = false
+        for n in rep.notices {
+            if n.contains("older than staged build") { saw_proxy_note = true }
+            if n.contains("/etc/environment needs sudo") { saw_env_note = true }
+        }
+        assert saw_proxy_note
+        assert saw_env_note
+        assert !rep.changed.contains("/etc/environment")
+        assert !fontlab.fsutil.file_exists(p.environment_file)
+    }
+}
+
+test "wave3 regressions: symlinked font walk, numeric XML entity, state trim, and replace_dir rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-wave3-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let work = tmp.path()
+        let p = fontlab.paths.for_home(work)
+
+        // Symlinked font files (Nix/stow) are found by packages.find_fonts.
+        let store = std.path.join(work, "nix-store/Inter-Regular.ttf")
+        touch_file(store.clone())?
+        let user_fonts = std.path.join(p.data_root, "fonts")
+        std.sys.Fs.make_dir_all(user_fonts.clone())?
+        let link = std.path.join(user_fonts, "Inter-Regular.ttf")
+        std.sys.Fs.symlink(store, link.clone())?
+        let found = fontlab.packages.find_fonts(p, ["Inter-*.[ot]tf"])
+        assert found.contains(link)
+
+        // Numeric XML character reference in system fontconfig is decoded cleanly.
+        let sys_fc = p.system_fontconfig_dir
+        std.sys.Fs.make_dir_all(sys_fc.clone())?
+        std.sys.Fs.write(
+            std.path.join(sys_fc, "51-num.conf"),
+            std.bytes.of_str("<fontconfig><match target=\"pattern\"><test name=\"family\"><string>sans-serif</string></test><edit name=\"family\" mode=\"assign\"><string>&#76;iberation Sans</string></edit></match></fontconfig>\n"),
+        )?
+        let st = fontlab.settings.defaults()
+        st.insert("web_fonts", "inter")
+        let (_, web_opt) = fontlab.fontconfig.confs(p, st, [])
+        let web_xml = web_opt ?? ""
+        assert web_xml.contains("<string>Liberation Sans</string>")
+        assert !web_xml.contains("&amp;#76;")
+
+        // Whitespace-padded numeric state value normalizes cleanly.
+        assert fontlab.state.normalize("gamma", " 1.0 ") == "1.0"
+
+        // replace_dir rolls back target if renaming stage fails.
+        let target = std.path.join(work, "target-dir")
+        let keep_file = std.path.join(target, "keep.txt")
+        touch_file(keep_file.clone())?
+        let missing_stage = std.path.join(work, "does-not-exist-stage")
+        let rolled_back = try {
+            fontlab.fsutil.replace_dir(missing_stage, target.clone())?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert rolled_back
+        assert fontlab.fsutil.file_exists(keep_file)
+    }
+}
+
+test "pre-merge audit regressions: state parser, crc32, gtk4 dedupe, compare text conf" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        // Known-answer IEEE CRC-32 check vector.
+        assert fontlab.ziputil.crc32_ieee(std.bytes.of_str("123456789")) == 0xCBF43926u32
+
+        // Legacy web_fonts=default migrates to system.
+        assert fontlab.state.normalize("web_fonts", "default") == "system"
+
+        // Unterminated quote and trailing junk rejected in state parser.
+        let unterminated_err = try {
+            let _ = fontlab.state.parse_state_text("hinting = \"slight\n")?
+            false
+        } catch {
+            fontlab.state.StateError { .. } => true
+        }
+        assert unterminated_err
+
+        let trailing_err = try {
+            let _ = fontlab.state.parse_state_text("hinting = \"slight\" bogus\n")?
+            false
+        } catch {
+            fontlab.state.StateError { .. } => true
+        }
+        assert trailing_err
+
+        // GTK4 merge deduplicates repeated managed keys and handles multiple [Settings] sections.
+        let dup_ini = "[Settings]\ngtk-xft-hintstyle=hintfull\ngtk-xft-hintstyle=hintmedium\nfoo=bar\n[Settings]\ngtk-xft-rgba=rgb\n"
+        let vals = fontlab.desktop.gtk4_settings_values(fontlab.settings.defaults())
+        let merged = fontlab.desktop.merge_gtk4_settings(dup_ini, .Some(vals))
+        assert merged.contains("foo=bar")
+        assert merged.contains("gtk-xft-hintstyle=hintslight")
+        assert !merged.contains("hintfull")
+        assert !merged.contains("hintmedium")
+        assert !merged.contains("gtk-xft-rgba=rgb")
+        let cleared = fontlab.desktop.merge_gtk4_settings(merged, .None)
+        assert cleared.contains("foo=bar")
+        assert !cleared.contains("gtk-xft-")
+
+        // compare_setup always isolates FONTLAB_TEXT_CONF when a shim is present (even if darkening is off).
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cmp-shim-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        touch_file(p.shim())?
+        let env = fontlab.preview.compare_setup(p, fontlab.settings.defaults())?
+        let expected_tc = std.path.join(p.preview_dir(), "compare/chromium-text.conf")
+        assert (env.get("FONTLAB_TEXT_CONF") ?? "") == expected_tc
+        assert fontlab.fsutil.is_file(expected_tc)
+    }
+}

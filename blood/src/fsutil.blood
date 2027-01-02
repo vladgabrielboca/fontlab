@@ -1,0 +1,356 @@
+namespace fontlab.fsutil
+
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let b = std.bytes.Bytes.from_vec(move raw)
+    b.into_str_lossy()
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Symlink
+}
+
+pub fn basename(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let end = n
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            return path[i..end]
+        }
+        i -= 1
+    }
+    path[0..end]
+}
+
+pub fn write_if_changed(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_exists(path) {
+        let cur_opt: Option<str> = try {
+            .Some(read_text_lossy(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if cur_opt is .Some(cur) {
+            if cur == text {
+                return false
+            }
+        }
+    }
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let base = basename(path)
+    let tmp = ""
+    for i in 0..1000u64 {
+        let cand = std.path.join(parent, ".${base}.tmp.${i}")
+        if !file_exists(cand) && !is_symlink(cand) {
+            tmp = cand
+            break
+        }
+    }
+    if tmp.is_empty() {
+        tmp = std.path.join(parent, ".${base}.tmp")
+    }
+    defer remove_file(tmp)
+    std.sys.Fs.write(tmp, std.bytes.of_str(text))?
+    std.sys.Fs.rename(tmp, path)?
+    true
+}
+
+pub fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    if file_exists(path) || is_symlink(path) {
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    false
+}
+
+pub fn remove_tree_ignore(path: str) needs { std.sys.Fs } {
+    if file_exists(path) || is_symlink(path) {
+        std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn link_or_copy(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s_os = std.path.OsPath.from_str(src)
+    let d_os = std.path.OsPath.from_str(dst)
+    let linked = try {
+        std.sys.Fs.link_os(s_os, d_os)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !linked {
+        let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+    }
+}
+
+pub fn replace_dir(stage: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(target) catch { NotFound => "." }
+    let old = std.path.join(parent, ".${basename(target)}.old")
+    remove_tree_ignore(old)
+    let moved_old = false
+    if file_exists(target) || is_symlink(target) {
+        std.sys.Fs.rename(target, old)?
+        moved_old = true
+    }
+    std.sys.Fs.rename(stage, target) catch {
+        e => {
+            if moved_old {
+                std.sys.Fs.rename(old, target) catch { std.sys.IoError { .. } => () }
+            }
+            fail e
+        }
+    }
+    remove_tree_ignore(old)
+}
+
+/// Replace a marked block delimited by `start_prefix` (matched at line start) through
+/// `end_marker` (inclusive). If `block` is `.None`, removes the block.
+pub fn replace_block(text: str, start_prefix: str, end_marker: str, block: Option<str>) -> str {
+    let out = ""
+    let rest = text.clone()
+    let found_any = false
+    let unclosed = false
+    loop () {
+        // Match start_prefix only at line start (offset 0 or immediately after '\n').
+        let search_from: u64 = 0
+        let matched_start: Option<u64> = .None
+        while search_from < rest.len() {
+            let cand = rest.find_from(start_prefix, search_from) catch { NotFound => break }
+            if cand == 0 || rest.byte(cand - 1) == '\n' {
+                matched_start = .Some(cand)
+                break
+            }
+            search_from = cand + 1
+        }
+        let .Some(start_idx) = matched_start else {
+            out.push(rest)
+            break
+        }
+        found_any = true
+        // Back up over a single leading newline if present
+        let cut_start = if start_idx > 0 && rest.byte(start_idx - 1) == '\n' {
+            start_idx - 1
+        } else {
+            start_idx
+        }
+        let end_rel = rest.find_from(end_marker, start_idx) catch { NotFound => {
+            // Unclosed start marker: drop from cut_start through EOF so we never duplicate blocks.
+            unclosed = true
+            out.push(rest[0..cut_start])
+            break
+        } }
+        let cut_end = end_rel + end_marker.len()
+        if cut_end < rest.len() && rest.byte(cut_end) == '\n' {
+            cut_end += 1
+        }
+        out.push(rest[0..cut_start])
+        out.push("\n")
+        let next_rest = rest[cut_end..rest.len()].clone()
+        rest = next_rest
+    }
+    if !found_any && !unclosed && block is .None {
+        return text.clone()
+    }
+    // Trim leading/trailing newlines
+    let a: u64 = 0
+    let b = out.len()
+    while a < b && out.byte(a) == '\n' { a += 1 }
+    while b > a && out.byte(b - 1) == '\n' { b -= 1 }
+    let cleaned = out[a..b].clone()
+    match block {
+        .None => if cleaned.is_empty() { "" } else { "${cleaned}\n" }
+        .Some(blk) => if cleaned.is_empty() { blk.clone() } else { "${cleaned}\n\n${blk}" }
+    }
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else if ch == '\r' {
+            out.push_str("&#13;")
+        } else if ch < 0x20u8 && ch != '\t' && ch != '\n' {
+            // XML 1.0 forbids C0 control characters other than tab, LF, CR.
+            continue
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn xml_comment_safe(s: str) -> str {
+    xml_escape(s).replace("--", "-")
+}
+
+/// Simple fnmatch-compatible glob matching supporting `*`, `?`, and `[abc]` character classes.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_match_at(pattern, 0, text, 0)
+}
+
+priv fn glob_match_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    while p < pat.len() {
+        let pc = pat.byte(p)
+        if pc == '*' {
+            while p < pat.len() && pat.byte(p) == '*' {
+                p += 1
+            }
+            if p == pat.len() {
+                return true
+            }
+            let k = t
+            while k <= txt.len() {
+                if glob_match_at(pat, p, txt, k) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        if t >= txt.len() {
+            return false
+        }
+        if pc == '?' {
+            p += 1
+            t += 1
+        } else if pc == '[' {
+            let close = p + 1
+            while close < pat.len() && pat.byte(close) != ']' {
+                close += 1
+            }
+            if close >= pat.len() {
+                if txt.byte(t) != '[' { return false }
+                p += 1
+                t += 1
+            } else {
+                let tc = txt.byte(t)
+                let matched = false
+                let j = p + 1
+                while j < close {
+                    if pat.byte(j) == tc {
+                        matched = true
+                        break
+                    }
+                    j += 1
+                }
+                if !matched { return false }
+                p = close + 1
+                t += 1
+            }
+        } else {
+            if txt.byte(t) != pc {
+                return false
+            }
+            p += 1
+            t += 1
+        }
+    }
+    t == txt.len()
+}
+
+pub fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name)) catch { std.sys.IoError { .. } => return .None }
+        return if st.kind is .File && (st.mode & 0o111u16) != 0u16 { .Some(name.clone()) } else { .None }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, name)
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand)) catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File && (st.mode & 0o111u16) != 0u16 {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest = h.finish()
+    std.enc.hex_str_in(digest, .Lower)
+}
+
+priv fn json_field_pos(text: str, key: str) -> Option<u64> {
+    let needle = "\"$key\""
+    let from: u64 = 0
+    while from < text.len() {
+        let idx = text.find_from(needle, from) catch { NotFound => return .None }
+        let i = idx + needle.len()
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1
+        }
+        if i < text.len() && text.byte(i) == ':' {
+            i += 1
+            while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+                i += 1
+            }
+            return .Some(i)
+        }
+        from = idx + 1
+    }
+    .None
+}
+
+pub fn json_find_str(text: str, key: str) -> Option<str> {
+    let .Some(start) = json_field_pos(text, key) else { return .None }
+    if start >= text.len() || text.byte(start) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < text.len() {
+            let nxt = text.byte(i + 1)
+            if nxt == 'n' { out.push_byte('\n') }
+            else if nxt == 'r' { out.push_byte('\r') }
+            else if nxt == 't' { out.push_byte('\t') }
+            else if nxt == '"' { out.push_byte('"') }
+            else if nxt == '\\' { out.push_byte('\\') }
+            else if nxt == '/' { out.push_byte('/') }
+            else { out.push_byte(nxt) }
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some(out.into_str_lossy())
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}

@@ -1,0 +1,594 @@
+namespace fontlab.chromium_conf_tests
+
+priv fn defaults() -> Map<str, str> {
+    fontlab.settings.defaults()
+}
+
+priv fn setv(move st: Map<str, str>, key: str, value: str) -> Map<str, str> {
+    st.insert(key.clone(), value.clone())
+    st
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "chromium_conf defaults emit nothing" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let st = defaults()
+        assert fontlab.chromium_conf.text_conf(p, st).is_none()
+        assert fontlab.chromium_conf.fonts_conf(p, st).is_none()
+        assert fontlab.chromium_conf.darkening_curve(p, st).is_none()
+        assert fontlab.chromium_conf.hint_rule(p, st).is_empty()
+        assert fontlab.chromium_conf.grayscale_rule(p, st).is_empty()
+        assert fontlab.chromium_conf.darkening_shields(p, st).is_empty()
+        assert fontlab.chromium_conf.system_ui_rule(p, st).is_empty()
+        assert fontlab.chromium_conf.ui_var_font(p, st).is_none()
+        assert fontlab.chromium_conf.browsers().len() == 9
+    }
+}
+
+test "chromium_conf freetype curve parsing" {
+    assert fontlab.chromium_conf.freetype_curve(.None).is_none()
+    assert fontlab.chromium_conf.freetype_curve(.Some("")).is_none()
+    assert fontlab.chromium_conf.freetype_curve(.Some("autofitter:no-stem-darkening=1")).is_none()
+    assert fontlab.chromium_conf.freetype_curve(.Some("cff:no-stem-darkening=0")).is_none()
+
+    let def = fontlab.settings.darken_curve("freetype") ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    let parsed = fontlab.chromium_conf.freetype_curve(.Some(
+        "autofitter:no-stem-darkening=0 autofitter:darkening-parameters=1,2,3,4,5,6,7,8",
+    )) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    assert parsed[0] == 1 && parsed[3] == 4 && parsed[7] == 8
+
+    let short = fontlab.chromium_conf.freetype_curve(.Some(
+        "autofitter:no-stem-darkening=0 autofitter:darkening-parameters=1,2",
+    )) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 {
+        assert short[i] == def[i]
+    }
+
+    let bad = fontlab.chromium_conf.freetype_curve(.Some(
+        "autofitter:no-stem-darkening=0 autofitter:darkening-parameters=a,b,c,d,e,f,g,h",
+    )) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 {
+        assert bad[i] == def[i]
+    }
+
+    let missing = fontlab.chromium_conf.freetype_curve(.Some(
+        "autofitter:no-stem-darkening=0",
+    )) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 {
+        assert missing[i] == def[i]
+    }
+}
+
+test "chromium_conf darkening_curve choices" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        assert fontlab.chromium_conf.darkening_curve(p, setv(defaults(), "chromium_darkening", "off")).is_none()
+        assert fontlab.chromium_conf.darkening_curve(p, setv(defaults(), "chromium_darkening", "match")).is_none()
+
+        let ft = fontlab.settings.darken_curve("freetype") ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        let got_ft = fontlab.chromium_conf.darkening_curve(p, setv(defaults(), "chromium_darkening", "freetype")) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..8 {
+            assert got_ft[i] == ft[i]
+        }
+        let lucid = fontlab.settings.darken_curve("lucidglyph") ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        let got_lucid = fontlab.chromium_conf.darkening_curve(p, setv(defaults(), "chromium_darkening", "lucidglyph")) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..8 {
+            assert got_lucid[i] == lucid[i]
+        }
+        let strong = fontlab.settings.darken_curve("strong_small") ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        let got_strong = fontlab.chromium_conf.darkening_curve(p, setv(defaults(), "chromium_darkening", "strong_small")) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..8 {
+            assert got_strong[i] == strong[i]
+        }
+    }
+}
+
+test "chromium_conf text_conf output" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "gamma", "1.4")) ?? "") == "CONTRAST=0.2\nGAMMA=1.4\n"
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "contrast", "0.0")) ?? "") == "CONTRAST=0.0\nGAMMA=1.2\n"
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "chromium_darkening", "freetype")) ?? "") ==
+            "CONTRAST=0.2\nGAMMA=1.2\nFREETYPE=1\nDARKEN_PARAMS=500,400,1000,275,1667,275,2333,0\n"
+        assert (fontlab.chromium_conf.text_conf(p, setv(setv(defaults(), "chromium_darkening", "lucidglyph"), "gamma", "1.0")) ?? "").contains(
+            "DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\n",
+        )
+        assert (fontlab.chromium_conf.text_conf(p, setv(setv(defaults(), "chromium_darkening", "strong_small"), "gamma", "1.0")) ?? "").contains(
+            "DARKEN_PARAMS=500,500,1000,500,2500,400,4000,0\n",
+        )
+
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "browser_ui_darkening", "subtle")) ?? "") ==
+            "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=475\n"
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "browser_ui_darkening", "medium")) ?? "") ==
+            "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=500\n"
+        assert (fontlab.chromium_conf.text_conf(p, setv(defaults(), "browser_ui_darkening", "strong")) ?? "") ==
+            "CONTRAST=0.2\nGAMMA=1.2\nUI_WEIGHT=550\n"
+
+        let combo = fontlab.chromium_conf.text_conf(p, setv(setv(defaults(), "chromium_darkening", "lucidglyph"), "browser_ui_darkening", "medium")) ?? ""
+        assert combo.ends_with("DARKEN_PARAMS=500,400,1000,400,2500,400,4000,0\nUI_WEIGHT=500\n")
+    }
+}
+
+test "chromium_conf ui_var_font for inter" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let var_path = std.path.join(std.path.join(p.sources(), "inter/variable"), "InterVariable.ttf")
+        write_text(var_path, "font-data")?
+
+        let ui_st = setv(setv(defaults(), "web_fonts", "inter"), "browser_ui_darkening", "subtle")
+        assert (fontlab.chromium_conf.ui_var_font(p, ui_st) ?? "") == var_path
+        let ui_conf = fontlab.chromium_conf.text_conf(p, ui_st) ?? ""
+        assert ui_conf.contains("UI_WEIGHT=475\n")
+        assert ui_conf.contains("UI_VAR_FONT=$var_path\n")
+
+        let off_st = setv(setv(defaults(), "web_fonts", "inter"), "chromium_darkening", "freetype")
+        let off_conf = fontlab.chromium_conf.text_conf(p, off_st) ?? ""
+        assert !off_conf.contains("UI_VAR_FONT=")
+
+        let sys_st = setv(setv(defaults(), "web_fonts", "system"), "browser_ui_darkening", "medium")
+        let sys_conf = fontlab.chromium_conf.text_conf(p, sys_st) ?? ""
+        assert !sys_conf.contains("UI_VAR_FONT=")
+        assert fontlab.chromium_conf.ui_var_font(p, sys_st).is_none()
+    }
+}
+
+test "chromium_conf gtk family and system_ui_rule" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let inter = setv(defaults(), "web_fonts", "inter")
+        assert fontlab.chromium_conf.gtk_ui_family(p).is_none()
+        assert fontlab.chromium_conf.system_ui_rule(p, inter).is_empty()
+        assert fontlab.chromium_conf.fonts_conf(p, inter).is_none()
+
+        let gtk4 = std.path.join(p.config_root, "gtk-4.0/settings.ini")
+        write_text(gtk4, "[Settings]\ngtk-font-name=\"JetBrains Mono 12.5\"\n")?
+        assert (fontlab.chromium_conf.gtk_ui_family(p) ?? "") == "JetBrains Mono"
+        let rule = fontlab.chromium_conf.system_ui_rule(p, inter)
+        assert rule.contains("<string>JetBrains Mono</string>")
+        assert rule.contains("mode=\"prepend\" binding=\"strong\"><string>Inter</string>")
+        let xml = fontlab.chromium_conf.fonts_conf(p, inter) ?? ""
+        let fonts_conf_path = std.path.join(std.path.parent(p.system_fontconfig_dir) catch { NotFound => "" }, "fonts.conf")
+        assert xml.contains("<include ignore_missing=\"yes\">$fonts_conf_path</include>")
+        let inc_idx = xml.find(fonts_conf_path) catch { NotFound => 9999 }
+        let fam_idx = xml.find("JetBrains Mono") catch { NotFound => 0 }
+        assert inc_idx < fam_idx
+        assert !xml.contains("conf.d")
+
+        std.sys.Fs.remove(gtk4)?
+        let gtk3 = std.path.join(p.config_root, "gtk-3.0/settings.ini")
+        write_text(gtk3, "[Settings]\ngtk-font-name=Adwaita Sans 11\n")?
+        assert (fontlab.chromium_conf.gtk_ui_family(p) ?? "") == "Adwaita Sans"
+
+        let already = setv(defaults(), "web_fonts", "inter")
+        write_text(gtk3, "[Settings]\ngtk-font-name=\"Inter 11\"\n")?
+        assert (fontlab.chromium_conf.gtk_ui_family(p) ?? "") == "Inter"
+        assert fontlab.chromium_conf.system_ui_rule(p, already).is_empty()
+        assert fontlab.chromium_conf.fonts_conf(p, already).is_none()
+
+        write_text(gtk3, "[Settings]\ngtk-font-name=A & B 11\n")?
+        let escaped = fontlab.chromium_conf.system_ui_rule(p, inter)
+        assert escaped.contains("<string>A &amp; B</string>")
+        assert fontlab.chromium_conf.system_ui_rule(p, defaults()).is_empty()
+    }
+}
+
+test "chromium_conf hint, grayscale, shields, fonts_conf" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        let full = setv(defaults(), "hinting", "full")
+        assert fontlab.chromium_conf.hint_rule(p, full).contains("Chromium: grid fitting kept apart")
+        let mono = setv(defaults(), "mono_hinting", "full")
+        assert fontlab.chromium_conf.hint_rule(p, mono).contains("Chromium: grid fitting kept apart")
+
+        let gray = fontlab.chromium_conf.grayscale_rule(p, setv(defaults(), "chromium_darkening", "freetype"))
+        assert gray.contains("<edit name=\"antialias\" mode=\"assign\"><bool>true</bool></edit>")
+        assert gray.contains("<edit name=\"rgba\" mode=\"assign\"><const>none</const></edit>")
+        let gray_ui = fontlab.chromium_conf.grayscale_rule(p, setv(defaults(), "browser_ui_darkening", "subtle"))
+        assert gray_ui.contains("<bool>true</bool>")
+
+        let shields = fontlab.chromium_conf.darkening_shields(p, setv(defaults(), "chromium_darkening", "freetype"))
+        let want_shields = fontlab.fontconfig.icon_rules()
+        want_shields.push(fontlab.fontconfig.darkening_rejects_xml())
+        assert shields == want_shields
+
+        let dark_xml = fontlab.chromium_conf.fonts_conf(p, setv(defaults(), "chromium_darkening", "freetype")) ?? ""
+        assert dark_xml.contains("<fontconfig>")
+        assert dark_xml.contains("<bool>true</bool>")
+        let hint_xml = fontlab.chromium_conf.fonts_conf(p, full) ?? ""
+        assert hint_xml.contains("Chromium: grid fitting kept apart")
+        let ui_xml = fontlab.chromium_conf.fonts_conf(p, setv(defaults(), "browser_ui_darkening", "subtle")) ?? ""
+        assert ui_xml.contains("<const>none</const>")
+    }
+}
+
+test "chromium_conf private_fonts_conf" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let confd = p.system_fontconfig_dir
+        std.sys.Fs.make_dir_all(confd)?
+        write_text(std.path.join(confd, "10-a.conf"), "<fontconfig/>\n")?
+        write_text(std.path.join(confd, "50-user.conf"), "<fontconfig/>\n")?
+        write_text(std.path.join(confd, "60-b.conf"), "<fontconfig/>\n")?
+
+        let rules = "  <match target=\"pattern\"><!-- RULES --></match>\n"
+        let user_confs: Vec<str> = ["/u/1.conf", "/u/2 & x.conf"]
+        let preview = "/tmp/preview fonts/fonts"
+        let xml = fontlab.chromium_conf.private_fonts_conf(p, rules, user_confs, preview)
+        assert xml.starts_with("<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig")
+        assert xml.contains("<dir>/usr/share/fonts</dir>")
+        assert xml.contains("<dir>/usr/local/share/fonts</dir>")
+        assert xml.contains("<dir prefix=\"xdg\">fonts</dir>")
+        assert xml.contains("<dir>$preview</dir>")
+        assert xml.contains("<cachedir>/var/cache/fontconfig</cachedir>")
+        assert xml.ends_with("</fontconfig>\n")
+        assert xml.contains("<glob>${p.installed_fonts()}/*</glob>")
+        assert !xml.contains("50-user.conf")
+        assert xml.contains("/u/1.conf")
+        assert xml.contains("/u/2 &amp; x.conf")
+
+        let i10 = xml.find("10-a.conf") catch { NotFound => 9999 }
+        let iu1 = xml.find("/u/1.conf") catch { NotFound => 0 }
+        let iu2 = xml.find("/u/2 &amp; x.conf") catch { NotFound => 0 }
+        let irules = xml.find("<!-- RULES -->") catch { NotFound => 0 }
+        let i60 = xml.find("60-b.conf") catch { NotFound => 0 }
+        assert i10 < iu1 && iu1 < iu2 && iu2 < irules && irules < i60
+
+        let tmp2 = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp2.close() catch { std.sys.IoError { .. } => () }
+        let p2 = fontlab.paths.for_home(tmp2.path())
+        let xml2 = fontlab.chromium_conf.private_fonts_conf(p2, rules, [], "/preview")
+        assert xml2.contains("<!-- RULES -->")
+        assert xml2.contains("<dir>/preview</dir>")
+        let r_idx = xml2.find("<!-- RULES -->") catch { NotFound => 0 }
+        let c_idx = xml2.find("</cachedir>") catch { NotFound => 0 }
+        assert r_idx > c_idx
+    }
+}
+
+test "chromium_conf environment.d and uwsm text" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        assert fontlab.chromium_conf.environment_d_text(p, false, false).is_none()
+        assert fontlab.chromium_conf.session_env_text(p, false, false).is_none()
+
+        let shim = p.shim()
+        let env_on = "# Generated by fontlab. Remove with: fontlab uninstall\nLD_PRELOAD=$shim$${LD_PRELOAD:+:$$LD_PRELOAD}\n"
+        assert (fontlab.chromium_conf.environment_d_text(p, true, false) ?? "") == env_on
+
+        let qml_only = "# Generated by fontlab. Remove with: fontlab uninstall\nQML_DISABLE_DISTANCEFIELD=1\nQT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n"
+        assert (fontlab.chromium_conf.environment_d_text(p, false, true) ?? "") == qml_only
+        let both = "# Generated by fontlab. Remove with: fontlab uninstall\nLD_PRELOAD=$shim$${LD_PRELOAD:+:$$LD_PRELOAD}\nQML_DISABLE_DISTANCEFIELD=1\nQT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n"
+        assert (fontlab.chromium_conf.environment_d_text(p, true, true) ?? "") == both
+
+        let want_block = "${fontlab.chromium_conf.SESSION_START}\ncase \":$${LD_PRELOAD-}:\" in\n  *:$shim:*) ;;\n  *) export LD_PRELOAD=\"$shim$${LD_PRELOAD:+:$$LD_PRELOAD}\" ;;\nesac\n${fontlab.chromium_conf.SESSION_END}\n"
+        assert (fontlab.chromium_conf.session_env_text(p, true, false) ?? "") == want_block
+
+        let qml_block = "${fontlab.chromium_conf.SESSION_START}\nexport QML_DISABLE_DISTANCEFIELD=\"1\"\nexport QT_SCALE_FACTOR_ROUNDING_POLICY=\"PassThrough\"\n${fontlab.chromium_conf.SESSION_END}\n"
+        assert (fontlab.chromium_conf.session_env_text(p, false, true) ?? "") == qml_block
+
+        let both_block = fontlab.chromium_conf.session_env_text(p, true, true) ?? ""
+        assert both_block.contains("esac\n")
+        assert both_block.contains("export QML_DISABLE_DISTANCEFIELD=\"1\"\n")
+        assert both_block.ends_with("${fontlab.chromium_conf.SESSION_END}\n")
+    }
+}
+
+test "chromium_conf merged_ld_preload" {
+    assert (fontlab.chromium_conf.merged_ld_preload(.None, .Some("/a/fontlab-text-shim.so")) ?? "") == "/a/fontlab-text-shim.so"
+    assert (fontlab.chromium_conf.merged_ld_preload(.Some("/other.so"), .Some("/a/fontlab-text-shim.so")) ?? "") ==
+        "/a/fontlab-text-shim.so:/other.so"
+    assert (fontlab.chromium_conf.merged_ld_preload(.Some("/a/fontlab-text-shim.so:/other.so"), .None) ?? "") == "/other.so"
+    assert fontlab.chromium_conf.merged_ld_preload(.Some("/a/fontlab-text-shim.so"), .None).is_none()
+    assert fontlab.chromium_conf.merged_ld_preload(.None, .None).is_none()
+    assert (fontlab.chromium_conf.merged_ld_preload(
+        .Some("/x/fontlab-text-shim.so:/other.so:/y/fontlab-text-shim.so"),
+        .Some("/new/fontlab-text-shim.so"),
+    ) ?? "") == "/new/fontlab-text-shim.so:/other.so"
+    assert (fontlab.chromium_conf.merged_ld_preload(.Some(":/a::/b:"), .None) ?? "") == "/a:/b"
+}
+
+test "chromium_conf session env apply and qml" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let uwsm = p.session_env_conf()
+        write_text(uwsm, "export FOO=1\n")?
+
+        assert !fontlab.chromium_conf.apply_session_env(p, false, false)?
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
+        assert fontlab.fsutil.file_exists(p.environment_d_conf())
+        assert (fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }).contains(p.shim())
+        assert fontlab.chromium_conf.session_env_enabled(p)
+        assert fontlab.chromium_conf.uwsm_env_enabled(p)
+        assert !fontlab.chromium_conf.session_qml_env_enabled(p)
+        let conf_text = fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }
+        assert conf_text.starts_with("export FOO=1\n")
+        assert conf_text.contains(p.shim())
+        assert !fontlab.chromium_conf.apply_session_env(p, true, false)?
+
+        let good = conf_text.clone()
+        let older = std.text.replace(good.clone(), fontlab.chromium_conf.SESSION_START, "# fontlab start: an older first line")
+        write_text(uwsm, older)?
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
+        assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == good
+        assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }).count("# fontlab start") == 1
+
+        assert fontlab.chromium_conf.apply_session_env(p, false, false)?
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+        assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert !fontlab.chromium_conf.uwsm_env_enabled(p)
+
+        assert fontlab.chromium_conf.apply_session_env(p, false, true)?
+        let qml_env = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
+        assert qml_env.contains("QML_DISABLE_DISTANCEFIELD=1\n")
+        assert qml_env.contains("QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough\n")
+        assert !qml_env.contains("LD_PRELOAD=")
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert fontlab.chromium_conf.session_qml_env_enabled(p)
+        let qml_conf = fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }
+        assert qml_conf.contains("export QML_DISABLE_DISTANCEFIELD=\"1\"\n")
+        assert !qml_conf.contains("LD_PRELOAD")
+        assert !fontlab.chromium_conf.apply_session_env(p, false, true)?
+
+        assert fontlab.chromium_conf.apply_session_env(p, true, true)?
+        let both_env = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
+        assert both_env.contains("LD_PRELOAD=") && both_env.contains("QML_DISABLE_DISTANCEFIELD=1\n")
+        assert fontlab.chromium_conf.session_env_enabled(p)
+        assert fontlab.chromium_conf.session_qml_env_enabled(p)
+
+        assert fontlab.chromium_conf.apply_session_env(p, true, false)?
+        let shim_only = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
+        assert shim_only.contains("LD_PRELOAD=")
+        assert !shim_only.contains("QML_DISABLE_DISTANCEFIELD")
+        let conf_no_qml = fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }
+        assert !conf_no_qml.contains("QML_DISABLE_DISTANCEFIELD")
+        assert !fontlab.chromium_conf.session_qml_env_enabled(p)
+        assert fontlab.chromium_conf.session_env_enabled(p)
+
+        assert fontlab.chromium_conf.apply_session_env(p, false, false)?
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+        assert (fontlab.fsutil.read_text_lossy(uwsm) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
+    }
+}
+
+test "chromium_conf apply and remove_all" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        write_text(p.session_env_conf(), "export FOO=1\n")?
+
+        assert !fontlab.chromium_conf.apply(p, defaults(), false)?
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+
+        assert fontlab.chromium_conf.apply(p, defaults(), true)?
+        assert fontlab.fsutil.file_exists(p.environment_d_conf())
+        assert !fontlab.fsutil.file_exists(p.chromium_text_conf())
+        assert !fontlab.fsutil.file_exists(p.chromium_fonts_conf())
+        assert !fontlab.chromium_conf.apply(p, defaults(), true)?
+        assert fontlab.chromium_conf.apply(p, defaults(), false)?
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+
+        let gamma_st = setv(defaults(), "gamma", "1.4")
+        assert fontlab.chromium_conf.apply(p, gamma_st, true)?
+        assert (fontlab.fsutil.read_text_lossy(p.chromium_text_conf()) catch { std.sys.IoError { .. } => "" }) ==
+            "CONTRAST=0.2\nGAMMA=1.4\n"
+        assert !fontlab.chromium_conf.apply(p, gamma_st, true)?
+        assert fontlab.chromium_conf.apply(p, defaults(), true)?
+        assert !fontlab.fsutil.file_exists(p.chromium_text_conf())
+
+        write_text(std.path.join(p.config_root, "gtk-3.0/settings.ini"), "[Settings]\ngtk-font-name=Adwaita Sans 11\n")?
+        let inter_st = setv(defaults(), "web_fonts", "inter")
+        assert fontlab.chromium_conf.apply(p, inter_st, true)?
+        let fonts_xml = fontlab.fsutil.read_text_lossy(p.chromium_fonts_conf()) catch { std.sys.IoError { .. } => "" }
+        assert fonts_xml.contains("<string>Adwaita Sans</string>")
+        assert fonts_xml.contains("binding=\"strong\"><string>Inter</string>")
+        assert !fontlab.chromium_conf.apply(p, inter_st, true)?
+        assert fontlab.chromium_conf.apply(p, defaults(), true)?
+        assert !fontlab.fsutil.file_exists(p.chromium_fonts_conf())
+
+        let st_qml = setv(defaults(), "qml_native_text", "on")
+        assert fontlab.chromium_conf.apply(p, st_qml, false)?
+        let env_qml = fontlab.fsutil.read_text_lossy(p.environment_d_conf()) catch { std.sys.IoError { .. } => "" }
+        assert env_qml.contains("QML_DISABLE_DISTANCEFIELD=1\n")
+        assert !env_qml.contains("LD_PRELOAD=")
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert fontlab.chromium_conf.session_qml_env_enabled(p)
+        assert !fontlab.chromium_conf.apply(p, st_qml, false)?
+        assert fontlab.chromium_conf.apply(p, defaults(), false)?
+        assert !fontlab.chromium_conf.session_qml_env_enabled(p)
+
+        let full_st = setv(setv(setv(defaults(), "gamma", "1.0"), "web_fonts", "inter"), "qml_native_text", "on")
+        assert fontlab.chromium_conf.apply(p, full_st, true)?
+        assert fontlab.fsutil.file_exists(p.chromium_text_conf())
+        assert fontlab.fsutil.file_exists(p.chromium_fonts_conf())
+        assert fontlab.chromium_conf.remove_all(p)
+        assert !fontlab.fsutil.file_exists(p.chromium_text_conf())
+        assert !fontlab.fsutil.file_exists(p.chromium_fonts_conf())
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+        assert (fontlab.fsutil.read_text_lossy(p.session_env_conf()) catch { std.sys.IoError { .. } => "" }) == "export FOO=1\n"
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert !fontlab.chromium_conf.session_qml_env_enabled(p)
+        assert !fontlab.chromium_conf.remove_all(p)
+    }
+}
+
+test "chromium_conf shim hash, stale and atomic build" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-chromium-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let src = std.path.join(tmp.path(), "chromium-src")
+        std.sys.Fs.make_dir_all(src)?
+        let c_file = std.path.join(src, "text-shim.c")
+
+        assert fontlab.chromium_conf.shim_source_hash(src).is_none()
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+
+        write_text(c_file, "int fontlab_dummy(void) { return 1; }\n")?
+        let h1 = fontlab.chromium_conf.shim_source_hash(src) ?? ""
+        assert h1.len() == 64
+        assert (fontlab.chromium_conf.shim_source_hash(src) ?? "") == h1
+
+        let makefile = std.path.join(src, "Makefile")
+        write_text(makefile, "all:\n\t@true\n")?
+        let h2 = fontlab.chromium_conf.shim_source_hash(src) ?? ""
+        assert h2.len() == 64 && h2 != h1
+        std.sys.Fs.remove(makefile)?
+        assert (fontlab.chromium_conf.shim_source_hash(src) ?? "") == h1
+
+        write_text(c_file, "int fontlab_dummy(void) { return 2; }\n")?
+        let h3 = fontlab.chromium_conf.shim_source_hash(src) ?? ""
+        assert h3 != h1
+
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+        assert fontlab.chromium_conf.build_shim(p, src, false)?
+        assert fontlab.fsutil.file_exists(p.shim())
+        assert fontlab.fsutil.file_exists(p.shim_stamp())
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+        assert !fontlab.chromium_conf.build_shim(p, src, false)?
+
+        let old_ino = (std.sys.Fs.stat(p.shim()) catch { std.sys.IoError { .. } => return }).inode
+        write_text(c_file, "int fontlab_dummy(void) { return 3; }\n")?
+        assert fontlab.chromium_conf.shim_stale(p, src)
+        assert fontlab.chromium_conf.build_shim(p, src, false)?
+        let new_ino = (std.sys.Fs.stat(p.shim()) catch { std.sys.IoError { .. } => return }).inode
+        assert old_ino != new_ino
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+        assert fontlab.chromium_conf.build_shim(p, src, true)?
+
+        assert fontlab.fsutil.remove_file(p.shim_stamp())
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+        let shim_st = std.sys.Fs.stat(p.shim()) catch { std.sys.IoError { .. } => return }
+        let later = std.sys.FileTime.At { value: std.time.Timestamp { ns: shim_st.modified.ns + 5_000_000_000 } }
+        std.sys.Fs.set_times(c_file, .Omit, later)?
+        assert fontlab.chromium_conf.shim_stale(p, src)
+        assert fontlab.chromium_conf.build_shim(p, src, false)?
+        assert !fontlab.chromium_conf.shim_stale(p, src)
+
+        let missing = std.path.join(tmp.path(), "missing-src")
+        let ok = fontlab.chromium_conf.build_shim(p, missing, false) catch {
+            fontlab.chromium_conf.ShimBuildError { message } => {
+                assert message.contains("shim source not found")
+                false
+            }
+        }
+        assert !ok
+    }
+}
+
+test "chromium_conf truetype curve, HINT_NONE, and OS-wide libpango proxy drop LD_PRELOAD" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-os-proxy-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // truetype:no-stem-darkening=0 matches too (Clearstem FREETYPE_PROPERTIES interop)
+        let tt = fontlab.chromium_conf.freetype_curve(.Some("truetype:no-stem-darkening=0 truetype:darkening-parameters=500,325,1000,250,1667,200,2333,0"))
+        assert tt is .Some(_)
+        if tt is .Some(c) {
+            assert c[1] == 325
+            assert c[3] == 250
+        }
+
+        // chromium_hinting=none + darkening emits HINT_NONE=1
+        let st = fontlab.settings.defaults()
+        st.insert("gamma", "1.0")
+        st.insert("contrast", "0.0")
+        st.insert("chromium_darkening", "freetype")
+        st.insert("chromium_hinting", "none")
+        let tc = fontlab.chromium_conf.text_conf(p, st) ?? ""
+        assert tc.contains("FREETYPE=1\n")
+        assert tc.contains("HINT_NONE=1\n")
+
+        // Stage a proxy .so and install OS-wide proxy in isolated temp home
+        std.sys.Fs.make_dir_all(p.runtime_dir())?
+        write_text(p.shim(), "dummy-preload")?
+        write_text(p.runtime_proxy_so(), "dummy-proxy-v1")?
+        assert !fontlab.chromium_conf.system_proxy_installed(p)
+        assert fontlab.chromium_conf.system_proxy_pending(p)
+
+        // Before proxy install, apply writes LD_PRELOAD into environment.d
+        assert fontlab.chromium_conf.apply(p, st, true)?
+        assert fontlab.chromium_conf.session_env_enabled(p)
+
+        // Install OS-wide proxy -> availability sees system_proxy, apply removes LD_PRELOAD!
+        assert fontlab.chromium_conf.install_system_proxy(p, true)
+        assert fontlab.chromium_conf.system_proxy_installed(p)
+        assert !fontlab.chromium_conf.system_proxy_pending(p)
+        let ctx = fontlab.availability.detect(p)
+        assert ctx.shim
+        assert ctx.system_proxy
+        assert fontlab.chromium_conf.apply(p, st, true)?
+        assert !fontlab.chromium_conf.session_env_enabled(p)
+        assert !fontlab.fsutil.file_exists(p.environment_d_conf())
+        // Idempotent second apply
+        assert !fontlab.chromium_conf.apply(p, st, true)?
+
+        // Remove OS-wide proxy cleanly
+        assert fontlab.chromium_conf.remove_system_proxy(p, true)
+        assert !fontlab.chromium_conf.system_proxy_installed(p)
+    }
+}
+
+test "chromium_conf cc fallback builds both shim and proxy and propagates session env errors" {
+    provide { std.sys.Host, fontlab.posix.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-cc-fallback-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+
+        // No Makefile in src -> forces the direct `cc` fallback path.
+        let src = std.path.join(tmp.path(), "src-no-make")
+        std.sys.Fs.make_dir_all(src)?
+        write_text(std.path.join(src, "text-shim.c"), "int fontlab_dummy_cc(void) { return 42; }\n")?
+        assert fontlab.chromium_conf.build_shim(p, src, false)?
+        assert fontlab.fsutil.file_exists(p.shim())
+        if fontlab.posix.real_pango_path().is_some() {
+            assert fontlab.fsutil.file_exists(p.runtime_proxy_so())
+        }
+
+        // Make environment.d target a directory -> apply_session_env must propagate IoError.
+        std.sys.Fs.make_dir_all(p.environment_d_conf())?
+        let failed = false
+        let _ = fontlab.chromium_conf.apply_session_env(p, true, false) catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                false
+            }
+        }
+        assert failed
+    }
+}

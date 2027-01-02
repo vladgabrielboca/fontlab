@@ -1,0 +1,532 @@
+namespace fontlab.preview
+
+pub struct PreviewHandle {
+    pub name: str
+    pub pid: Option<i32>
+    pub start_time: str = ""
+}
+
+priv const SAMPLE: str = "The quick brown fox jumps over the lazy dog. Sphinx of black quartz, judge my vow. il1I| 0Oo rn m cl d 1234567890"
+priv const GLYPHS: str = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ &@#%*(){}[]"
+
+priv const PAGE_TEMPLATE: str = """
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>fontlab: {{LABEL}}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: sans-serif; background: #000; }
+  header { padding: 10px 16px; font: 13px monospace; color: #9a9a9a; background: #000;
+           border-bottom: 1px solid #222; white-space: pre-wrap; }
+  header b { color: #e6e6e6; }
+  .panels { display: grid; grid-template-columns: repeat(2, 1fr); }
+  section { padding: 16px 20px 20px; }
+  .black { background: #000; color: #e6e6e6; }
+  .dark  { background: #24272e; color: #e6e6e6; }
+  .white { background: #fff; color: #1a1a1a; }
+  .grey  { background: #f0f0f0; color: #333; }
+  h2 { font: 600 11px monospace; text-transform: uppercase; letter-spacing: .08em;
+       opacity: .55; margin: 0 0 10px; }
+  p { margin: 0 0 8px; line-height: 1.45; }
+  .s11 { font-size: 11px; } .s12 { font-size: 12px; } .s13 { font-size: 13px; }
+  .s14 { font-size: 14px; } .s16 { font-size: 16px; } .s20 { font-size: 20px; }
+  .ui { font-family: system-ui; } .arial { font-family: Arial; }
+  .serif { font-family: serif; } .mono { font-family: monospace; }
+  .glyphs { font-size: 15px; letter-spacing: .02em; }
+</style>
+</head>
+<body>
+<header><b>{{LABEL}}</b>   {{SETTINGS}}</header>
+<div class="panels">
+  {{PANELS}}
+</div>
+</body>
+</html>
+"""
+
+priv fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else if ch == '\'' {
+            out.push_str("&#x27;")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn page(st: Map<str, str>, label: str) -> str {
+    let settings_line = ""
+    let first = true
+    for s in fontlab.settings.all() {
+        if !first {
+            settings_line.push("   ")
+        }
+        first = false
+        settings_line.push(s.key)
+        settings_line.push("=")
+        let value = st.get(s.key.clone()) ?? s.default.clone()
+        settings_line.push(value)
+    }
+
+    let esc_sample = html_escape(SAMPLE)
+    let rows = ""
+    let row_defs = [
+        ("s11", "sans-serif 11px"), ("s12", "sans-serif 12px"), ("s13", "sans-serif 13px"),
+        ("s14", "sans-serif 14px"), ("s16", "sans-serif 16px"), ("s20", "sans-serif 20px"),
+        ("s14 ui", "system-ui 14px"), ("s14 arial", "Arial 14px"),
+        ("s14 serif", "serif 14px"), ("s13 mono", "monospace 13px"),
+    ]
+    for row in row_defs {
+        rows.push("<p class=\"")
+        rows.push(row.0)
+        rows.push("\" title=\"")
+        rows.push(row.1)
+        rows.push("\">")
+        rows.push(esc_sample)
+        rows.push("</p>")
+    }
+    rows.push("<p class=\"glyphs\">")
+    rows.push(html_escape(GLYPHS))
+    rows.push("</p>")
+
+    let panels = ""
+    let backgrounds = [
+        ("black", "black #000"), ("dark", "dark grey #24272e"),
+        ("white", "white #fff"), ("grey", "light grey #f0f0f0"),
+    ]
+    for bg in backgrounds {
+        panels.push("<section class=\"")
+        panels.push(bg.0)
+        panels.push("\"><h2>")
+        panels.push(html_escape(bg.1))
+        panels.push("</h2>")
+        panels.push(rows)
+        panels.push("</section>")
+    }
+
+    // Replace structural placeholders before {{LABEL}} so user labels containing
+    // literal braces cannot expand into template tokens.
+    let out = PAGE_TEMPLATE.replace("{{PANELS}}", panels)
+    out = out.replace("{{SETTINGS}}", html_escape(settings_line))
+    out = out.replace("{{LABEL}}", html_escape(label))
+    out.push("\n")
+    out
+}
+
+priv fn current_env() -> Map<str, str> needs { std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    let vars = std.sys.Env.vars()
+    for pair in move vars {
+        let k = pair.0
+        let v = pair.1
+        m.insert(k, v)
+    }
+    m
+}
+
+priv fn env_vec(m: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let entries = m.entries()
+    for pair in move entries {
+        let k = pair.0
+        let v = pair.1
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+priv fn starts_with_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    for j in 0..needle.len() {
+        if s.byte(at + j) != needle.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_in_range(s: str, start: u64, end: u64, needle: str) -> bool {
+    if end < start || end - start < needle.len() {
+        return false
+    }
+    let last = end - needle.len()
+    let i = start
+    while i <= last {
+        if starts_with_at(s, i, needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn strip_confd_includes(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if starts_with_at(raw, i, "<include") {
+            let after = i + 8
+            let boundary = after >= raw.len() || !is_word_byte(raw.byte(after))
+            if boundary {
+                let j = after
+                while j < raw.len() && raw.byte(j) != '>' {
+                    j += 1
+                }
+                if j < raw.len() {
+                    let k = j + 1
+                    while k < raw.len() && raw.byte(k) != '<' {
+                        k += 1
+                    }
+                    if k < raw.len() && contains_in_range(raw, j + 1, k, "conf.d") && starts_with_at(raw, k, "</include>") {
+                        i = k + 10
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn run_fc_cache(font_dir: str, env: Map<str, str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("fc-cache")
+    std.sys.arg(mut cmd, font_dir)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    cmd.env = .Some(env_vec(env))
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try {
+        let _o = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn compare_setup(p: fontlab.paths.Paths, st: Map<str, str>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, fontlab.posix.Sys } fails { fontlab.fonts.FontError, std.sys.IoError } {
+    let ctx = fontlab.availability.detect(p)
+    let has_shim = ctx.shim
+    let eff_result = ctx.effective(st)
+    let eff = eff_result.0
+    let d = std.path.join(p.preview_dir(), "compare")
+    let font_dir = std.path.join(d, "fonts")
+    fontlab.fsutil.remove_tree_ignore(font_dir)
+    std.sys.Fs.make_dir_all(font_dir)?
+
+    let planned = fontlab.fonts.plan(p, eff)
+    let sets: Vec<fontlab.fonts.FontSet> = []
+    for fs in move planned {
+        if !fs.is_empty() {
+            sets.push(fs)
+        }
+    }
+    let realized = fontlab.fonts.realize(p, sets, { _msg => () })?
+    let realized_entries = realized.into_entries()
+    for pair in move realized_entries {
+        let family = pair.0
+        let files = pair.1
+        let fam_dir = std.path.join(font_dir, family)
+        std.sys.Fs.make_dir_all(fam_dir)?
+        for f in files {
+            let name = "${fontlab.fsutil.basename(f)}"
+            let dst = std.path.join(fam_dir, name)
+            std.sys.Fs.symlink(f, dst)?
+        }
+    }
+
+    let (render, web) = fontlab.fontconfig.confs(p, eff, sets)
+    let ours: Map<str, str> = Map.new()
+    let render_name = "${fontlab.fsutil.basename(p.render_conf())}"
+    let web_name = "${fontlab.fsutil.basename(p.web_conf())}"
+    let render_dst = std.path.join(d, "render.conf")
+    let _ = fontlab.fsutil.write_if_changed(render_dst, render)?
+    ours.insert(render_name.clone(), render_dst)
+    match web {
+        .Some(w) => {
+            let web_dst = std.path.join(d, "web.conf")
+            let _ = fontlab.fsutil.write_if_changed(web_dst, w)?
+            ours.insert(web_name.clone(), web_dst)
+        }
+        .None => ()
+    }
+
+    let own_names: Vec<str> = []
+    let dir_entries = std.sys.Fs.list(p.fontconfig_dir()) catch { std.sys.IoError { .. } => [] }
+    for entry in move dir_entries {
+        if entry.name.ends_with(".conf") && entry.name != render_name && entry.name != web_name {
+            own_names.push(entry.name)
+        }
+    }
+    own_names.sort()
+    let combined: Map<str, str> = Map.new()
+    for n in move own_names {
+        let path = std.path.join(p.fontconfig_dir(), n)
+        combined.insert(n, path)
+    }
+    let our_entries = ours.into_entries()
+    for pair in move our_entries {
+        combined.insert(pair.0, pair.1)
+    }
+    let user: Vec<str> = []
+    let all_keys = combined.keys()
+    all_keys.sort()
+    for k in move all_keys {
+        let path = combined.get(k) ?? ""
+        user.push(path)
+    }
+
+    let fc_parent = std.path.parent(p.fontconfig_dir()) catch { NotFound => p.fontconfig_dir() }
+    let user_fonts_conf = std.path.join(fc_parent, "fonts.conf")
+    if fontlab.fsutil.is_file(user_fonts_conf) {
+        let raw = fontlab.fsutil.read_text_lossy(user_fonts_conf) catch { std.sys.IoError { .. } => "" }
+        let cleaned = strip_confd_includes(raw)
+        if cleaned != raw {
+            let sanitized = std.path.join(d, "user-fonts.conf")
+            let _ = fontlab.fsutil.write_if_changed(sanitized, cleaned)?
+            user.push(sanitized)
+        } else {
+            user.push(user_fonts_conf)
+        }
+    }
+
+    let rules = ""
+    rules.push(fontlab.chromium_conf.grayscale_rule(p, eff))
+    let hint_xml = fontlab.chromium_conf.hint_rule(p, eff)
+    rules.push(hint_xml)
+    if !hint_xml.is_empty() && fontlab.chromium_conf.darkening_curve(p, eff).is_some() {
+        rules.push(fontlab.fontconfig.darkening_rejects_xml())
+    } else {
+        rules.push(fontlab.chromium_conf.darkening_shields(p, eff))
+    }
+    rules.push(fontlab.chromium_conf.system_ui_rule(p, eff))
+    let conf = std.path.join(d, "fonts.conf")
+    let private_conf = fontlab.chromium_conf.private_fonts_conf(p, rules, user, font_dir)
+    let _ = fontlab.fsutil.write_if_changed(conf, private_conf)?
+
+    let env = current_env()
+    env.insert("FONTCONFIG_FILE", conf)
+    if !p.is_test_home {
+        run_fc_cache(font_dir, env)
+    }
+
+    let keyfile = std.path.join(d, "xdg/glib-2.0/settings/keyfile")
+    let keyfile_parent = std.path.parent(keyfile) catch { NotFound => d.clone() }
+    std.sys.Fs.make_dir_all(keyfile_parent)?
+    let hint = eff.get("hinting") ?? "slight"
+    let key_text = "[org/gnome/desktop/interface]\nfont-antialiasing='grayscale'\nfont-hinting='${hint}'\nfont-rendering='manual'\n"
+    std.sys.Fs.write(keyfile, std.bytes.of_str(key_text))?
+    env.insert("GSETTINGS_BACKEND", "keyfile")
+    env.insert("XDG_CONFIG_HOME", std.path.join(d, "xdg"))
+    env.insert("GTK_USE_PORTAL", "0")
+
+    let _ = env.remove("LD_PRELOAD")
+    let _ = env.remove("FONTLAB_TEXT_CONF")
+    if has_shim {
+        let text_opt = fontlab.chromium_conf.text_conf(p, eff)
+        let text_body = text_opt ?? ""
+        let text_path = std.path.join(d, "chromium-text.conf")
+        std.sys.Fs.write(text_path, std.bytes.of_str(text_body))?
+        // Always point FONTLAB_TEXT_CONF at the isolated file when a shim/proxy is active
+        // so the compare browser does not inherit the live ~/.config/fontlab/chromium-text.conf.
+        env.insert("FONTLAB_TEXT_CONF", text_path)
+        if !text_body.is_empty() && !ctx.system_proxy && fontlab.fsutil.file_exists(p.shim()) {
+            env.insert("LD_PRELOAD", p.shim())
+        }
+    }
+    env
+}
+
+pub fn new_handle(name: str) -> PreviewHandle {
+    PreviewHandle { name: name.clone(), pid: .None, start_time: "" }
+}
+
+priv fn proc_stat_info(pid: i32) -> Option<(u8, str)> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let stat_path = "/proc/${pid}/stat"
+    let text = fontlab.fsutil.read_text_lossy(stat_path) catch { std.sys.IoError { .. } => return .None }
+    // Parse after the LAST ')' in /proc/<pid>/stat so comm names containing ')' work.
+    let close_idx: Option<u64> = .None
+    let ri = text.len()
+    while ri > 0 {
+        ri -= 1
+        if text.byte(ri) == ')' {
+            close_idx = .Some(ri)
+            break
+        }
+    }
+    let .Some(cidx) = close_idx else {
+        return .None
+    }
+    let rest = text[(cidx + 1)..text.len()]
+    let fields = rest.split_whitespace()
+    if fields.len() < 20 || fields[0].is_empty() {
+        return .None
+    }
+    .Some((fields[0].byte(0), fields[19].clone()))
+}
+
+pub fn PreviewHandle.is_running(h: PreviewHandle) -> bool needs { std.sys.Fs } {
+    let .Some(pid) = h.pid else {
+        return false
+    }
+    let .Some(info) = proc_stat_info(pid) else {
+        return false
+    }
+    if info.0 == 'Z' {
+        return false
+    }
+    if !h.start_time.is_empty() && info.1 != h.start_time {
+        return false
+    }
+    true
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn encode_file_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0Fu8))
+            out.push_byte(hex_digit_upper(b & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn preview_profile(p: fontlab.paths.Paths, name: str) -> str {
+    let d = p.preview_dir()
+    if name == "preview" {
+        std.path.join(d, "profile")
+    } else {
+        std.path.join(d, "${name}-profile")
+    }
+}
+
+pub fn PreviewHandle.show(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str, env_override: Option<Map<str, str>>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
+    let browser_path = match fontlab.chromium_conf.browser() {
+        .Some(b) => b,
+        .None => {
+            let names = std.text.join(fontlab.chromium_conf.browsers(), ", ")
+            return .Some("no Chromium-based browser found (${names})")
+        }
+    }
+    let env: Map<str, str> = match env_override {
+        .Some(e) => e.clone(),
+        .None => {
+            let m = current_env()
+            let _ = m.remove("FONTLAB_TEXT_CONF")
+            let _ = m.remove("FONTCONFIG_FILE")
+            if !fontlab.chromium_conf.system_proxy_installed(p) && fontlab.fsutil.file_exists(p.shim()) {
+                let cur = m.lookup("LD_PRELOAD")
+                let merged = fontlab.chromium_conf.merged_ld_preload(cur, .Some(p.shim()))
+                if merged is .Some(v) {
+                    m.insert("LD_PRELOAD", v)
+                }
+            }
+            m
+        }
+    }
+    let d = p.preview_dir()
+    std.sys.Fs.make_dir_all(d) catch {
+        std.sys.IoError { kind, path } => return .Some("failed to create preview directory: ${kind} (${path})")
+    }
+    let html_path = std.path.join(d, "${h.name}.html")
+    let html_text = page(st, label)
+    std.sys.Fs.write(html_path, std.bytes.of_str(html_text)) catch {
+        std.sys.IoError { kind, path } => return .Some("failed to write preview page: ${kind} (${path})")
+    }
+    h.stop()
+    let profile = preview_profile(p, h.name)
+    let cmd = std.sys.command(browser_path)
+    std.sys.arg(mut cmd, "--user-data-dir=${profile}")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--class=fontlab-${h.name}")
+    std.sys.arg(mut cmd, "--app=file://${encode_file_url_path(html_path)}")
+    cmd.env = .Some(env_vec(env))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Some("failed to launch ${browser_path}: ${kind} (${path})")
+    }
+    let pid: u32 = 0
+    match move child.detach() {
+        .Ok(child_pid) => {
+            pid = child_pid
+        }
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = e
+            child.abort()
+            return .Some("failed to launch ${browser_path}: ${error}")
+        }
+    }
+    let pid_i32 = pid.to_i32()
+    h.pid = .Some(pid_i32)
+    h.start_time = match proc_stat_info(pid_i32) {
+        .Some(info) => info.1,
+        .None => "",
+    }
+    .None
+}
+
+pub fn PreviewHandle.compare(mut h: PreviewHandle, p: fontlab.paths.Paths, st: Map<str, str>, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
+    let env = fontlab.preview.compare_setup(p, st) catch {
+        fontlab.fonts.FontError { message } => return .Some(message),
+        std.sys.IoError { kind, path } => return .Some("compare setup failed: ${kind} (${path})")
+    }
+    let ctx = fontlab.availability.detect(p)
+    let (eff, _) = ctx.effective(st)
+    h.show(p, eff, label, .Some(env))
+}
+
+pub fn PreviewHandle.stop(mut h: PreviewHandle) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
+    if !h.is_running() {
+        h.pid = .None
+        h.start_time = ""
+        return
+    }
+    if h.pid is .Some(pid) {
+        let _ = fontlab.posix.killpg(pid, 15)
+        let checks: u64 = 0
+        while (h.is_running() || fontlab.posix.killpg(pid, 0)) && checks < 100 {
+            std.time.sleep(std.time.millis(20))
+            checks += 1
+        }
+        if h.is_running() || fontlab.posix.killpg(pid, 0) {
+            let _ = fontlab.posix.killpg(pid, 9)
+        }
+    }
+    h.pid = .None
+    h.start_time = ""
+}

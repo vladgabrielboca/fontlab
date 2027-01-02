@@ -1,0 +1,85 @@
+namespace fontlab.foundation_tests
+
+test "settings defaults and lookup" {
+    let all = fontlab.settings.all()
+    assert all.len() == 14
+    let defs = fontlab.settings.defaults()
+    assert (defs.get("hinting") ?? "") == "slight"
+    assert (defs.get("contrast") ?? "") == "0.2"
+    assert (defs.get("gamma") ?? "") == "1.2"
+    assert (defs.get("chromium_darkening") ?? "") == "off"
+    assert (defs.get("web_fonts") ?? "") == "system"
+    assert fontlab.settings.by_key("unknown").is_none()
+}
+
+test "state normalize, removed keys, and round-trip" {
+    assert fontlab.state.normalize("contrast", "0.50") == "0.5"
+    assert fontlab.state.normalize("gamma", "1") == "1.0"
+    assert fontlab.state.normalize("web_fonts", "windows") == "inter"
+    assert fontlab.state.normalize("web_fonts", "ubuntu") == "system"
+    assert fontlab.state.normalize("chromium_darkening", "strong") == "off"
+
+    let text = "# old state\nsession_shim = \"on\"\nvencord_fonts = \"on\"\nweb_fonts = \"windows\"\ngamma = \"1.00\"\n"
+    let st = fontlab.state.parse_state_text(text)?
+    assert (st.get("web_fonts") ?? "") == "inter"
+    assert (st.get("gamma") ?? "") == "1.0"
+    assert (st.get("hinting") ?? "") == "slight"
+
+    let rendered = fontlab.state.format_state(st, "test")
+    let reparsed = fontlab.state.parse_state_text(rendered)?
+    assert (reparsed.get("web_fonts") ?? "") == "inter"
+    assert (reparsed.get("gamma") ?? "") == "1.0"
+}
+
+test "fsutil glob_match, xml_escape, replace_block, sha256" {
+    assert fontlab.fsutil.glob_match("Inter-*.[ot]tf", "Inter-Regular.ttf")
+    assert fontlab.fsutil.glob_match("Inter-*.[ot]tf", "Inter-Bold.otf")
+    assert !fontlab.fsutil.glob_match("Inter-*.[ot]tf", "Inter-Bold.woff")
+    assert fontlab.fsutil.xml_escape("a < b & \"c\" > d") == "a &lt; b &amp; &quot;c&quot; &gt; d"
+    assert fontlab.fsutil.sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let orig = "foo=1\n\n/* fontlab start: x */\nbody {}\n/* fontlab end */\nbar=2\n"
+    let removed = fontlab.fsutil.replace_block(orig, "/* fontlab start", "/* fontlab end */", .None)
+    assert removed == "foo=1\n\nbar=2\n"
+}
+
+test "state read/write and presets in TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fontlab-foundation-")?
+        defer tmp.close() catch { std.sys.IoError { .. } => () }
+        let p = fontlab.paths.for_home(tmp.path())
+        let st = fontlab.state.load(p)?
+        st.insert("gamma", "1.0")
+        fontlab.state.save(p, st)?
+        let loaded = fontlab.state.load(p)?
+        assert (loaded.get("gamma") ?? "") == "1.0"
+        fontlab.state.save_preset(p, "mac-half", loaded)?
+        let presets = fontlab.state.list_presets(p)
+        assert presets.len() == 1 && presets[0] == "mac-half"
+        let p_st = fontlab.state.load_preset(p, "mac-half")?
+        assert (p_st.get("gamma") ?? "") == "1.0"
+        fontlab.state.delete_preset(p, "mac-half")?
+        assert fontlab.state.list_presets(p).is_empty()
+    }
+}
+
+test "paths.from_env never falls back to filesystem root when HOME is unset" {
+    provide { std.sys.Env.Test, std.sys.SystemProcess, std.sys.SystemFs, fontlab.posix.Sys } {
+        let p = fontlab.paths.from_env()
+        assert p.home != "/"
+        assert p.config_root != "/.config"
+        if fontlab.posix.home_dir() is .Some(pw_home) {
+            assert p.home == pw_home
+        }
+    }
+}
+
+test "posix real_pango_path and ldcache checks" {
+    provide { fontlab.posix.Sys } {
+        if fontlab.posix.real_pango_path() is .Some(rp) {
+            assert rp.starts_with("/")
+            assert !rp.contains("/fontlab/")
+        }
+        assert !fontlab.posix.proxy_in_ldcache("/nonexistent/fontlab/libpango-1.0.so.0")
+    }
+}

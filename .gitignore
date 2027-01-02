@@ -1,3 +1,9 @@
-__pycache__/
-*.pyc
 chromium/fontlab-text-shim.so
+chromium/libpango-1.0.so.0
+chromium/.pango-stub.so
+chromium/.pango-stub.*.so
+/dist/
+prototypes/
+*.mp4
+video/
+/design.md

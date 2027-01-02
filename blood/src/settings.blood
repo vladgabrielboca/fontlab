@@ -1,0 +1,226 @@
+namespace fontlab.settings
+
+pub struct WebFont {
+    pub family: Option<str>
+    pub system_ui: Option<str>
+    pub package: Option<str>
+}
+
+pub struct Setting {
+    pub key: str
+    pub group: str
+    pub label: str
+    pub choices: Vec<str>
+    pub default: str
+    pub help: str
+    pub affects: str
+    pub needs: Vec<str>
+}
+
+pub fn hint_styles() -> Vec<str> {
+    ["none", "slight", "medium", "full"]
+}
+
+pub fn weights() -> Vec<str> {
+    ["400", "430", "450", "475", "500"]
+}
+
+pub fn darken_curve(name: str) -> Option<[i32; 8]> {
+    match name {
+        "freetype" => .Some([500, 400, 1000, 275, 1667, 275, 2333, 0])
+        "lucidglyph" => .Some([500, 400, 1000, 400, 2500, 400, 4000, 0])
+        "strong_small" => .Some([500, 500, 1000, 500, 2500, 400, 4000, 0])
+        _ => .None
+    }
+}
+
+pub fn ui_weight_value(choice: str) -> Option<str> {
+    match choice {
+        "subtle" => .Some("475")
+        "medium" => .Some("500")
+        "strong" => .Some("550")
+        _ => .None
+    }
+}
+
+pub fn web_font(choice: str) -> Option<WebFont> {
+    match choice {
+        "system" => .Some(WebFont { family: .None, system_ui: .None, package: .None })
+        "inter" => .Some(WebFont { family: .Some("Inter"), system_ui: .Some("Inter"), package: .Some("inter") })
+        _ => .None
+    }
+}
+
+pub fn web_font_keys() -> Vec<str> {
+    ["system", "inter"]
+}
+
+pub fn contrast_choices() -> Vec<str> {
+    ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0"]
+}
+
+pub fn gamma_choices() -> Vec<str> {
+    ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0", "2.1", "2.2"]
+}
+
+pub fn all() -> Vec<Setting> {
+    [
+        Setting {
+            key: "hinting",
+            group: "Rendering",
+            label: "Desktop hinting",
+            choices: hint_styles(),
+            default: "slight",
+            help: "Grid fitting for native desktop apps (not Chromium). slight snaps vertically only. full snaps to whole pixels on hinted fonts.",
+            affects: "GTK, Qt, terminals, Firefox (Chromium uses its own below)",
+            needs: [],
+        },
+        Setting {
+            key: "mono_hinting",
+            group: "Rendering",
+            label: "Monospace hinting",
+            choices: hint_styles(),
+            default: "slight",
+            help: "Grid fitting for monospace fonts, kept apart so terminal cell widths stay stable.",
+            affects: "terminals and code editors (Chromium uses its own below)",
+            needs: [],
+        },
+        Setting {
+            key: "small_bold",
+            group: "Rendering",
+            label: "GTK fake bold (<14px)",
+            choices: ["off", "on"],
+            default: "off",
+            help: "fontconfig synthetic bold for text smaller than 14px. Icon fonts are excluded.",
+            affects: "GTK/Pango apps only (Chromium and Qt ignore it)",
+            needs: [],
+        },
+        Setting {
+            key: "qml_native_text",
+            group: "Rendering",
+            label: "Qt Quick native text",
+            choices: ["off", "on"],
+            default: "off",
+            help: "Sets QML_DISABLE_DISTANCEFIELD=1 and QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough in your session environment so Qt Quick / QML apps draw native FreeType outlines instead of blurry signed distance fields.",
+            affects: "Qt Quick / QML apps; restart those apps or log out and back in",
+            needs: [],
+        },
+        Setting {
+            key: "ui_weight",
+            group: "Fonts",
+            label: "Inter weight",
+            choices: weights(),
+            default: "400",
+            help: "Static weight built for Inter Regular and Italic. 400 = stock.",
+            affects: "every app using Inter",
+            needs: [],
+        },
+        Setting {
+            key: "mono_weight",
+            group: "Fonts",
+            label: "JetBrains Mono weight",
+            choices: weights(),
+            default: "400",
+            help: "Static weight built for JetBrains Mono Regular and Italic. 400 = stock.",
+            affects: "JetBrains Mono; open a new terminal window to see it",
+            needs: [],
+        },
+        Setting {
+            key: "web_fonts",
+            group: "Fonts",
+            label: "Default sans/web font",
+            choices: web_font_keys(),
+            default: "system",
+            help: "What sans-serif, system-ui, Arial, Helvetica and Segoe UI resolve to. system: distro default. inter: Inter.",
+            affects: "web pages and apps asking for generic sans/system-ui",
+            needs: [],
+        },
+        Setting {
+            key: "chromium_hinting",
+            group: "Chromium",
+            label: "Chromium hinting",
+            choices: hint_styles(),
+            default: "slight",
+            help: "Grid fitting inside Chromium and Electron. slight: snaps horizontal bars to 1px rows, like FreeType's slight. none: smooth, unsnapped outlines.",
+            affects: "Chromium browsers and Electron apps; restart the app",
+            needs: ["shim"],
+        },
+        Setting {
+            key: "contrast",
+            group: "Chromium",
+            label: "Contrast",
+            choices: contrast_choices(),
+            default: "0.2",
+            help: "Skia text contrast (mostly affects dark text on light backgrounds). 0.2 is Chromium's Linux default. 0.0 blends like Firefox.",
+            affects: "Chromium browsers and Electron apps; restart the app",
+            needs: ["shim"],
+        },
+        Setting {
+            key: "gamma",
+            group: "Chromium",
+            label: "Gamma",
+            choices: gamma_choices(),
+            default: "1.2",
+            help: "Skia text gamma. Higher = heavier light-on-dark text, thinner dark-on-light. 1.2 is Chromium's Linux default. 1.0 blends like Firefox.",
+            affects: "Chromium browsers and Electron apps; restart the app",
+            needs: ["shim"],
+        },
+        Setting {
+            key: "chromium_darkening",
+            group: "Chromium",
+            label: "Stem darkening",
+            choices: ["off", "match", "freetype", "lucidglyph", "strong_small"],
+            default: "off",
+            help: "Render Chromium and Electron glyphs with system FreeType (libfreetype.so.6) and this darkening curve, matching Firefox/Zen pixel-for-pixel. match: follow FreeType stem darkening below. freetype, lucidglyph, strong_small: that size curve (strong_small uses FreeType's max 500 at small sizes). Pair with gamma 1.0 and contrast 0.0.",
+            affects: "Chromium browsers and Electron apps; restart the app",
+            needs: ["shim"],
+        },
+        Setting {
+            key: "browser_ui_darkening",
+            group: "Chromium",
+            label: "Browser UI darkening",
+            choices: ["off", "subtle", "medium", "strong"],
+            default: "off",
+            help: "Make a browser's own UI text (tabs, address bar, menus) heavier without affecting web pages or Electron apps. subtle (475), medium (500), strong (550): uses true optical weight (without stacking stem darkening) on variable UI fonts and Inter, and strong_small + X-only emboldening on other static UI fonts.",
+            affects: "Chromium browsers (not Electron apps); restart the browser",
+            needs: ["shim"],
+        },
+        Setting {
+            key: "freetype_darkening",
+            group: "System",
+            label: "FreeType stem darkening",
+            choices: ["keep", "off", "cff", "all", "strong", "strong_small"],
+            default: "keep",
+            help: "FREETYPE_PROPERTIES in /etc/environment for native apps (and Chromium when Stem darkening = match). keep: leave alone. all: CFF + autofitter. strong: lucidglyph values. strong_small: FreeType max 500 at small sizes.",
+            affects: "GTK, Qt, terminals, Firefox; needs sudo (!) and a new login",
+            needs: [],
+        },
+        Setting {
+            key: "qt_no_synth_bold",
+            group: "System",
+            label: "Qt disable fake bold",
+            choices: ["keep", "off", "on"],
+            default: "keep",
+            help: "QT_NO_SYNTHESIZED_BOLD=1 in /etc/environment. Fixes bold looking too heavy with variable fonts in some Qt versions. keep: leave alone.",
+            affects: "Qt apps; needs sudo (!) and a new login",
+            needs: [],
+        },
+    ]
+}
+
+pub fn by_key(key: str) -> Option<Setting> {
+    for s in all() {
+        if s.key == key {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn defaults() -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for s in all() {
+        m.insert(s.key.clone(), s.default.clone())
+    }
+    m
+}

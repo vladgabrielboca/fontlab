@@ -1,0 +1,196 @@
+namespace fontlab.posix
+
+pub shareable extern service Sys {
+    fn chmod_c(path: std.ffi.CStr, mode: u32) -> i32 = "fontlab_chmod"
+    fn getuid_c() -> u32 = "fontlab_getuid"
+    fn stat_uid_c(path: std.ffi.CStr) -> i64 = "fontlab_stat_uid"
+    fn access_w_c(path: std.ffi.CStr) -> i32 = "fontlab_access_w"
+    fn arch_is_x86_64_c() -> i32 = "fontlab_arch_is_x86_64"
+    fn probe_shim_c(so_path: std.ffi.CStr, elf_path: std.ffi.CStr) -> i32 = "fontlab_probe_shim"
+    fn probe_shim_batch_c(so_path: std.ffi.CStr, paths_nl: std.ffi.CStr, warm: i32, @ptr mut out: [i32], max_n: i32) -> i32 = "fontlab_probe_shim_batch"
+    fn killpg_c(pid: i32, sig: i32) -> i32 = "fontlab_killpg"
+    fn isatty_c(fd: i32) -> i32 = "fontlab_isatty"
+    fn term_enter_raw_c() -> i32 = "fontlab_term_enter_raw"
+    fn term_leave_raw_c() -> i32 = "fontlab_term_leave_raw"
+    fn term_size_c(mut rows: i32, mut cols: i32) -> i32 = "fontlab_term_size"
+    fn term_read_key_c(timeout_ms: i32) -> i32 = "fontlab_term_read_key"
+    fn pid_maps_shim_c(maps_path: std.ffi.CStr) -> i32 = "fontlab_pid_maps_shim"
+    fn real_pango_path_c(@ptr mut out: [u8], cap: i32) -> i32 = "fontlab_real_pango_path"
+    fn proxy_in_ldcache_c(proxy_so: std.ffi.CStr) -> i32 = "fontlab_proxy_in_ldcache"
+    fn home_dir_c(@ptr mut out: [u8], cap: i32) -> i32 = "fontlab_home_dir"
+    fn discover_apps_c(roots_spec: std.ffi.CStr, @ptr mut out: [u8], cap: i32) -> i32 = "fontlab_discover_apps"
+    fn bg_spawn3_c(prog: std.ffi.CStr, a1: std.ffi.CStr, a2: std.ffi.CStr) -> i32 = "fontlab_bg_spawn3"
+    fn bg_collect_c(slot: i32, @ptr mut out: [u8], cap: i32) -> i32 = "fontlab_bg_collect"
+}
+
+pub const KEY_NONE: i32 = -1
+pub const KEY_RESIZE: i32 = -2
+pub const KEY_EOF: i32 = -3
+pub const KEY_UP: i32 = 1001
+pub const KEY_DOWN: i32 = 1002
+pub const KEY_LEFT: i32 = 1003
+pub const KEY_RIGHT: i32 = 1004
+pub const KEY_BTAB: i32 = 1005
+pub const KEY_DELETE: i32 = 1006
+pub const KEY_HOME: i32 = 1007
+pub const KEY_END: i32 = 1008
+pub const KEY_PGUP: i32 = 1009
+pub const KEY_PGDN: i32 = 1010
+
+pub fn chmod(path: str, mode: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Sys.chmod_c(cs, mode) == 0
+    }
+}
+
+pub fn getuid() -> u32 needs { Sys } {
+    Sys.getuid_c()
+}
+
+pub fn stat_uid(path: str) -> Option<u32> needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let r = Sys.stat_uid_c(cs)
+        if r < 0 { .None } else { .Some(r.to_u32()) }
+    }
+}
+
+pub fn access_writable(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Sys.access_w_c(cs) != 0
+    }
+}
+
+pub fn arch_is_x86_64() -> bool needs { Sys } {
+    Sys.arch_is_x86_64_c() != 0
+}
+
+pub fn probe_shim(so_path: str, elf_path: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let so = std.ffi.CStr.from_str(so_path) catch { std.Malformed { .. } => return -100 }
+        let elf = std.ffi.CStr.from_str(elf_path) catch { std.Malformed { .. } => return -1 }
+        Sys.probe_shim_c(so, elf)
+    }
+}
+
+pub fn probe_shim_batch(so_path: str, elf_paths: [str], warm: bool) -> Vec<i32> needs { Sys } {
+    if elf_paths.is_empty() {
+        return []
+    }
+    let out: Vec<i32> = Vec.filled(elf_paths.len(), -1)
+    let joined = std.bytes.Bytes.new()
+    for i in 0..elf_paths.len() {
+        if i > 0 { joined.push_byte('\n') }
+        joined.push_str(elf_paths[i])
+    }
+    provide { std.mem.Arena } {
+        let so = std.ffi.CStr.from_str(so_path) catch { std.Malformed { .. } => return Vec.filled(elf_paths.len(), -100) }
+        let ps = std.ffi.CStr.from_str(joined.into_str_lossy()) catch { std.Malformed { .. } => return out }
+        let _ = Sys.probe_shim_batch_c(so, ps, if warm { 1 } else { 0 }, mut out, elf_paths.len().to_i32())
+    }
+    out
+}
+
+pub fn killpg(pid: i32, sig: i32) -> bool needs { Sys } {
+    Sys.killpg_c(pid, sig) == 0
+}
+
+pub fn isatty(fd: i32) -> bool needs { Sys } {
+    Sys.isatty_c(fd) != 0
+}
+
+pub fn term_enter_raw() -> bool needs { Sys } {
+    Sys.term_enter_raw_c() == 0
+}
+
+pub fn term_leave_raw() -> bool needs { Sys } {
+    Sys.term_leave_raw_c() == 0
+}
+
+pub fn term_size() -> (i32, i32) needs { Sys } {
+    let rows: i32 = 24
+    let cols: i32 = 80
+    let _ = Sys.term_size_c(mut rows, mut cols)
+    (rows, cols)
+}
+
+pub fn term_read_key(timeout_ms: i32) -> i32 needs { Sys } {
+    Sys.term_read_key_c(timeout_ms)
+}
+
+pub fn pid_maps_shim_flags(maps_path: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(maps_path) catch { std.Malformed { .. } => return 0 }
+        Sys.pid_maps_shim_c(p)
+    }
+}
+
+pub fn real_pango_path() -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Sys.real_pango_path_c(mut buf, 256)
+    if n <= 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0..n.to_u64()])
+    .Some(out.into_str_lossy())
+}
+
+pub fn proxy_in_ldcache(proxy_so: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(proxy_so) catch { std.Malformed { .. } => return false }
+        Sys.proxy_in_ldcache_c(p) != 0
+    }
+}
+
+pub fn home_dir() -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = Sys.home_dir_c(mut buf, 1024)
+    if n <= 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0..n.to_u64()])
+    .Some(out.into_str_lossy())
+}
+
+pub fn discover_apps_native(roots_spec: str) -> str needs { Sys } {
+    let cap: i32 = 65536
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0u8)
+    let n = provide { std.mem.Arena } {
+        let spec = std.ffi.CStr.from_str(roots_spec) catch { std.Malformed { .. } => return "" }
+        Sys.discover_apps_c(spec, mut buf, cap)
+    }
+    if n <= 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0..n.to_u64()])
+    out.into_str_lossy()
+}
+
+pub fn bg_spawn3(prog: str, a1: str, a2: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(prog) catch { std.Malformed { .. } => return -1 }
+        let s1 = std.ffi.CStr.from_str(a1) catch { std.Malformed { .. } => return -1 }
+        let s2 = std.ffi.CStr.from_str(a2) catch { std.Malformed { .. } => return -1 }
+        Sys.bg_spawn3_c(p, s1, s2)
+    }
+}
+
+pub fn bg_collect(slot: i32) -> Option<str> needs { Sys } {
+    if slot < 0 {
+        return .None
+    }
+    let cap: i32 = 65536
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0u8)
+    let n = Sys.bg_collect_c(slot, mut buf, cap)
+    if n < 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0..n.to_u64()])
+    .Some(out.into_str_lossy())
+}

@@ -1,0 +1,20 @@
+namespace fontlab
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontlab.posix.Sys } {
+        let args = std.os.args()
+        if args.len() == 1 {
+            let a = args[0]
+            if a == "-h" || a == "--help" || a == "help" {
+                fontlab.cli.print_usage()
+                return 0
+            }
+            if a == "-V" || a == "--version" || a == "version" {
+                std.sys.Stdio.write_out(std.bytes.of_str("fontlab ${fontlab.version.VERSION}\n")) catch { std.sys.IoError { .. } => () }
+                return 0
+            }
+        }
+        let p = fontlab.paths.from_env()
+        fontlab.cli.run(p, args)
+    }
+}

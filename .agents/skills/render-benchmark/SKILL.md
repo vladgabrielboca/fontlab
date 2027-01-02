@@ -17,13 +17,16 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
 
 ### Headless Chromium (Fontations)
 
-- Remove `LD_PRELOAD` from the browser's environment (`env -u LD_PRELOAD ...`). The login session preloads fontlab's shim into every process, and with it the browser reads the user's live `chromium-text.conf` and `chromium-fonts.conf`. Get the browser with `python3 -c 'from fontlab import chromium; print(chromium.browser())'` from the repo root (on this machine `/usr/bin/brave-origin`; `/usr/bin/chromium` is not installed).
+- Remove `LD_PRELOAD` from the browser's environment (`env -u LD_PRELOAD ...`). The login session preloads fontlab's shim into every process, and with it the browser reads the user's live `chromium-text.conf` and `chromium-fonts.conf`. Use `/usr/bin/brave-origin` on this machine (`/usr/bin/chromium` is not installed).
 - Set `TMPDIR=/tmp` and `XDG_RUNTIME_DIR=/tmp`. Longer temp paths crash Chromium with `FATAL: process_singleton_posix.cc: Socket path too long`.
-- Mirror `fontlab.preview.compare_setup()` in your temp dir:
+- Mirror Blood `preview.compare_setup()` in your temp dir:
   - Build or symlink only the font files needed for the test into `<tmp>/fonts/<family>/`.
-  - Write `<tmp>/render.conf`, `<tmp>/web.conf`, and `<tmp>/fonts.conf` via `chromium.private_fonts_conf(rules, user_confs=[...], preview_fonts=font_dir)` (the way `preview.compare_setup()` does it).
+  - Write `<tmp>/render.conf` and `<tmp>/web.conf` from `fontconfig.confs()`, and `<tmp>/fonts.conf` via `chromium_conf.private_fonts_conf()` (the way `preview.compare_setup()` does it).
   - Run `fc-cache <font_dir>` with `FONTCONFIG_FILE=<tmp>/fonts.conf`.
-  - Pop `LD_PRELOAD` and `FONTLAB_TEXT_CONF` from `env`. When testing non-default `contrast`/`gamma`, write `<tmp>/chromium-text.conf`, and set `FONTLAB_TEXT_CONF` and `LD_PRELOAD=~/.local/share/fontlab/runtime/fontlab-text-shim.so`. The shim adds `--text-contrast`/`--text-gamma` itself.
+- Pop `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `FONTLAB_TEXT_CONF` from `env`.
+  - To test the OS-wide `libpango-1.0.so.0` proxy without installing it system-wide, set `LD_LIBRARY_PATH=$PWD/chromium` (with `LD_PRELOAD` unset) and `FONTLAB_TEXT_CONF=<tmp>/chromium-text.conf`.
+  - To test the rootless `LD_PRELOAD` fallback, set `LD_PRELOAD=$PWD/chromium/fontlab-text-shim.so` and `FONTLAB_TEXT_CONF=<tmp>/chromium-text.conf`.
+- Launch with `start_new_session=True` and terminate the whole process group (`os.killpg(p.pid, signal.SIGTERM)` -> `SIGKILL`), because `/usr/bin/brave-origin` is a wrapper script. Confirm no `--headless` processes remain.
 - Pass `--headless=new --no-first-run --no-default-browser-check --disable-extensions --hide-scrollbars --force-device-scale-factor=1 --window-size=640,460 --user-data-dir=<tmp>/profile --remote-debugging-port=<port> about:blank` and capture via CDP `Page.captureScreenshot` (keep viewport height `>= 120px`; Brave's `--screenshot` hangs on `chrome://brave-origin-startup/`). Set `FONTLAB_SHIM_DEBUG=1` when verifying that the shim attached and rasterized glyphs.
 - Run a quick 3-config probe first (baseline, high gamma, heavier weight) to confirm the knobs actually change pixels before launching a large sweep.
 
@@ -32,7 +35,7 @@ Use this procedure whenever you compare visual or pixel-level rendering changes 
 - Run Firefox or Zen (`/opt/zen-browser-bin/zen-bin`) with `--headless --no-remote --profile <tmp>/profile --window-size=640,460 --screenshot=<out.png> file://<html_path>`.
 - Write `user_pref("layout.css.devPixelsPerPx", "1.0");` to `<tmp>/profile/user.js`.
 - Set `MOZ_DISABLE_CONTENT_SANDBOX=1` so the isolated `FONTCONFIG_FILE` and `FREETYPE_PROPERTIES` reach content processes, and unset `LD_PRELOAD` and `FONTLAB_TEXT_CONF`.
-- Use `fontlab.desktop.FREETYPE` strings (`"all"`, `"strong"`, or `"truetype:interpreter-version=35"`) for `FREETYPE_PROPERTIES`.
+- Use `desktop.freetype_properties(p, st)` for `freetype_darkening` choices (`keep`, `off`, `cff`, `all`, `strong`, `strong_small`), and append raw properties like `truetype:interpreter-version=35` directly when testing bytecode hinting.
 
 ## Test page
 

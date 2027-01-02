@@ -1,0 +1,1937 @@
+namespace fontlab.tui
+
+pub const LOGO0: str = "█▀▀ █▀█ █▄ █ ▀█▀ █   ▄▀█ █▄▄"
+pub const LOGO1: str = "█▀  █▄█ █ ▀█  █  █▄▄ █▀█ █▄█"
+pub const TAB0: str = "Settings"
+pub const TAB1: str = "Fonts"
+pub const TAB2: str = "Apps"
+pub const LABEL_W: u64 = 26
+pub const VALUE_COL: u64 = 4 + LABEL_W
+pub const HELP_LINES: u64 = 3
+pub const FOOTER_ROWS: u64 = HELP_LINES + 8
+pub const DEBOUNCE_MS: u64 = 350
+pub const LIST_START: u64 = 6
+
+priv const RESET: str = "\x1b[0m"
+priv const CLEAR_EOL: str = "\x1b[K"
+priv const HIDE_CURSOR: str = "\x1b[?25l"
+priv const SHOW_CURSOR: str = "\x1b[?25h"
+priv const ENTER_ALT: str = "\x1b[?1049h"
+priv const LEAVE_ALT: str = "\x1b[?1049l"
+
+priv struct AppInfo {
+    key: str
+    name: str
+    path: Option<str>
+    custom: bool
+}
+
+priv enum Entry {
+    Heading(str)
+    Spacer
+    Setting(u64)
+    Package(u64)
+    App(AppInfo)
+}
+
+priv struct Screen {
+    p: fontlab.paths.Paths
+    state: Map<str, str>
+    ctx: fontlab.availability.Context
+    settings: Vec<fontlab.settings.Setting>
+    packages: Vec<fontlab.packages.PackageInfo>
+    blockers: Map<str, str>
+    settings_rows: Vec<Entry>
+    package_rows: Vec<Entry>
+    app_rows: Vec<Entry>
+    tab: u64
+    cursors: [u64; 3]
+    tops: [u64; 3]
+    discovered_apps: Vec<fontlab.chromium_inspect.DiscoveredApp>
+    excluded: Vec<str>
+    apps_loaded: bool
+    message: str
+    status: str
+    error: Option<str>
+    notices: Vec<str>
+    busy: bool
+    pending_apply: bool
+    apply_due_ms: u64
+    shell_stale: bool
+    preview_on: bool
+    preview: fontlab.preview.PreviewHandle
+    compare: fontlab.preview.PreviewHandle
+    compare_name: str
+    global_keys: str
+}
+
+// --- small text/ansi helpers -------------------------------------------------
+
+priv fn write_raw(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn char_len(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b & 0xC0) != 0x80 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn clip_chars(s: str, max_chars: u64) -> str {
+    if char_len(s) <= max_chars {
+        return s.clone()
+    }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b & 0xC0) != 0x80 {
+            if count == max_chars {
+                return s[0..i].clone()
+            }
+            count += 1
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+priv fn sanitize_display(s: str) -> str {
+    let dirty = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            dirty = true
+            break
+        }
+    }
+    if !dirty {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn pad_clip(s: str, width: u64) -> str {
+    let out = clip_chars(sanitize_display(s), width)
+    let n = char_len(out)
+    let i = n
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn ansi(code: str, text: str) -> str {
+    "\x1b[${code}m${text}$RESET"
+}
+
+priv fn put_seg(mut line: str, mut col: u64, max_w: u64, text: str, style: str) {
+    if col >= max_w || text.is_empty() {
+        return
+    }
+    let clean = sanitize_display(text)
+    let clipped = clip_chars(clean, max_w - col)
+    if clipped.is_empty() {
+        return
+    }
+    if style.is_empty() {
+        line.push(clipped)
+    } else {
+        line.push(ansi(style, clipped))
+    }
+    col += char_len(clipped)
+}
+
+priv fn pad_col(mut line: str, mut col: u64, max_w: u64, target: u64) {
+    let stop = if target > max_w { max_w } else { target }
+    while col < stop {
+        line.push(" ")
+        col += 1
+    }
+}
+
+priv fn emit_row(mut frame: str, row: u64, content: str) {
+    frame.push("\x1b[${row + 1};1H")
+    frame.push(content)
+    frame.push("$RESET$CLEAR_EOL")
+}
+
+priv fn frame_width(cw: i32) -> u64 {
+    if cw < 1 { 80 } else { cw.to_u64() }
+}
+
+priv fn frame_height(rh: i32) -> u64 {
+    if rh < 1 { 24 } else { rh.to_u64() }
+}
+
+priv fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let cur = ""
+    let cur_len: u64 = 0
+    let w = if width < 1 { 1 } else { width }
+    for word in text.split(" ") {
+        if word.is_empty() {
+            continue
+        }
+        let wlen = char_len(word)
+        if cur_len == 0 {
+            cur = word.clone()
+            cur_len = wlen
+        } else if cur_len + 1 + wlen <= w {
+            cur.push(" ")
+            cur.push(word)
+            cur_len += 1 + wlen
+        } else {
+            lines.push(cur.clone())
+            cur = word.clone()
+            cur_len = wlen
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur)
+    }
+    lines
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn read_key_blocking() -> i32 needs { fontlab.posix.Sys } {
+    loop {
+        let k = fontlab.posix.term_read_key(100)
+        if k != fontlab.posix.KEY_NONE {
+            return k
+        }
+    }
+}
+
+priv fn tab_title(i: u64) -> str {
+    match i {
+        0 => TAB0.clone()
+        1 => TAB1.clone()
+        _ => TAB2.clone()
+    }
+}
+
+// --- state/context helpers ---------------------------------------------------
+
+priv fn build_settings_rows(settings: Vec<fontlab.settings.Setting>) -> Vec<Entry> {
+    let rows: Vec<Entry> = []
+    let group = ""
+    let idx: u64 = 0
+    for s in settings {
+        if s.group != group {
+            if !rows.is_empty() {
+                rows.push(.Spacer)
+            }
+            group = s.group.clone()
+            rows.push(.Heading(group.clone()))
+        }
+        rows.push(.Setting(idx))
+        idx += 1
+    }
+    rows
+}
+
+priv fn build_package_rows(packages: Vec<fontlab.packages.PackageInfo>) -> Vec<Entry> {
+    let rows: Vec<Entry> = []
+    rows.push(.Heading("Main fonts"))
+    let idx: u64 = 0
+    for p in packages {
+        if !p.optional {
+            rows.push(.Package(idx))
+        }
+        idx += 1
+    }
+    rows.push(.Spacer)
+    rows.push(.Heading("Optional"))
+    idx = 0
+    for p in packages {
+        if p.optional {
+            rows.push(.Package(idx))
+        }
+        idx += 1
+    }
+    rows
+}
+
+priv fn entry_is_heading(e: Entry) -> bool {
+    match e {
+        .Heading(_) => true
+        .Spacer => true
+        _ => false
+    }
+}
+
+priv fn entry_is_app(e: Entry) -> bool {
+    match e {
+        .App(_) => true
+        _ => false
+    }
+}
+
+priv fn Screen.refresh_ctx(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys } {
+    s.ctx = fontlab.availability.detect(s.p)
+    let blockers: Map<str, str> = Map.new()
+    let pkgs = s.packages.clone()
+    for pkg in pkgs {
+        match fontlab.packages.blocker(s.p, pkg.id) {
+            .Some(reason) => blockers.insert(pkg.id.clone(), reason)
+            .None => ()
+        }
+    }
+    s.blockers = blockers
+}
+
+priv fn Screen.row_count(s: Screen) -> u64 {
+    match s.tab {
+        0 => s.settings_rows.len()
+        1 => s.package_rows.len()
+        _ => s.app_rows.len()
+    }
+}
+
+priv fn Screen.row_at(s: Screen, idx: u64) -> Option<Entry> {
+    match s.tab {
+        0 => s.settings_rows.get_cloned(idx)
+        1 => s.package_rows.get_cloned(idx)
+        _ => s.app_rows.get_cloned(idx)
+    }
+}
+
+priv fn Screen.row_is_heading(s: Screen, idx: u64) -> bool {
+    let opt = match s.tab {
+        0 => s.settings_rows.get_view(idx)
+        1 => s.package_rows.get_view(idx)
+        _ => s.app_rows.get_view(idx)
+    }
+    match opt {
+        .Some(e) => entry_is_heading(e)
+        .None => false
+    }
+}
+
+priv fn Screen.selected_entry(s: Screen) -> Option<Entry> {
+    let cur = s.cursors[s.tab]
+    s.row_at(cur)
+}
+
+priv fn Screen.lock_reason(s: Screen, setting: fontlab.settings.Setting) -> Option<str> {
+    match s.ctx.setting_blocker(setting) {
+        .Some(reason) => {
+            let needs_list = fontlab.availability.needs(setting)
+            let tab_hint = true
+            for n in needs_list {
+                if n == "shim" {
+                    tab_hint = false
+                }
+            }
+            if tab_hint {
+                .Some("$reason (Tab: Fonts)")
+            } else {
+                .Some(reason)
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn Screen.request_apply(mut s: Screen) needs { std.sys.Clock } {
+    s.pending_apply = true
+    s.apply_due_ms = now_ms() + DEBOUNCE_MS
+}
+
+priv fn Screen.scan_apps(mut s: Screen, force: bool) needs { std.sys.Fs, fontlab.posix.Sys } {
+    if s.apps_loaded && !force {
+        return
+    }
+    let found = fontlab.chromium_inspect.discover_apps(s.p, .None)
+    s.discovered_apps = found
+    s.apps_loaded = true
+    s.rebuild_apps_tab(.None)
+}
+
+priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { std.sys.Fs } {
+    let want_key: Option<str> = match select_key {
+        .Some(k) => .Some(k.clone()),
+        .None => {
+            let cur = s.cursors[2]
+            if cur >= s.app_rows.len() {
+                .None
+            } else {
+                match s.app_rows.get_cloned(cur) {
+                    .Some(e) => match e {
+                        .App(app) => .Some(app.key),
+                        _ => .None
+                    },
+                    .None => .None
+                }
+            }
+        }
+    }
+    let rows: Vec<Entry> = []
+    let matched: Set<str> = Set.new()
+    let discovered = s.discovered_apps.clone()
+    if !discovered.is_empty() {
+        rows.push(.Heading("Detected apps"))
+        for app in discovered {
+            rows.push(.App(AppInfo {
+                key: app.label.clone(),
+                name: app.label.clone(),
+                path: .Some(app.binary.clone()),
+                custom: false,
+            }))
+            let matches = fontlab.chromium_inspect.matching_exclude_entries(
+                s.p, app.label, .Some(app.binary.clone()), .Some(s.excluded.clone()))
+            for m in matches {
+                matched.insert(m.clone())
+            }
+        }
+    }
+    let excluded = s.excluded.clone()
+    let custom_entries: Vec<str> = []
+    for entry in excluded {
+        if !matched.contains(entry.clone()) {
+            custom_entries.push(entry.clone())
+        }
+    }
+    if !custom_entries.is_empty() {
+        if !rows.is_empty() {
+            rows.push(.Spacer)
+        }
+        rows.push(.Heading("Custom exclusions"))
+        for entry in custom_entries {
+            rows.push(.App(AppInfo {
+                key: entry.clone(),
+                name: entry.clone(),
+                path: .None,
+                custom: true,
+            }))
+        }
+    }
+    s.app_rows = rows
+    let selectable: Vec<u64> = []
+    for i in 0..s.app_rows.len() {
+        let is_app = match s.app_rows.get_view(i) {
+            .Some(e) => entry_is_app(e),
+            .None => false
+        }
+        if is_app {
+            selectable.push(i)
+        }
+    }
+    if selectable.is_empty() {
+        s.cursors[2] = 0
+        s.tops[2] = 0
+        return
+    }
+    if want_key is .Some(key) {
+        for i in selectable {
+            match s.app_rows.get_cloned(i) {
+                .Some(e) => match e {
+                    .App(app) => {
+                        if app.key == key {
+                            s.cursors[2] = i
+                            return
+                        }
+                    }
+                    _ => ()
+                },
+                .None => ()
+            }
+        }
+    }
+    let old_pos = s.cursors[2]
+    let chosen = selectable[0]
+    let chosen_d = if chosen > old_pos { chosen - old_pos } else { old_pos - chosen }
+    let best = chosen
+    let best_diff = chosen_d
+    for cand in selectable {
+        let diff = if cand > old_pos { cand - old_pos } else { old_pos - cand }
+        if diff < best_diff {
+            best_diff = diff
+            best = cand
+        }
+    }
+    s.cursors[2] = best
+}
+
+// --- initialisation ----------------------------------------------------------
+
+priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { fontlab.state.StateError } {
+    let state = fontlab.state.load(p)?
+    let settings_list = fontlab.settings.all()
+    let packages_list = fontlab.packages.all()
+    let settings_rows = build_settings_rows(settings_list)
+    let package_rows = build_package_rows(packages_list)
+    let has_shell_restart = fontlab.desktop.shell_restart_available()
+    let gk = "tab switch tab  p preview  c compare  s save  o open  "
+    if has_shell_restart {
+        gk.push("b restart shell  ")
+    }
+    gk.push("! sudo  q quit")
+    let preview = fontlab.preview.new_handle("preview")
+    let compare = fontlab.preview.new_handle("compare")
+    let excluded = fontlab.chromium_inspect.load_excluded(p)
+    let s = Screen {
+        p: p.clone(),
+        state: state,
+        ctx: fontlab.availability.detect(p),
+        settings: settings_list,
+        packages: packages_list,
+        blockers: Map.new(),
+        settings_rows: settings_rows,
+        package_rows: package_rows,
+        app_rows: [],
+        tab: 0,
+        cursors: [1, 1, 0],
+        tops: [0, 0, 0],
+        discovered_apps: [],
+        excluded: excluded,
+        apps_loaded: false,
+        message: "",
+        status: "ready",
+        error: .None,
+        notices: [],
+        busy: false,
+        pending_apply: true,
+        apply_due_ms: now_ms() + DEBOUNCE_MS,
+        shell_stale: false,
+        preview_on: false,
+        preview: preview,
+        compare: compare,
+        compare_name: "",
+        global_keys: gk,
+    }
+    s.refresh_ctx()
+    s.rebuild_apps_tab(.None)
+    s
+}
+
+// --- drawing -----------------------------------------------------------------
+
+priv fn Screen.help_info(s: Screen, width: u64) -> (Vec<str>, str, Option<str>) needs { std.sys.Fs } {
+    let text = ""
+    let extra = ""
+    let warn: Option<str> = .None
+    let selected = s.selected_entry()
+    if selected is .Some(entry) {
+        match entry {
+            .Setting(idx) => {
+                match s.settings.get_cloned(idx) {
+                    .Some(setting) => {
+                        text = setting.help.clone()
+                        extra = "Affects: ${setting.affects}."
+                        warn = s.lock_reason(setting)
+                    }
+                    .None => ()
+                }
+            }
+            .Package(idx) => {
+                match s.packages.get_cloned(idx) {
+                    .Some(pkg) => {
+                        text = pkg.summary.clone()
+                        let got = fontlab.availability.unlocks(pkg.id)
+                        if got.is_empty() {
+                            extra = "Works by itself, no setting to change."
+                        } else {
+                            extra = "Unlocks: ${std.text.join(got, ", ")}."
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .App(app) => {
+                let app_path: Option<str> = if app.custom && app.key.contains("/") {
+                    .Some(app.key.clone())
+                } else {
+                    app.path.clone()
+                }
+                if fontlab.chromium_inspect.is_excluded(s.p, app.name, app_path, .Some(s.excluded.clone())) {
+                    text = "Excluded from the Chromium shim. Restart the app for changes to take effect."
+                } else {
+                    text = "Active under the Chromium shim. Press Enter or Space to exclude this app."
+                }
+                match app.path {
+                    .Some(path) => extra = "Path: $path",
+                    .None => extra = "Saved in ${s.p.chromium_exclude()}"
+                }
+                if !s.ctx.shim {
+                    warn = .Some("Chromium shim not installed (./install.sh)")
+                }
+            }
+            .Heading(_) => {
+                text = "Exclude specific Chromium, Electron, or CEF apps from the Chromium FreeType shim (saved in chromium-exclude, untouched by presets)."
+                extra = "Press a to add an executable name (e.g. 1password) or full path."
+                if !s.ctx.shim {
+                    warn = .Some("Chromium shim not installed (./install.sh)")
+                }
+            }
+            .Spacer => ()
+        }
+    } else {
+        text = "Exclude specific Chromium, Electron, or CEF apps from the Chromium FreeType shim (saved in chromium-exclude, untouched by presets)."
+        extra = "Press a to add an executable name (e.g. 1password) or full path."
+        if !s.ctx.shim {
+            warn = .Some("Chromium shim not installed (./install.sh)")
+        }
+    }
+    let wrapped = wrap_text(text, width)
+    let lines: Vec<str> = []
+    let n = if wrapped.len() > HELP_LINES { HELP_LINES } else { wrapped.len() }
+    for i in 0..n {
+        if i == HELP_LINES - 1 && wrapped.len() > HELP_LINES {
+            let raw = wrapped[i]
+            let cut = if width > 1 { width - 1 } else { 0 }
+            let clipped = clip_chars(raw, cut)
+            lines.push("$clipped…")
+        } else {
+            lines.push(wrapped[i].clone())
+        }
+    }
+    (lines, extra, warn)
+}
+
+priv fn Screen.draw_setting_line(s: Screen, setting: fontlab.settings.Setting, selected: bool, max_w: u64) -> str {
+    let line = ""
+    let col: u64 = 0
+    pad_col(mut line, mut col, max_w, 2)
+    let cursor = if selected { "▸ " } else { "  " }
+    let locked = s.lock_reason(setting)
+    let label_style = if selected {
+        "1;36"
+    } else if locked.is_some() {
+        "2"
+    } else {
+        ""
+    }
+    put_seg(mut line, mut col, max_w, "$cursor${setting.label}", label_style)
+    pad_col(mut line, mut col, max_w, VALUE_COL)
+    let value = s.state.get(setting.key) ?? setting.default
+    if locked is .Some(_) {
+        put_seg(mut line, mut col, max_w, "  $value", "2")
+        let note = if value == setting.default {
+            "locked"
+        } else {
+            "locked, using ${setting.default}"
+        }
+        pad_col(mut line, mut col, max_w, VALUE_COL + char_len(value) + 4)
+        put_seg(mut line, mut col, max_w, note, "2;33")
+        return line
+    }
+    let usable = s.ctx.choices(setting)
+    let found_idx: i64 = -1
+    let j: u64 = 0
+    while j < usable.len() {
+        if usable[j] == value {
+            found_idx = j.to_i64()
+            break
+        }
+        j += 1
+    }
+    let left = if found_idx > 0 { "‹" } else { " " }
+    let right = if found_idx >= 0 && found_idx < usable.len().to_i64() - 1 { "›" } else { " " }
+    let changed = value != setting.default
+    let value_style = if changed && selected {
+        "1;36"
+    } else if changed {
+        "1"
+    } else if selected {
+        "36"
+    } else {
+        ""
+    }
+    put_seg(mut line, mut col, max_w, "$left $value $right", value_style)
+    if changed {
+        pad_col(mut line, mut col, max_w, VALUE_COL + char_len(value) + 5)
+        put_seg(mut line, mut col, max_w, "default ${setting.default}", "2")
+    }
+    line
+}
+
+priv fn Screen.draw_package_line(s: Screen, pkg: fontlab.packages.PackageInfo, selected: bool, max_w: u64) -> str {
+    let line = ""
+    let col: u64 = 0
+    pad_col(mut line, mut col, max_w, 2)
+    let cursor = if selected { "▸ " } else { "  " }
+    let label_style = if selected { "1;36" } else { "" }
+    put_seg(mut line, mut col, max_w, "$cursor${pkg.name}", label_style)
+    pad_col(mut line, mut col, max_w, VALUE_COL)
+    match s.ctx.manifests.get_view(pkg.id) {
+        .Some(m) => put_seg(mut line, mut col, max_w, "✓ $m", "32")
+        .None => match s.blockers.get_view(pkg.id) {
+            .Some(b) => put_seg(mut line, mut col, max_w, "  $b", "2")
+            .None => put_seg(mut line, mut col, max_w, "  not installed", "2")
+        }
+    }
+    line
+}
+
+priv fn Screen.draw_app_line(s: Screen, app: AppInfo, selected: bool, max_w: u64) -> str needs { std.sys.Fs } {
+    let line = ""
+    let col: u64 = 0
+    pad_col(mut line, mut col, max_w, 2)
+    let cursor = if selected { "▸ " } else { "  " }
+    let label_style = if selected { "1;36" } else { "" }
+    put_seg(mut line, mut col, max_w, "$cursor${app.name}", label_style)
+    pad_col(mut line, mut col, max_w, VALUE_COL)
+    let app_path: Option<str> = if app.custom && app.key.contains("/") {
+        .Some(app.key.clone())
+    } else {
+        app.path.clone()
+    }
+    let excluded = fontlab.chromium_inspect.is_excluded(s.p, app.name, app_path, .Some(s.excluded.clone()))
+    if excluded {
+        put_seg(mut line, mut col, max_w, "✗ excluded", "33")
+        if app.custom {
+            pad_col(mut line, mut col, max_w, VALUE_COL + 12)
+            put_seg(mut line, mut col, max_w, "custom", "2")
+        }
+    } else {
+        put_seg(mut line, mut col, max_w, "✓ active", "32")
+    }
+    line
+}
+
+priv fn Screen.draw_entry_line(s: Screen, entry: Entry, selected: bool, max_w: u64) -> str needs { std.sys.Fs } {
+    match entry {
+        .Heading(text) => {
+            let line = ""
+            let col: u64 = 0
+            pad_col(mut line, mut col, max_w, 2)
+            let upper = std.text.ascii_upper_str(text)
+            put_seg(mut line, mut col, max_w, upper, "1;2")
+            line
+        }
+        .Spacer => ""
+        .Setting(idx) => match s.settings.get_cloned(idx) {
+            .Some(setting) => s.draw_setting_line(setting, selected, max_w),
+            .None => ""
+        },
+        .Package(idx) => match s.packages.get_cloned(idx) {
+            .Some(pkg) => s.draw_package_line(pkg, selected, max_w),
+            .None => ""
+        },
+        .App(app) => s.draw_app_line(app, selected, max_w),
+    }
+}
+
+priv fn Screen.keys_text(s: Screen) -> str {
+    let entry_opt = s.selected_entry()
+    if s.tab == 2 {
+        if entry_opt is .Some(entry) {
+            match entry {
+                .App(_) => return "↑↓ move  enter/space toggle  a add custom  x remove  r rescan",
+                _ => ()
+            }
+        }
+        return "a add custom  r rescan"
+    }
+    if entry_opt is .Some(entry) {
+        match entry {
+            .Package(idx) => match s.packages.get_view(idx) {
+                .Some(pkg) => {
+                    let installed = s.ctx.manifests.contains_str(pkg.id)
+                    if installed {
+                        return "↑↓ move  enter update/remove  x remove"
+                    }
+                    return "↑↓ move  enter install"
+                }
+                .None => ()
+            },
+            .Setting(idx) => match s.settings.get_view(idx) {
+                .Some(setting) => {
+                    if s.lock_reason(setting).is_some() {
+                        return "↑↓ move  r default"
+                    }
+                }
+                .None => ()
+            },
+            _ => ()
+        }
+    }
+    "↑↓ move  ←→ change  enter pick  r default"
+}
+
+priv fn viewport_metrics(h: u64) -> (bool, u64, u64) {
+    // Full footer requires LIST_START + FOOTER_ROWS + 1 rows; otherwise reserve 1 bottom
+    // row for compact status/errors when there is room below the header.
+    let show_footer = h >= LIST_START + FOOTER_ROWS + 1
+    let footer_top = if show_footer {
+        h - FOOTER_ROWS
+    } else if h > LIST_START + 1 {
+        h - 1
+    } else {
+        h
+    }
+    let list_h = if footer_top > LIST_START { footer_top - LIST_START } else { 0 }
+    (show_footer, footer_top, list_h)
+}
+
+priv fn Screen.render_text(s: Screen, rh: i32, cw: i32) -> str needs { std.sys.Fs } {
+    let h = frame_height(rh)
+    let w = frame_width(cw)
+    let max_w = if w > 1 { w - 1 } else { 1 }
+    let frame = ""
+
+    // Row 0 blank.
+    emit_row(mut frame, 0, "")
+
+    // Rows 1..2: text banner.
+    let row1 = ""
+    let c1: u64 = 0
+    pad_col(mut row1, mut c1, max_w, 2)
+    put_seg(mut row1, mut c1, max_w, LOGO0, "1;35")
+    if h > 1 {
+        emit_row(mut frame, 1, row1)
+    }
+    let row2 = ""
+    let c2: u64 = 0
+    pad_col(mut row2, mut c2, max_w, 2)
+    put_seg(mut row2, mut c2, max_w, LOGO1, "1;35")
+    if h > 2 {
+        emit_row(mut frame, 2, row2)
+    }
+    if h > 3 {
+        emit_row(mut frame, 3, "")
+    }
+
+    // Tabs row 4.
+    let tabs = ""
+    let ct: u64 = 0
+    pad_col(mut tabs, mut ct, max_w, 2)
+    let i: u64 = 0
+    while i < 3 {
+        let name = tab_title(i)
+        let name_len = char_len(name)
+        let x_before = ct
+        let style = if i == s.tab { "1;36;7" } else { "2" }
+        put_seg(mut tabs, mut ct, max_w, " $name ", style)
+        pad_col(mut tabs, mut ct, max_w, x_before + name_len + 3)
+        i += 1
+    }
+    if h > 4 {
+        emit_row(mut frame, 4, tabs)
+    }
+    if h > 5 {
+        emit_row(mut frame, 5, "")
+    }
+
+    let (show_footer, footer_top, list_h) = viewport_metrics(h)
+    let row_n = s.row_count()
+    if row_n == 0 && s.tab == 2 {
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        put_seg(mut line, mut col, max_w,
+            "No Chromium/Electron apps detected. Press a to add an executable name or path.", "2")
+        if LIST_START < footer_top {
+            emit_row(mut frame, LIST_START, line)
+        }
+        let i2: u64 = 1
+        while i2 < list_h {
+            let r = LIST_START + i2
+            if r < footer_top {
+                emit_row(mut frame, r, "")
+            }
+            i2 += 1
+        }
+    } else {
+        let cur = s.cursors[s.tab]
+        let top_now = s.tops[s.tab]
+        let i3: u64 = 0
+        while i3 < list_h {
+            let row_idx = top_now + i3
+            let line = ""
+            if row_idx < row_n {
+                if s.row_at(row_idx) is .Some(entry) {
+                    line = s.draw_entry_line(entry, row_idx == cur, max_w)
+                }
+            }
+            let screen_row = LIST_START + i3
+            if screen_row < footer_top {
+                emit_row(mut frame, screen_row, line)
+            }
+            i3 += 1
+        }
+    }
+
+    if !show_footer {
+        if footer_top < h {
+            let line = ""
+            let col: u64 = 0
+            pad_col(mut line, mut col, max_w, 2)
+            if s.error is .Some(err) {
+                put_seg(mut line, mut col, max_w, err, "31")
+            } else if !s.message.is_empty() {
+                put_seg(mut line, mut col, max_w, s.message, "36")
+            } else {
+                let prefix = if s.busy { "◌ " } else { "● " }
+                let style = if s.busy { "33" } else { "32" }
+                put_seg(mut line, mut col, max_w, "$prefix${s.status}", style)
+            }
+            emit_row(mut frame, footer_top, line)
+        }
+        return frame
+    }
+
+    // Footer.
+    let footer_y = footer_top
+    let divider = ""
+    let dcol: u64 = 0
+    pad_col(mut divider, mut dcol, max_w, 2)
+    let dash_n = if w > 4 { w - 4 } else { 0 }
+    put_seg(mut divider, mut dcol, max_w, repeat_str("─", dash_n), "2")
+    if footer_y < h {
+        emit_row(mut frame, footer_y, divider)
+    }
+
+    let help_w = if w > 4 { w - 4 } else { 20 }
+    let help_width = if help_w < 20 { 20 } else { help_w }
+    let (help_lines, extra, warn) = s.help_info(help_width)
+    let i4: u64 = 0
+    while i4 < HELP_LINES {
+        let r = footer_y + 1 + i4
+        if r < h {
+            if i4 < help_lines.len() {
+                let line = ""
+                let col: u64 = 0
+                pad_col(mut line, mut col, max_w, 2)
+                put_seg(mut line, mut col, max_w, help_lines[i4], "")
+                emit_row(mut frame, r, line)
+            } else {
+                emit_row(mut frame, r, "")
+            }
+        }
+        i4 += 1
+    }
+    let r_extra = footer_y + 1 + HELP_LINES
+    if r_extra < h {
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        put_seg(mut line, mut col, max_w, extra, "2")
+        emit_row(mut frame, r_extra, line)
+    }
+    let r_lock = footer_y + 2 + HELP_LINES
+    if r_lock < h {
+        if warn is .Some(warning) {
+            let line = ""
+            let col: u64 = 0
+            pad_col(mut line, mut col, max_w, 2)
+            put_seg(mut line, mut col, max_w, "Locked: $warning", "33")
+            emit_row(mut frame, r_lock, line)
+        } else {
+            emit_row(mut frame, r_lock, "")
+        }
+    }
+
+    let status_row = footer_y + 3 + HELP_LINES
+    if status_row < h {
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        if s.error is .Some(err) {
+            put_seg(mut line, mut col, max_w, err, "31")
+        } else {
+            let prefix = if s.busy { "◌ " } else { "● " }
+            let style = if s.busy { "33" } else { "32" }
+            put_seg(mut line, mut col, max_w, "$prefix${s.status}", style)
+        }
+        let preview_active = s.preview_on && s.preview.is_running()
+        let preview_text = if preview_active { "preview: on" } else { "preview: off" }
+        if s.compare.is_running() {
+            preview_text.push(", vs ${s.compare_name}")
+        }
+        let plen = char_len(preview_text)
+        let target = if w > plen + 2 { w - plen - 2 } else { 2 }
+        pad_col(mut line, mut col, max_w, target)
+        let pstyle = if preview_active { "36" } else { "2" }
+        put_seg(mut line, mut col, max_w, preview_text, pstyle)
+        emit_row(mut frame, status_row, line)
+    }
+
+    let n1 = footer_y + 4 + HELP_LINES
+    let n2 = footer_y + 5 + HELP_LINES
+    let i5: u64 = 0
+    while i5 < 2 {
+        let r = if i5 == 0 { n1 } else { n2 }
+        if r < h {
+            if i5 < s.notices.len() {
+                let line = ""
+                let col: u64 = 0
+                pad_col(mut line, mut col, max_w, 2)
+                put_seg(mut line, mut col, max_w, "! ${s.notices[i5]}", "33")
+                emit_row(mut frame, r, line)
+            } else {
+                emit_row(mut frame, r, "")
+            }
+        }
+        i5 += 1
+    }
+
+    let msg_row = if h >= 2 { h - 2 } else { 0 }
+    if msg_row < h {
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        let msg = if !s.message.is_empty() {
+            s.message.clone()
+        } else {
+            s.keys_text()
+        }
+        let style = if !s.message.is_empty() { "36" } else { "2" }
+        put_seg(mut line, mut col, max_w, msg, style)
+        emit_row(mut frame, msg_row, line)
+    }
+    let keys_row = if h >= 1 { h - 1 } else { 0 }
+    if keys_row < h {
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        put_seg(mut line, mut col, max_w, s.global_keys, "2")
+        emit_row(mut frame, keys_row, line)
+    }
+    frame
+}
+
+priv fn Screen.draw(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    let (rh, cw) = fontlab.posix.term_size()
+    let row_n = s.row_count()
+    if row_n > 0 {
+        let h = frame_height(rh)
+        let (_, _, list_h) = viewport_metrics(h)
+        if list_h > 0 {
+            let cur = s.cursors[s.tab]
+            let mut_top = s.tops[s.tab]
+            if cur < mut_top {
+                mut_top = cur
+            }
+            if cur >= mut_top + list_h {
+                mut_top = cur - list_h + 1
+            }
+            if mut_top > 0 && mut_top <= row_n && cur >= mut_top {
+                if s.row_is_heading(mut_top - 1) && cur - mut_top + 1 < list_h {
+                    mut_top -= 1
+                }
+            }
+            s.tops[s.tab] = mut_top
+        }
+    }
+    let frame = s.render_text(rh, cw)
+    write_raw(frame)
+}
+
+// --- popups ------------------------------------------------------------------
+
+priv fn popup_box_dims(cw: i32, rh: i32, content_w: u64, wanted_h: u64) -> (u64, u64, u64, u64) {
+    let h = frame_height(rh)
+    let w = frame_width(cw)
+    let max_box_w = if w > 4 { w - 4 } else if w >= 2 { w } else { 2 }
+    let box_w = content_w + 6
+    if box_w > max_box_w { box_w = max_box_w }
+    if box_w < 4 && max_box_w >= 4 { box_w = 4 }
+    let max_box_h = if h > 2 { h - 2 } else { h }
+    let box_h = wanted_h
+    if box_h > max_box_h { box_h = max_box_h }
+    if box_h < 2 && max_box_h >= 2 { box_h = 2 }
+    let row0 = if h > box_h { (h - box_h) / 2 } else { 0 }
+    let col0 = if w > box_w { (w - box_w) / 2 } else { 0 }
+    (box_w, box_h, row0, col0)
+}
+
+priv fn overlay_row(mut overlay: str, row: u64, col: u64, content: str) {
+    overlay.push("\x1b[${row + 1};${col + 1}H")
+    overlay.push(content)
+    overlay.push("$RESET")
+}
+
+priv fn draw_box_overlay(title: str, lines: [str], content_w: u64, sel: i64, top: u64) -> str needs { fontlab.posix.Sys } {
+    let wanted_h = lines.len() + 2
+    let (rh_h, cw_h) = fontlab.posix.term_size()
+    let (box_w, box_h, row0, col0) = popup_box_dims(cw_h, rh_h, content_w, wanted_h)
+    let inner = if box_w >= 2 { box_w - 2 } else { 0 }
+    let overlay = ""
+    let title_clipped = clip_chars(title, if inner > 4 { inner - 4 } else { 1 })
+    let tlen = char_len(title_clipped)
+    let rem = if inner > 3 + tlen { inner - 3 - tlen } else { 0 }
+    let top_content = "┌─ ${ansi("1;36", title_clipped)} ${repeat_str("─", rem)}┐"
+    overlay_row(mut overlay, row0, col0, top_content)
+    let visible = if box_h > 2 { box_h - 2 } else { 0 }
+    for i in 0..visible {
+        let idx = top + i
+        let content = if idx < lines.len() {
+            let raw = pad_clip(" ${lines[idx]}", inner)
+            if sel >= 0 && idx == sel.to_u64() {
+                "│${ansi("36;7", raw)}│"
+            } else {
+                "│${raw}│"
+            }
+        } else {
+            "│${pad_clip("", inner)}│"
+        }
+        overlay_row(mut overlay, row0 + 1 + i, col0, content)
+    }
+    overlay_row(mut overlay, row0 + 1 + visible, col0, "└${repeat_str("─", inner)}┘")
+    overlay
+}
+
+priv fn Screen.pick(mut s: Screen, title: str, choices: Vec<str>, current: Option<str>) -> Option<str> needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    if choices.is_empty() {
+        return .None
+    }
+    let sel: u64 = 0
+    if current is .Some(wanted) {
+        for i in 0..choices.len() {
+            if choices[i] == wanted {
+                sel = i
+                break
+            }
+        }
+    }
+    let max_content = char_len(title)
+    for c in choices {
+        let cl = char_len(c) + 1
+        if cl > max_content { max_content = cl }
+    }
+    let top: u64 = 0
+    loop {
+        let (rh, cw) = fontlab.posix.term_size()
+        let (_, box_h, _, _) = popup_box_dims(cw, rh, max_content, choices.len() + 2)
+        let visible = if box_h > 2 { box_h - 2 } else { 0 }
+        if visible > 0 {
+            if sel >= visible {
+                let min_top = sel - visible + 1
+                if top < min_top { top = min_top }
+            } else {
+                top = 0
+            }
+            if top > sel { top = sel }
+        }
+        s.draw()
+        write_raw(draw_box_overlay(title, choices, max_content, sel.to_i64(), top))
+        let k = read_key_blocking()
+        if k == fontlab.posix.KEY_RESIZE { continue }
+        if k == fontlab.posix.KEY_EOF || k == 3 { return .None }
+        if k == fontlab.posix.KEY_UP || k == 107 {
+            if sel > 0 { sel -= 1 }
+        } else if k == fontlab.posix.KEY_DOWN || k == 106 {
+            if sel + 1 < choices.len() { sel += 1 }
+        } else if k == 10 || k == 13 {
+            return .Some(choices[sel].clone())
+        } else if k == 27 || k == 113 {
+            return .None
+        }
+    }
+}
+
+priv fn Screen.confirm(mut s: Screen, title: str, text: str) -> bool needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    let (_, cw) = fontlab.posix.term_size()
+    let w = frame_width(cw)
+    let wrap_w = if w > 10 {
+        let candidate = w - 10
+        if candidate > 60 { 60 } else { candidate }
+    } else {
+        10
+    };
+    let wrap = if wrap_w < 10 { 10 } else { wrap_w }
+    let lines = wrap_text(text, wrap)
+    lines.push("")
+    lines.push("y: yes    n: no")
+    let box_content = if wrap > 16 { wrap } else { 16 }
+    loop {
+        s.draw()
+        write_raw(draw_box_overlay(title, lines, box_content, -1, 0))
+        let k = read_key_blocking()
+        if k == fontlab.posix.KEY_RESIZE { continue }
+        if k == fontlab.posix.KEY_EOF || k == 3 { return false }
+        if k == 121 || k == 89 { return true }
+        if k == 110 || k == 78 || k == 27 || k == 113 { return false }
+    }
+}
+
+priv fn Screen.prompt(mut s: Screen, label: str) -> str needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    s.draw()
+    let raw_bytes: Vec<u8> = []
+    let result = ""
+    write_raw(SHOW_CURSOR)
+    loop {
+        let text = std.bytes.Bytes.from_vec(raw_bytes.clone()).into_str_lossy()
+        let (rh, cw) = fontlab.posix.term_size()
+        let h = frame_height(rh)
+        let w = frame_width(cw)
+        let max_w = if w > 1 { w - 1 } else { 1 }
+        let label_clipped = clip_chars(label, max_w)
+        let llen = char_len(label_clipped)
+        let avail = if w > llen + 5 { w - llen - 5 } else { 1 }
+        let shown = if char_len(text) > avail {
+            let skip = char_len(text) - avail
+            let count: u64 = 0
+            let start_b: u64 = 0
+            while start_b < text.len() && count < skip {
+                if (text.byte(start_b) & 0xC0) != 0x80 {
+                    count += 1
+                }
+                start_b += 1
+            }
+            while start_b < text.len() && (text.byte(start_b) & 0xC0) == 0x80 {
+                start_b += 1
+            }
+            text[start_b..text.len()].clone()
+        } else {
+            text.clone()
+        }
+        let line = ""
+        let col: u64 = 0
+        pad_col(mut line, mut col, max_w, 2)
+        put_seg(mut line, mut col, max_w, label_clipped, "36")
+        put_seg(mut line, mut col, max_w, shown, "")
+        let row = if h >= 2 { h - 2 } else { 0 }
+        let attr = if line.is_empty() { "" } else { line }
+        let out = "\x1b[${row + 1};1H\x1b[2K$attr\x1b[${row + 1};${col + 1}H"
+        write_raw(out)
+        let k = read_key_blocking()
+        if k == 27 || k == 3 || k == fontlab.posix.KEY_EOF {
+            break
+        }
+        if k == 10 || k == 13 {
+            result = text.trim().clone()
+            break
+        }
+        if k == 127 || k == 8 {
+            // Pop one full UTF-8 codepoint (trailing continuation bytes + lead byte).
+            while !raw_bytes.is_empty() {
+                let last = raw_bytes[raw_bytes.len() - 1]
+                let _ = raw_bytes.pop() ?? 0u8
+                if (last & 0xC0) != 0x80 {
+                    break
+                }
+            }
+        } else if k == 21 {
+            raw_bytes = []
+        } else if (k >= 32 && k < 127) || (k >= 128 && k <= 255) {
+            raw_bytes.push(k.to_u8())
+        }
+    }
+    write_raw(HIDE_CURSOR)
+    result
+}
+
+// --- actions -----------------------------------------------------------------
+
+priv fn Screen.set_value(mut s: Screen, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } {
+    if (s.state.get(key) ?? "") == value {
+        return
+    }
+    let next = s.state.clone()
+    next.insert(key.clone(), value.clone())
+    let saved = fontlab.state.save(s.p, next.clone()) catch {
+        fontlab.state.StateError { message } => {
+            s.message = message
+            return
+        }
+    }
+    let _ = saved
+    s.state = next
+    s.request_apply()
+}
+
+priv fn Screen.step(mut s: Screen, setting: fontlab.settings.Setting, delta: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if s.lock_reason(setting) is .Some(reason) {
+        s.message = "${setting.label} is locked: $reason"
+        return
+    }
+    let usable = s.ctx.choices(setting)
+    if usable.is_empty() {
+        return
+    }
+    let value = s.state.get(setting.key) ?? setting.default
+    let cur: i64 = -1
+    let j: u64 = 0
+    while j < usable.len() {
+        if usable[j] == value {
+            cur = j.to_i64()
+            break
+        }
+        j += 1
+    }
+    let target = if cur < 0 {
+        if delta > 0 { 0 } else { usable.len().to_i64() - 1 }
+    } else {
+        cur + delta
+    }
+    let max_i = usable.len().to_i64() - 1
+    let clamped = if target < 0 {
+        0
+    } else if target > max_i {
+        max_i
+    } else {
+        target
+    };
+    let new_value = usable[clamped.to_u64()].clone()
+    s.set_value(setting.key, new_value)
+}
+
+priv fn Screen.move_cursor_edge(mut s: Screen, from_end: bool) {
+    let n = s.row_count()
+    if n == 0 {
+        return
+    }
+    if !from_end {
+        for i in 0..n {
+            if !s.row_is_heading(i) {
+                s.cursors[s.tab] = i
+                return
+            }
+        }
+    } else {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if !s.row_is_heading(i) {
+                s.cursors[s.tab] = i
+                return
+            }
+        }
+    }
+}
+
+priv fn Screen.move_cursor_page(mut s: Screen, dir: i64) needs { fontlab.posix.Sys } {
+    let (rh, _) = fontlab.posix.term_size()
+    let (_, _, list_h) = viewport_metrics(frame_height(rh))
+    let steps: u64 = if list_h > 2 { list_h - 1 } else { 1 }
+    for _ in 0..steps {
+        let prev = s.cursors[s.tab]
+        s.move_cursor(dir)
+        if s.cursors[s.tab] == prev {
+            break
+        }
+    }
+}
+
+priv fn Screen.move_cursor(mut s: Screen, delta: i64) {
+    let n = s.row_count()
+    if n == 0 {
+        return
+    }
+    let mut_i = s.cursors[s.tab].to_i64()
+    let limit = n.to_i64()
+    loop {
+        let nxt = mut_i + delta
+        if nxt < 0 || nxt >= limit {
+            break
+        }
+        mut_i = nxt
+        if !s.row_is_heading(mut_i.to_u64()) {
+            s.cursors[s.tab] = mut_i.to_u64()
+            return
+        }
+    }
+}
+
+priv fn Screen.refresh_after_apply(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } {
+    s.pending_apply = false
+    s.busy = true
+    s.error = .None
+    s.status = "applying…"
+    s.draw()
+    let report = fontlab.apply.apply(s.p, s.state.clone(), false, { _msg => () }) catch {
+        fontlab.apply.ApplyError { message } => {
+            s.busy = false
+            s.error = .Some(message)
+            s.status = "failed"
+            return
+        }
+    }
+    let had_shell = false
+    for n in report.notices {
+        if n == fontlab.desktop.SHELL_NOTICE {
+            had_shell = true
+        }
+    }
+    if had_shell {
+        s.shell_stale = true
+    }
+    let new_notices: Vec<str> = []
+    if s.shell_stale {
+        new_notices.push(fontlab.desktop.SHELL_NOTICE.clone())
+    }
+    for n in report.notices {
+        if n != fontlab.desktop.SHELL_NOTICE {
+            new_notices.push(n.clone())
+        }
+    }
+    s.notices = new_notices
+    s.status = fontlab.apply.Report.summary(report)
+    if s.preview_on {
+        let err = s.preview.show(s.p.clone(), s.state.clone(), "current settings", .None)
+        if err.is_some() {
+            s.preview_on = false
+        } else {
+            s.status.push(", preview restarted")
+        }
+        s.error = err
+    }
+    s.busy = false
+}
+
+priv fn Screen.install_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+    if fontlab.packages.blocker(s.p, pkg.id) is .Some(reason) {
+        s.message = reason
+        return
+    }
+    s.busy = true
+    s.error = .None
+    s.status = "installing ${pkg.name}"
+    s.draw()
+    let version = fontlab.packages.install(s.p, pkg.id, { _msg => () }) catch {
+        fontlab.packages.PackageError { message } => {
+            s.busy = false
+            s.error = .Some(message)
+            s.status = "failed"
+            return
+        }
+    }
+    let _ = version
+    s.refresh_ctx()
+    s.request_apply()
+    s.status = "installing ${pkg.name}: done"
+    s.busy = false
+}
+
+priv fn Screen.remove_package(mut s: Screen, pkg: fontlab.packages.PackageInfo) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+    if !fontlab.packages.is_installed(s.p, pkg.id) {
+        return
+    }
+    let question = "Delete the ${pkg.name} package? Settings that need it go back to their defaults. You can install it again later."
+    if !s.confirm("Remove ${pkg.name}", question) {
+        return
+    }
+    s.busy = true
+    s.error = .None
+    s.status = "removing ${pkg.name}"
+    s.draw()
+    fontlab.packages.remove(s.p, pkg.id)
+    s.refresh_ctx()
+    s.request_apply()
+    s.status = "removing ${pkg.name}: done"
+    s.busy = false
+}
+
+priv fn Screen.toggle_app(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys } {
+    if app.custom {
+        let done = fontlab.chromium_inspect.remove_excluded(s.p, app.key) catch {
+            fontlab.chromium_inspect.ExcludeError { message } => {
+                s.message = message
+                return
+            }
+            std.sys.IoError { kind } => {
+                s.message = "exclude failed: ${kind.message()}"
+                return
+            }
+        }
+        let _ = done
+        s.excluded = fontlab.chromium_inspect.load_excluded(s.p)
+        s.rebuild_apps_tab(.None)
+        s.message = "removed '${app.name}' (restart app to apply)"
+        return
+    }
+    let now_excluded = fontlab.chromium_inspect.toggle_excluded(s.p, app.name, app.path) catch {
+        fontlab.chromium_inspect.ExcludeError { message } => {
+            s.message = message
+            return
+        }
+        std.sys.IoError { kind } => {
+            s.message = "exclude failed: ${kind.message()}"
+            return
+        }
+    }
+    s.excluded = fontlab.chromium_inspect.load_excluded(s.p)
+    s.rebuild_apps_tab(.Some(app.key.clone()))
+    let verb = if now_excluded { "excluded" } else { "re-enabled" }
+    s.message = "${verb} '${app.name}' (restart app to apply)"
+}
+
+priv fn Screen.add_custom_app(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    let entry = s.prompt("exclude app (name or path): ")
+    if entry.is_empty() {
+        return
+    }
+    let added = fontlab.chromium_inspect.add_excluded(s.p, entry) catch {
+        fontlab.chromium_inspect.ExcludeError { message } => {
+            s.message = message
+            return
+        }
+        std.sys.IoError { kind } => {
+            s.message = "exclude failed: ${kind.message()}"
+            return
+        }
+    }
+    s.excluded = fontlab.chromium_inspect.load_excluded(s.p)
+    let trimmed = entry.trim().clone()
+    s.rebuild_apps_tab(.Some(trimmed.clone()))
+    if added {
+        s.message = "excluded '$trimmed' (restart app to apply)"
+    } else {
+        s.message = "'$trimmed' is already excluded"
+    }
+}
+
+priv fn Screen.remove_app_exclusion(mut s: Screen, app: AppInfo) needs { std.sys.Fs, fontlab.posix.Sys } {
+    if app.custom || fontlab.chromium_inspect.is_excluded(s.p, app.name, app.path, .Some(s.excluded.clone())) {
+        s.toggle_app(app)
+    } else {
+        s.message = "'${app.name}' is not excluded"
+    }
+}
+
+priv fn Screen.save_preset(mut s: Screen) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    let name = s.prompt("save preset as: ")
+    if name.is_empty() {
+        return
+    }
+    let res = fontlab.state.save_preset(s.p, name, s.state.clone()) catch {
+        fontlab.state.StateError { message } => {
+            s.message = message
+            return
+        }
+    }
+    let _ = res
+    s.message = "saved preset '$name'"
+}
+
+priv fn Screen.open_preset(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
+    let names = fontlab.state.list_presets(s.p)
+    let picked = s.pick("presets", names.clone(), .None)
+    if picked is .None {
+        if names.is_empty() {
+            s.message = "no presets yet (s saves one)"
+        } else {
+            s.message = ""
+        }
+        return
+    }
+    let name = picked ?? ""
+    let loaded = fontlab.state.load_preset(s.p, name) catch {
+        fontlab.state.StateError { message } => {
+            s.message = message
+            return
+        }
+    }
+    let saved = fontlab.state.save(s.p, loaded.clone()) catch {
+        fontlab.state.StateError { message } => {
+            s.message = message
+            return
+        }
+    }
+    let _ = saved
+    s.state = loaded
+    s.request_apply()
+    s.message = "loaded preset '$name'"
+}
+
+priv fn Screen.toggle_preview(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } {
+    if s.preview_on && !s.preview.is_running() {
+        s.preview_on = false
+    }
+    s.preview_on = !s.preview_on
+    if s.preview_on {
+        let err = s.preview.show(s.p.clone(), s.state.clone(), "current settings", .None)
+        if err.is_some() {
+            s.preview_on = false
+        }
+        s.error = err
+    } else {
+        s.preview.stop()
+    }
+}
+
+priv fn Screen.toggle_compare(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } {
+    if s.compare.is_running() {
+        s.compare.stop()
+        s.message = "closed '${s.compare_name}'"
+        return
+    }
+    let names = fontlab.state.list_presets(s.p)
+    let picked = s.pick("compare with preset", names.clone(), .None)
+    if picked is .None {
+        if names.is_empty() {
+            s.message = "no presets yet (s saves one)"
+        } else {
+            s.message = ""
+        }
+        return
+    }
+    let name = picked ?? ""
+    let preset_st = fontlab.state.load_preset(s.p, name) catch {
+        fontlab.state.StateError { message } => {
+            s.error = .Some(message)
+            s.status = "failed"
+            return
+        }
+    }
+    let opened_live = false
+    if !s.preview_on || !s.preview.is_running() {
+        s.preview_on = false
+        s.toggle_preview()
+        opened_live = s.preview_on
+    }
+    s.status = "opening preset '$name' for comparison"
+    s.compare_name = name.clone()
+    let err = s.compare.compare(s.p.clone(), preset_st, "saved preset '$name'")
+    if err is .Some(message) {
+        if opened_live {
+            s.preview.stop()
+            s.preview_on = false
+        }
+        s.error = .Some(message)
+        s.status = "failed"
+        return
+    }
+    s.error = .None
+    s.status = "opening preset '$name' for comparison: done"
+}
+
+priv fn Screen.restart_shell(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, fontlab.posix.Sys, std.sys.Stdio } {
+    if !fontlab.desktop.shell_restart_available() {
+        s.message = "shell restart not available on this desktop (log out and back in)"
+        return
+    }
+    s.busy = true
+    s.error = .None
+    s.status = "restarting the Omarchy shell"
+    s.draw()
+    let res = fontlab.desktop.restart_shell() catch {
+        fontlab.desktop.DesktopError { message } => {
+            s.busy = false
+            s.error = .Some(message)
+            s.status = "failed"
+            return
+        }
+    }
+    let _ = res
+    s.shell_stale = false
+    let filtered: Vec<str> = []
+    for n in s.notices {
+        if n != fontlab.desktop.SHELL_NOTICE {
+            filtered.push(n.clone())
+        }
+    }
+    s.notices = filtered
+    s.status = "restarting the Omarchy shell: done"
+    s.busy = false
+}
+
+priv fn Screen.sudo_apply(mut s: Screen) needs { std.sys.Fs, std.sys.Process, fontlab.posix.Sys, std.sys.Stdio } {
+    if !fontlab.desktop.environment_pending(s.p, s.state) {
+        s.message = "/etc/environment already matches"
+        return
+    }
+    let _ = fontlab.posix.term_leave_raw()
+    write_raw("$SHOW_CURSOR$LEAVE_ALT")
+    std.sys.Stdio.write_out(std.bytes.of_str("Writing /etc/environment (sudo).\n")) catch { std.sys.IoError { .. } => () }
+    let ok = fontlab.desktop.apply_environment(s.p, s.state, true)
+    if !fontlab.posix.term_enter_raw() {
+        s.error = .Some("could not re-enter raw terminal mode")
+    }
+    write_raw("$ENTER_ALT$HIDE_CURSOR")
+    if ok {
+        let kept: Vec<str> = []
+        for n in s.notices {
+            if !n.contains("sudo") {
+                kept.push(n.clone())
+            }
+        }
+        kept.push("/etc/environment changed: log out and back in to see it")
+        s.notices = kept
+        s.message = "/etc/environment updated"
+    } else {
+        s.message = "sudo failed, nothing changed"
+    }
+    s.draw()
+}
+
+priv fn Screen.stop_previews(mut s: Screen) needs { std.sys.Fs, std.sys.Clock, fontlab.posix.Sys } {
+    s.preview.stop()
+    s.compare.stop()
+}
+
+// --- key handling ------------------------------------------------------------
+
+priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, fontlab.posix.Sys } {
+    if k == 9 {
+        s.switch_tab(1)
+        return true
+    }
+    if k == fontlab.posix.KEY_BTAB {
+        s.switch_tab(-1)
+        return true
+    }
+    if k == fontlab.posix.KEY_UP || k == 107 {
+        s.move_cursor(-1)
+        return true
+    }
+    if k == fontlab.posix.KEY_DOWN || k == 106 {
+        s.move_cursor(1)
+        return true
+    }
+    if k == fontlab.posix.KEY_HOME {
+        s.move_cursor_edge(false)
+        return true
+    }
+    if k == fontlab.posix.KEY_END {
+        s.move_cursor_edge(true)
+        return true
+    }
+    if k == fontlab.posix.KEY_PGUP {
+        s.move_cursor_page(-1)
+        return true
+    }
+    if k == fontlab.posix.KEY_PGDN {
+        s.move_cursor_page(1)
+        return true
+    }
+    if k == fontlab.posix.KEY_LEFT || k == 104 || k == fontlab.posix.KEY_RIGHT || k == 108 {
+        let entry_opt = s.selected_entry()
+        if entry_opt is .Some(entry) {
+            match entry {
+                .Setting(idx) => match s.settings.get_cloned(idx) {
+                    .Some(setting) => {
+                        let delta: i64 = if k == fontlab.posix.KEY_LEFT || k == 104 { -1 } else { 1 }
+                        s.step(setting, delta)
+                    }
+                    .None => ()
+                },
+                _ => ()
+            }
+        }
+        return true
+    }
+    if k == 10 || k == 13 {
+        let entry_opt = s.selected_entry()
+        if entry_opt is .Some(entry) {
+            match entry {
+                .Setting(idx) => match s.settings.get_cloned(idx) {
+                    .Some(setting) => {
+                        if s.lock_reason(setting) is .Some(reason) {
+                            s.message = "${setting.label} is locked: $reason"
+                        } else {
+                            let current = s.state.get(setting.key) ?? setting.default.clone()
+                            let choices = s.ctx.choices(setting)
+                            let picked = s.pick(setting.label, choices, .Some(current))
+                            if picked is .Some(value) {
+                                s.set_value(setting.key, value)
+                            }
+                        }
+                    }
+                    .None => ()
+                },
+                .Package(idx) => match s.packages.get_cloned(idx) {
+                    .Some(pkg) => {
+                        if !fontlab.packages.is_installed(s.p, pkg.id) {
+                            s.install_package(pkg)
+                        } else {
+                            let picked = s.pick(pkg.name, ["Reinstall or update", "Remove"], .None)
+                            if picked is .Some(how) {
+                                if how == "Remove" {
+                                    s.remove_package(pkg)
+                                } else {
+                                    s.install_package(pkg)
+                                }
+                            }
+                        }
+                    }
+                    .None => ()
+                },
+                .App(app) => s.toggle_app(app),
+                .Heading(_) => ()
+                .Spacer => ()
+            }
+        }
+        return true
+    }
+    if k == 32 {
+        let entry_opt = s.selected_entry()
+        if entry_opt is .Some(entry) {
+            match entry {
+                .App(app) => s.toggle_app(app),
+                _ => ()
+            }
+        }
+        return true
+    }
+    if k == 97 && s.tab == 2 {
+        s.add_custom_app()
+        return true
+    }
+    if k == 114 {
+        let entry_opt = s.selected_entry()
+        if entry_opt is .Some(entry) {
+            match entry {
+                .Setting(idx) => match s.settings.get_cloned(idx) {
+                    .Some(setting) => s.set_value(setting.key, setting.default),
+                    .None => ()
+                },
+                _ => ()
+            }
+        }
+        if s.tab == 2 {
+            s.message = "rescanning apps…"
+            s.draw()
+            s.scan_apps(true)
+            let count = s.discovered_apps.len()
+            s.message = "found $count apps"
+        }
+        return true
+    }
+    if k == 98 {
+        s.restart_shell()
+        return true
+    }
+    if k == 120 {
+        let entry_opt = s.selected_entry()
+        if entry_opt is .Some(entry) {
+            match entry {
+                .Package(idx) => match s.packages.get_cloned(idx) {
+                    .Some(pkg) => s.remove_package(pkg),
+                    .None => ()
+                },
+                .App(app) => s.remove_app_exclusion(app),
+                _ => ()
+            }
+        }
+        return true
+    }
+    if k == 112 {
+        s.toggle_preview()
+        return true
+    }
+    if k == 99 {
+        s.toggle_compare()
+        return true
+    }
+    if k == 115 {
+        s.save_preset()
+        return true
+    }
+    if k == 111 {
+        s.open_preset()
+        return true
+    }
+    if k == 33 {
+        s.sudo_apply()
+        return true
+    }
+    if k == 113 || k == 3 {
+        if s.busy || s.pending_apply {
+            if k == 3 {
+                return false
+            }
+            s.message = "still working, wait a moment"
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn Screen.switch_tab(mut s: Screen, delta: i64) needs { std.sys.Fs, fontlab.posix.Sys, std.sys.Stdio } {
+    if delta > 0 {
+        s.tab = (s.tab + 1) % 3
+    } else if s.tab == 0 {
+        s.tab = 2
+    } else {
+        s.tab -= 1
+    }
+    if s.tab == 2 && !s.apps_loaded {
+        s.message = "scanning apps…"
+        s.draw()
+        s.scan_apps(false)
+        s.message = ""
+    }
+}
+
+// --- entrypoint --------------------------------------------------------------
+
+pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys } {
+    if !fontlab.posix.isatty(0) || !fontlab.posix.isatty(1) {
+        std.sys.Stdio.eprintln("fontlab: interactive screen needs a terminal")
+        return 1
+    }
+    let s = init_screen(p) catch {
+        fontlab.state.StateError { message } => {
+            std.sys.Stdio.eprintln("fontlab: $message")
+            return 1
+        }
+    }
+    if !fontlab.posix.term_enter_raw() {
+        std.sys.Stdio.eprintln("fontlab: could not enter raw terminal mode")
+        return 1
+    }
+    // Defer runs LIFO: restore alt-screen + cursor and raw mode FIRST so the terminal
+    // never hangs while stopping preview browser processes.
+    defer s.stop_previews()
+    defer fontlab.posix.term_leave_raw()
+    defer write_raw("$SHOW_CURSOR$LEAVE_ALT")
+    write_raw("$ENTER_ALT$HIDE_CURSOR")
+    let dirty = true
+    loop {
+        if s.pending_apply && !s.busy && now_ms() >= s.apply_due_ms {
+            s.refresh_after_apply()
+            dirty = true
+        }
+        if dirty {
+            s.draw()
+            dirty = false
+        }
+        let timeout: i32 = if s.pending_apply && !s.busy { 50 } else { 250 }
+        let k = fontlab.posix.term_read_key(timeout)
+        if k == fontlab.posix.KEY_EOF {
+            break
+        }
+        if k == fontlab.posix.KEY_RESIZE {
+            dirty = true
+            continue
+        }
+        if k != fontlab.posix.KEY_NONE {
+            s.message = ""
+            dirty = true
+            if !s.handle_key(k) {
+                break
+            }
+        }
+    }
+    // Flush any saved-but-not-yet-applied debounced edit before exiting.
+    if s.pending_apply && !s.busy {
+        s.refresh_after_apply()
+    }
+    0
+}

@@ -1,0 +1,228 @@
+namespace fontlab.ziputil
+
+pub struct ZipError {
+    pub message: str
+}
+
+priv fn le_u16(data: [u8], off: u64) -> Option<u64> {
+    if off + 2 > data.len() {
+        return .None
+    }
+    .Some(data[off].to_u64() | (data[off + 1].to_u64() << 8))
+}
+
+priv fn le_u32(data: [u8], off: u64) -> Option<u64> {
+    if off + 4 > data.len() {
+        return .None
+    }
+    let v = data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+    .Some(v)
+}
+
+priv fn safe_rel_path(name: str) -> Option<str> {
+    if name.is_empty() || name.contains("\0") {
+        return .None
+    }
+    if name.byte(0) == '/' {
+        return .None
+    }
+    let parts = name.split("/")
+    let clean: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." || part.contains("\\") {
+            return .None
+        }
+        clean.push(part.clone())
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+priv const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024
+priv const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024
+
+priv const CRC32_NIB: [u32; 16] = [
+    0x00000000u32, 0x1DB71064u32, 0x3B6E20C8u32, 0x26D930ACu32,
+    0x76DC4190u32, 0x6B6B51F4u32, 0x4DB26158u32, 0x5005713Cu32,
+    0xEDB88320u32, 0xF00F9344u32, 0xD6D6A3E8u32, 0xCB61B38Cu32,
+    0x9B64C2B0u32, 0x86D3D2D4u32, 0xA00AE278u32, 0xBDBDF21Cu32,
+]
+
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..bytes.len() {
+        crc ^= bytes[i].to_u32()
+        crc = (crc >> 4) ^ CRC32_NIB[(crc & 0xFu32).to_u64()]
+        crc = (crc >> 4) ^ CRC32_NIB[(crc & 0xFu32).to_u64()]
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+pub fn extract_zip_bytes(data: [u8], dest_dir: str) needs { std.sys.Fs } fails { ZipError } {
+    let len = data.len()
+    if len < 22 {
+        fail ZipError { message: "not a zip archive" }
+    }
+    let start = len - 22
+    let low = if start > 65535 { start - 65535 } else { 0 }
+    let eocd: Option<u64> = .None
+    let pos = start + 1
+    while pos > low {
+        pos -= 1
+        let sig = le_u32(data, pos) ?? 0
+        if sig == 0x06054b50 {
+            let cmt_len = le_u16(data, pos + 20) ?? 0
+            if pos + 22 + cmt_len == len {
+                let c_off = le_u32(data, pos + 16) ?? 0
+                let c_sz = le_u32(data, pos + 12) ?? 0
+                let c_tot = le_u16(data, pos + 10) ?? 0
+                let looks_valid = c_off <= pos && c_sz <= pos - c_off &&
+                    (c_tot == 0 || (c_sz >= 46 && (le_u32(data, c_off) ?? 0) == 0x02014b50))
+                if looks_valid || c_tot == 65535 || c_off == 4294967295 || c_sz == 4294967295 {
+                    eocd = .Some(pos)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(eocd_off) = eocd else {
+        fail ZipError { message: "end of central directory not found" }
+    }
+
+    let disk_no = le_u16(data, eocd_off + 4) ?? 0
+    let cd_disk = le_u16(data, eocd_off + 6) ?? 0
+    let total = le_u16(data, eocd_off + 10) ?? 0
+    let cd_size = le_u32(data, eocd_off + 12) ?? 0
+    let cd_offset = le_u32(data, eocd_off + 16) ?? 0
+    if disk_no != 0 || cd_disk != 0 {
+        fail ZipError { message: "multi-disk zip archives are not supported" }
+    }
+    if total == 65535 || cd_offset == 4294967295 || cd_size == 4294967295 {
+        fail ZipError { message: "zip64 archives are not supported" }
+    }
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
+        fail ZipError { message: "truncated central directory" }
+    }
+    let cd_end = cd_offset + cd_size
+
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        std.sys.IoError { .. } => fail ZipError { message: "could not create $dest_dir" }
+    }
+
+    let cd_pos = cd_offset
+    let index: u64 = 0
+    let total_extracted: u64 = 0
+    while index < total {
+        if cd_pos > cd_end || cd_end - cd_pos < 46 {
+            fail ZipError { message: "truncated central directory entry" }
+        }
+        let sig = le_u32(data, cd_pos) ?? 0
+        if sig != 0x02014b50 {
+            fail ZipError { message: "bad central directory entry signature" }
+        }
+        let flags = le_u16(data, cd_pos + 8) ?? 0
+        if (flags & 1) != 0 {
+            fail ZipError { message: "encrypted zip entries are not supported" }
+        }
+        let method = le_u16(data, cd_pos + 10) ?? 0
+        let want_crc = (le_u32(data, cd_pos + 16) ?? 0).to_u32()
+        let comp_size = le_u32(data, cd_pos + 20) ?? 0
+        let uncomp_size = le_u32(data, cd_pos + 24) ?? 0
+        let name_len = le_u16(data, cd_pos + 28) ?? 0
+        let extra_len = le_u16(data, cd_pos + 30) ?? 0
+        let comment_len = le_u16(data, cd_pos + 32) ?? 0
+        let ver_made_by = le_u16(data, cd_pos + 4) ?? 0
+        let ext_attrs = le_u32(data, cd_pos + 38) ?? 0
+        if (ver_made_by >> 8) == 3 {
+            let mode = (ext_attrs >> 16) & 0o170000
+            if mode == 0o120000 {
+                fail ZipError { message: "symlink zip entries are not supported" }
+            }
+        }
+        let local_off = le_u32(data, cd_pos + 42) ?? 0
+        if comp_size == 4294967295 || uncomp_size == 4294967295 || local_off == 4294967295 {
+            fail ZipError { message: "zip64 entries are not supported" }
+        }
+        let name_start = cd_pos + 46
+        if name_start > cd_end || name_len > cd_end - name_start {
+            fail ZipError { message: "truncated zip entry name" }
+        }
+        let meta_rem = cd_end - (name_start + name_len)
+        if extra_len > meta_rem || comment_len > meta_rem - extra_len {
+            fail ZipError { message: "truncated zip central directory metadata" }
+        }
+        let name_bytes = data[name_start..name_start + name_len]
+        let name = std.text.from_utf8_slice(name_bytes) catch {
+            std.Malformed { .. } => fail ZipError { message: "zip entry name is not valid UTF-8" }
+        }
+        let .Some(rel) = safe_rel_path(name) else {
+            fail ZipError { message: "unsafe zip path: $name" }
+        }
+        let dest_path = std.path.join(dest_dir, rel)
+        if name.ends_with("/") {
+            std.sys.Fs.make_dir_all(dest_path) catch {
+                std.sys.IoError { .. } => fail ZipError { message: "could not create directory $dest_path" }
+            }
+        } else {
+            if uncomp_size > MAX_ENTRY_BYTES || uncomp_size > MAX_TOTAL_BYTES - total_extracted {
+                fail ZipError { message: "zip entry exceeds size limit: $name" }
+            }
+            if local_off > len || len - local_off < 30 {
+                fail ZipError { message: "truncated local file header" }
+            }
+            if (le_u32(data, local_off) ?? 0) != 0x04034b50 {
+                fail ZipError { message: "bad local file header signature" }
+            }
+            let lf_len = le_u16(data, local_off + 26) ?? 0
+            let le_len = le_u16(data, local_off + 28) ?? 0
+            let data_start = local_off + 30 + lf_len + le_len
+            if data_start > len || comp_size > len - data_start {
+                fail ZipError { message: "truncated zip entry data" }
+            }
+            let compressed = data[data_start..data_start + comp_size]
+            let bytes: Vec<u8> = if method == 0 {
+                if comp_size != uncomp_size {
+                    fail ZipError { message: "stored entry size mismatch for $name" }
+                }
+                compressed.to_vec()
+            } else if method == 8 {
+                let inflated = std.compress.deflate.inflate_raw(compressed, uncomp_size) catch {
+                    _ => fail ZipError { message: "invalid deflate stream for $name" }
+                }
+                if inflated.len() != uncomp_size {
+                    fail ZipError { message: "deflate size mismatch for $name" }
+                }
+                inflated
+            } else {
+                fail ZipError { message: "unsupported compression method $method for $name" }
+            }
+            if crc32_ieee(bytes) != want_crc {
+                fail ZipError { message: "crc32 mismatch for $name" }
+            }
+            total_extracted += bytes.len()
+            let parent = std.path.parent(dest_path) catch { NotFound => "" }
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => fail ZipError { message: "could not create directory $parent" }
+                }
+            }
+            std.sys.Fs.write(dest_path, bytes) catch {
+                std.sys.IoError { .. } => fail ZipError { message: "could not write $dest_path" }
+            }
+        }
+        cd_pos = name_start + name_len + extra_len + comment_len
+        index += 1
+    }
+    if cd_pos != cd_end {
+        fail ZipError { message: "trailing bytes in central directory" }
+    }
+    ()
+}
