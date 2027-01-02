@@ -9,11 +9,18 @@ if [ "$(id -u)" -eq 0 ]; then
   exit 1
 fi
 cd "$(dirname "$(realpath "$0")")"
-if [ ! -x "./blood/fontlab" ]; then
-  echo "fontlab: blood/fontlab is not built; run make -C blood first." >&2
+
+FONTLAB_BIN=""
+if [ -x "./blood/fontlab" ]; then
+  FONTLAB_BIN="./blood/fontlab"
+elif [ -x "$HOME/.local/bin/fontlab" ]; then
+  FONTLAB_BIN="$HOME/.local/bin/fontlab"
+else
+  echo "fontlab: no fontlab binary found (expected ./blood/fontlab or ~/.local/bin/fontlab)." >&2
   exit 1
 fi
-./blood/fontlab uninstall "$@"
+
+"$FONTLAB_BIN" uninstall "$@"
 case "${XDG_DATA_HOME-}" in
   /*) DATA_HOME="$XDG_DATA_HOME" ;;
   *)  DATA_HOME="$HOME/.local/share" ;;
@@ -25,5 +32,8 @@ case "${LD_PRELOAD-}" in
     echo "note: this login still preloads the shim. Log out and back in, then: rm -r $RUNTIME";;
   *) rm -rf "$RUNTIME";;
 esac
-[ -L "$HOME/.local/bin/fontlab" ] && rm "$HOME/.local/bin/fontlab"
+rm -rf "$DATA_HOME/fontlab/src"
+if [ -L "$HOME/.local/bin/fontlab" ] || [ -f "$HOME/.local/bin/fontlab" ]; then
+  rm -f "$HOME/.local/bin/fontlab"
+fi
 echo "fontlab removed. Restart apps to see the change."

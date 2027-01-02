@@ -33,13 +33,21 @@ Chromium 139 replaced FreeType with Fontations on Linux. Chrome, Brave, VS Code,
 
 - Linux x86-64 for the Chromium FreeType hook.
 - `fontconfig`, `gcc` (or `cc`), `make`, and `curl`.
-- [Blood](https://github.com/anomalyco/blood) compiler.
+- [Blood](https://github.com/anomalyco/blood) compiler only if building from source (prebuilt x86-64 binaries are on [Releases](https://github.com/vladgabrielboca/fontlab/releases)).
 - Flatpak and Snap apps use their own runtime libraries and ignore the hook.
 
 ## Install
 
+Download the latest `fontlab-v*-linux-x86_64.tar.gz` from [Releases](https://github.com/vladgabrielboca/fontlab/releases), extract it, and run:
+
 ```bash
-git clone -b exp/os-wide-proxy https://github.com/vladgabrielboca/fontlab
+./install.sh --system
+```
+
+Or install from a git checkout (downloads the matching release binary automatically if `blood` is not installed, or builds from source if it is):
+
+```bash
+git clone https://github.com/vladgabrielboca/fontlab
 cd fontlab
 ./install.sh --system
 ```
@@ -58,7 +66,7 @@ This fallback uses `LD_PRELOAD` from `~/.config/environment.d/90-fontlab.conf`. 
 fontlab apply --system
 ```
 
-This branch is the native Blood rewrite. The old Python version is on `master`.
+To upgrade later, extract the new release archive (or run `git pull`) and re-run `./install.sh --system`.
 
 ### Start with Firefox/Zen-like rendering
 

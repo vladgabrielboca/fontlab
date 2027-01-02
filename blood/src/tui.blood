@@ -65,9 +65,6 @@ priv struct Screen {
     compare_name: str
     has_shell_restart: bool
     global_keys: str
-    update_status: Option<fontlab.update.UpdateStatus>
-    reload_message: Option<str>
-    reload_path: Option<str>
 }
 
 // --- small text/ansi helpers -------------------------------------------------
@@ -208,10 +205,6 @@ priv fn wrap_text(text: str, width: u64) -> Vec<str> {
         lines.push(cur)
     }
     lines
-}
-
-priv fn first7(s: str) -> str {
-    if s.len() <= 7 { s.clone() } else { s[0..7].clone() }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -482,14 +475,6 @@ priv fn Screen.rebuild_apps_tab(mut s: Screen, select_key: Option<str>) needs { 
 
 // --- initialisation ----------------------------------------------------------
 
-priv fn Screen.load_update_status(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if fontlab.update.check_cached_update(s.p, .None, .None) is .Some(st) {
-        if st.available && st.branch == fontlab.update.UPSTREAM_BRANCH {
-            s.update_status = .Some(st)
-        }
-    }
-}
-
 priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys } fails { fontlab.state.StateError } {
     let state = fontlab.state.load(p)?
     let settings_list = fontlab.settings.all()
@@ -501,7 +486,7 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
     if has_shell_restart {
         gk.push("b restart shell  ")
     }
-    gk.push("u update  ! sudo  q quit")
+    gk.push("! sudo  q quit")
     let preview = fontlab.preview.new_handle("preview")
     let compare = fontlab.preview.new_handle("compare")
     let excluded = fontlab.chromium_inspect.load_excluded(p)
@@ -536,18 +521,9 @@ priv fn init_screen(p: fontlab.paths.Paths) -> Screen needs { std.sys.Env, std.s
         compare_name: "",
         has_shell_restart: has_shell_restart,
         global_keys: gk,
-        update_status: .None,
-        reload_message: .None,
-        reload_path: .None,
     }
     s.refresh_ctx()
     s.rebuild_apps_tab(.None)
-    if std.sys.Env.var("FONTLAB_UPDATED") is .Some(msg) {
-        if !msg.is_empty() {
-            s.message = msg
-        }
-    }
-    s.load_update_status()
     s
 }
 
@@ -971,22 +947,15 @@ priv fn Screen.render_text(s: Screen) -> str needs { std.sys.Fs, fontlab.posix.S
 
     let n1 = footer_y + 4 + HELP_LINES
     let n2 = footer_y + 5 + HELP_LINES
-    let all_notices: Vec<str> = []
-    if s.update_status is .Some(upd) {
-        all_notices.push(fontlab.update.UpdateStatus.notice(upd))
-    }
-    for notice in s.notices {
-        all_notices.push(notice.clone())
-    }
     let i5: u64 = 0
     while i5 < 2 {
         let r = if i5 == 0 { n1 } else { n2 }
         if r < h {
-            if i5 < all_notices.len() {
+            if i5 < s.notices.len() {
                 let line = ""
                 let col: u64 = 0
                 pad_col(mut line, mut col, max_w, 2)
-                put_seg(mut line, mut col, max_w, "! ${all_notices[i5]}", "33")
+                put_seg(mut line, mut col, max_w, "! ${s.notices[i5]}", "33")
                 emit_row(mut frame, r, line)
             } else {
                 emit_row(mut frame, r, "")
@@ -1603,67 +1572,6 @@ priv fn Screen.restart_shell(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std
     s.busy = false
 }
 
-priv fn Screen.update_fontlab(mut s: Screen) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, fontlab.posix.Sys, std.sys.Stdio } {
-    if s.busy || s.pending_apply {
-        s.message = "still working, wait a moment"
-        return
-    }
-    s.busy = true
-    s.error = .None
-    s.status = "updating fontlab"
-    s.draw()
-    let pre_self_p = fontlab.update.strip_deleted_suffix(
-        std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" },
-    )
-    let res = fontlab.update.pull_update(s.p, .None, { _msg => () }) catch {
-        fontlab.update.UpdateError { message } => {
-            s.busy = false
-            s.error = .Some(message)
-            s.status = "failed"
-            return
-        }
-    }
-    s.update_status = .None
-    if res.updated || fontlab.update.has_rebuild_pending(s.p) {
-        fontlab.update.mark_rebuild_pending(s.p, res.new_sha)
-        let outcome = fontlab.update.rebuild_self(s.p, { _msg => () }) catch {
-            fontlab.update.UpdateError { message } => {
-                s.busy = false
-                s.error = .Some(message)
-                s.status = "failed"
-                return
-            }
-        }
-        let bin_path = match outcome {
-            .Rebuilt(out) => out
-            .NotApplicable => pre_self_p
-        }
-        if !bin_path.is_empty() {
-            s.reload_path = .Some(bin_path)
-        }
-        if res.updated {
-            let n = res.commits.len()
-            let suffix = if n == 0 {
-                ""
-            } else if n == 1 {
-                " (1 commit)"
-            } else {
-                " ($n commits)"
-            };
-            s.reload_message = .Some("updated ${first7(res.old_sha)} → ${first7(res.new_sha)}$suffix")
-        } else {
-            s.reload_message = .Some("rebuilt fontlab (${first7(res.new_sha)})")
-        }
-    } else {
-        if fontlab.chromium_conf.shim_stale(s.p, s.p.chromium_src_dir()) {
-            s.request_apply()
-        }
-        s.message = "already up to date (${first7(res.new_sha)})"
-    }
-    s.status = "updating fontlab: done"
-    s.busy = false
-}
-
 priv fn Screen.sudo_apply(mut s: Screen) needs { std.sys.Fs, std.sys.Process, fontlab.posix.Sys, std.sys.Stdio } {
     if !fontlab.desktop.environment_pending(s.p, s.state) {
         s.message = "/etc/environment already matches"
@@ -1844,10 +1752,6 @@ priv fn Screen.handle_key(mut s: Screen, k: i32) -> bool needs { std.sys.Env, st
         s.open_preset()
         return true
     }
-    if k == 117 {
-        s.update_fontlab()
-        return true
-    }
     if k == 33 {
         s.sudo_apply()
         return true
@@ -1923,32 +1827,6 @@ pub fn run(p: fontlab.paths.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             dirty = true
             if !s.handle_key(k) {
                 break
-            }
-        }
-        if s.reload_message is .Some(msg) {
-            if !s.busy {
-                s.stop_previews()
-                let _ = fontlab.posix.term_leave_raw()
-                write_raw("$SHOW_CURSOR$LEAVE_ALT")
-                let self_p = match s.reload_path {
-                    .Some(rp) => rp.clone()
-                    .None => fontlab.update.strip_deleted_suffix(
-                        std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" },
-                    )
-                }
-                let exec_ok = if !self_p.is_empty() {
-                    fontlab.posix.exec_self(self_p, msg)
-                } else {
-                    false
-                };
-                if !exec_ok {
-                    let _ = fontlab.posix.term_enter_raw()
-                    write_raw("$ENTER_ALT$HIDE_CURSOR")
-                    s.reload_message = .None
-                    s.reload_path = .None
-                    s.message = "updated; restart fontlab to use the new version"
-                }
-                continue
             }
         }
     }

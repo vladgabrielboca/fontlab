@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Migration shim for fontlab v1 (Python) users upgrading to v2 (native Blood).
+
+Existing v1 installs symlink ~/.local/bin/fontlab -> <repo>/bin/fontlab, and the
+v1 updater re-execs <repo>/bin/fontlab after pulling master. Running this shim
+completes the one-time upgrade to blood/fontlab and hands off seamlessly.
+"""
+import os
+import subprocess
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+NATIVE = os.path.join(REPO, "blood", "fontlab")
+INSTALL = os.path.join(REPO, "install.sh")
+
+
+def main() -> int:
+    print("fontlab: migrating from v1 (Python) to v2 (native Blood)...", file=sys.stderr)
+    r = subprocess.run([INSTALL, "--no-apply"], cwd=REPO)
+    if r.returncode != 0 or not os.access(NATIVE, os.X_OK):
+        print(
+            "fontlab: automatic migration failed. Re-run ./install.sh from the repo "
+            "or download a release archive from GitHub Releases.",
+            file=sys.stderr,
+        )
+        return r.returncode or 1
+    os.execv(NATIVE, [NATIVE, *sys.argv[1:]])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

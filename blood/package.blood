@@ -17,7 +17,6 @@ Package {
             "fontlab_term_leave_raw",
             "fontlab_term_size",
             "fontlab_term_read_key",
-            "fontlab_exec_self",
             "fontlab_pid_maps_shim",
             "fontlab_real_pango_path",
             "fontlab_proxy_in_ldcache",

@@ -444,15 +444,6 @@ int32_t fontlab_term_read_key(int32_t timeout_ms) {
     return 27;
 }
 
-int32_t fontlab_exec_self(const char *path, const char *updated_msg) {
-    if (updated_msg && updated_msg[0] != '\0') {
-        setenv("FONTLAB_UPDATED", updated_msg, 1);
-    }
-    char *const argv[] = { (char *)path, NULL };
-    execv(path, argv);
-    return -1;
-}
-
 /* Streaming /proc/<pid>/maps shim check: returns bitmask:
  *   bit 0 (1): maps fontlab-text-shim.so (LD_PRELOAD)
  *   bit 1 (2): maps fontlab/libpango-1.0.so.0 (OS-wide proxy)

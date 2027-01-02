@@ -54,6 +54,29 @@ test "cli help and usage errors" {
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
+        let code_ver = fontlab.cli.run(p, ["--version"])
+        assert code_ver == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "fontlab ${fontlab.version.VERSION}\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_v = fontlab.cli.run(p, ["-V"])
+        assert code_v == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "fontlab ${fontlab.version.VERSION}\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_ver_cmd = fontlab.cli.run(p, ["version"])
+        assert code_ver_cmd == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "fontlab ${fontlab.version.VERSION}\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let dropped_update = fontlab.cli.run(p, ["update"])
+        assert dropped_update == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
         let bad_preset = fontlab.cli.run(p, ["preset", "bogus"])
         assert bad_preset == 2
     }

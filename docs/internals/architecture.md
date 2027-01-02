@@ -41,7 +41,7 @@ All paths live on `Paths`. Unit tests call `paths.for_home(tmp_home)` to redirec
 | User fallback shim | `~/.local/share/fontlab/runtime/fontlab-text-shim.so` | Rootless `LD_PRELOAD` fallback; also staged `libpango-1.0.so.0` and `.shim-source.sha256`. |
 | Session env | `~/.config/environment.d/90-fontlab.conf`, `~/.config/uwsm/env` | Adds `LD_PRELOAD` only when OS-wide proxy is absent; sets Qt Quick vars when `qml_native_text=on`. |
 | GTK4 | `~/.config/gtk-4.0/settings.ini` | Updates only `[Settings]` font keys (`gtk-font-rendering=manual`, grayscale AA, hinting). |
-| Caches | `~/.cache/fontlab/builds/`, `shim-cache/`, `preview/`, `update-check.json` | Built TTFs (`KEEP_BUILDS=32`), verified Skia RVAs keyed by `NT_GNU_BUILD_ID`, preview profiles. |
+| Caches | `~/.cache/fontlab/builds/`, `shim-cache/`, `preview/` | Built TTFs (`KEEP_BUILDS=32`), verified Skia RVAs keyed by `NT_GNU_BUILD_ID`, preview profiles. |
 | System env (`--system`) | `/etc/environment` | Only `FREETYPE_PROPERTIES` and `QT_NO_SYNTHESIZED_BOLD` lines touched. |
 
 ## Pure-Blood TTF builder (`blood/src/ttf.blood`, `fonts.blood`)

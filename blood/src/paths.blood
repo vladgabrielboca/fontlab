@@ -22,18 +22,30 @@ priv fn xdg_or(var_name: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-priv fn detect_repo_dir() -> str needs { std.sys.Process, std.sys.Fs } {
-    let self_p = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
-    let resolved = std.sys.Fs.resolve(self_p) catch { std.sys.IoError { .. } => self_p }
-    let cur = std.path.parent(resolved) catch { NotFound => return "" }
-    // Walk up up to 4 levels looking for chromium/text-shim.c
-    for _ in 0..4 {
-        let probe = std.path.join(cur, "chromium/text-shim.c")
+priv fn detect_repo_dir(data_root: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let self_p = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    if !self_p.is_empty() {
+        let resolved = std.sys.Fs.resolve(self_p) catch { std.sys.IoError { .. } => self_p }
+        let cur = std.path.parent(resolved) catch { NotFound => "" }
+        // Walk up up to 4 levels looking for chromium/text-shim.c
+        if !cur.is_empty() {
+            for _ in 0..4 {
+                let probe = std.path.join(cur, "chromium/text-shim.c")
+                let ok = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
+                if ok {
+                    return cur
+                }
+                cur = std.path.parent(cur) catch { NotFound => break }
+            }
+        }
+    }
+    if !data_root.is_empty() {
+        let installed_src = std.path.join(data_root, "fontlab/src")
+        let probe = std.path.join(installed_src, "chromium/text-shim.c")
         let ok = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
         if ok {
-            return cur
+            return installed_src
         }
-        cur = std.path.parent(cur) catch { NotFound => break }
     }
     ""
 }
@@ -57,7 +69,7 @@ pub fn from_env() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs, fon
     let cfg = xdg_or("XDG_CONFIG_HOME", if home.is_empty() { "" } else { std.path.join(home, ".config") })
     let data = xdg_or("XDG_DATA_HOME", if home.is_empty() { "" } else { std.path.join(home, ".local/share") })
     let cache = xdg_or("XDG_CACHE_HOME", if home.is_empty() { "" } else { std.path.join(home, ".cache") })
-    let repo = detect_repo_dir()
+    let repo = detect_repo_dir(data)
     Paths {
         home: home,
         config_root: cfg,
@@ -109,7 +121,6 @@ pub fn Paths.shim_stamp(p: Paths) -> str { std.path.join(p.runtime_dir(), ".shim
 pub fn Paths.cache_dir(p: Paths) -> str { std.path.join(p.cache_root, "fontlab") }
 pub fn Paths.builds_dir(p: Paths) -> str { std.path.join(p.cache_dir(), "builds") }
 pub fn Paths.preview_dir(p: Paths) -> str { std.path.join(p.cache_dir(), "preview") }
-pub fn Paths.update_cache(p: Paths) -> str { std.path.join(p.cache_dir(), "update-check.json") }
 pub fn Paths.chromium_src_dir(p: Paths) -> str {
     if p.repo_dir.is_empty() { "" } else { std.path.join(p.repo_dir, "chromium") }
 }

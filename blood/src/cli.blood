@@ -10,11 +10,10 @@ examples:
   fontlab preset save mac-half
   fontlab preview --compare mac-half   live settings and a saved preset side by side
   fontlab doctor                   check this system
-  fontlab update                   pull latest master, rebuild shim if needed, and apply
 """
 
 pub const USAGE: str = """
-usage: fontlab [-h] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache,update} ...
+usage: fontlab [-h] [-V] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache} ...
 
 Font rendering settings, one place.
 
@@ -36,11 +35,10 @@ commands:
   uninstall [--purge] [--system]
                         remove everything fontlab wrote (use --system to remove OS-wide proxy)
   clean-cache           delete cached font builds
-  update [--check] [--system]
-                        pull latest master, rebuild shim if needed, and apply
 
 options:
   -h, --help            show this help message and exit
+  -V, --version         show version and exit
 """
 
 priv struct UsageError {
@@ -83,16 +81,12 @@ priv fn pad_end(s: str, width: u64) -> str {
     out_s
 }
 
-priv fn first7(s: str) -> str {
-    if s.len() <= 7 { s.clone() } else { s[0..7].clone() }
-}
-
 priv fn print_usage() needs { std.sys.Stdio } {
     out("$USAGE\n$EPILOG")
 }
 
 priv fn usage_error(msg: str) needs { std.sys.Stdio } {
-    errln("usage: fontlab [-h] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache,update} ...")
+    errln("usage: fontlab [-h] [-V] {status,list,get,set,apply,preset,fonts,exclude,doctor,preview,uninstall,clean-cache} ...")
     errln("fontlab: $msg")
 }
 
@@ -438,7 +432,7 @@ priv fn cmd_doctor(p: fontlab.paths.Paths) -> () needs { std.sys.Env, std.sys.Fs
     let excluded = if ctx.shim { fontlab.chromium_inspect.load_excluded(p) } else { [] }
     let apps = if ctx.shim { fontlab.chromium_inspect.discover_apps(p, .None) } else { [] }
 
-    doctor_line(true, "fontlab native Blood build")
+    doctor_line(true, "fontlab ${fontlab.version.VERSION} (native Blood build)")
     doctor_line(true, "TTF builder: pure Blood (no Python/fontTools needed)")
     doctor_line(has_fc, "fontconfig (fc-cache)")
     doctor_line(fontlab.desktop.gsettings_avail_collect(gs_slot), "gsettings (GNOME interface schema; optional)")
@@ -660,90 +654,11 @@ priv fn cmd_clean_cache(p: fontlab.paths.Paths) -> () needs { std.sys.Fs, std.sy
     println("removed $count cached builds")
 }
 
-priv fn run_apply_subprocess(bin_path: str, system: bool) -> () needs { std.sys.Process } fails { fontlab.update.UpdateError, std.sys.IoError } {
-    let cmd = std.sys.command(bin_path)
-    std.sys.arg(mut cmd, "apply")
-    if system {
-        std.sys.arg(mut cmd, "--system")
-    }
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
-    let res = std.sys.Process.run_status(cmd)?
-    match res.status {
-        .Code(c) => {
-            if c != 0 {
-                fail fontlab.update.UpdateError { message: "apply failed after update (exit ${c.to_u64()})" }
-            }
-        }
-        .Signal(sig) => fail fontlab.update.UpdateError { message: "apply failed after update (signal ${sig.to_u64()})" }
-        .Unknown => fail fontlab.update.UpdateError { message: "apply failed after update" }
-    }
-}
-
-priv fn cmd_update(p: fontlab.paths.Paths, args: [str]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, fontlab.posix.Sys, std.sys.Stdio } fails { fontlab.update.UpdateError, fontlab.state.StateError, fontlab.apply.ApplyError, std.sys.IoError, UsageError } {
-    let check = false
-    let system = false
-    for a in args {
-        if a == "--check" {
-            check = true
-        } else if a == "--system" {
-            system = true
-        } else {
-            fail UsageError { message: "unrecognized arguments: $a" }
-        }
-    }
-    if check {
-        let status_opt = fontlab.update.check_for_update(p, true, .None, .None)?
-        let status = match status_opt {
-            .Some(st) => st
-            .None => fail fontlab.update.UpdateError { message: "update check failed" }
-        }
-        if status.available {
-            println("update available (${first7(status.local_sha)} -> ${first7(status.remote_sha)})")
-            println("Run: fontlab update")
-        } else {
-            println("up to date (${first7(status.local_sha)})")
-        }
-        return
-    }
-    let pre_self_p = fontlab.update.strip_deleted_suffix(std.sys.Process.self_path()?)
-    let res = fontlab.update.pull_update(p, .None, { _msg => () })?
-    if res.updated {
-        println("updated ${first7(res.old_sha)} -> ${first7(res.new_sha)}")
-        for commit in res.commits {
-            println("  $commit")
-        }
-        fontlab.update.mark_rebuild_pending(p, res.new_sha)
-        let bin_path = match fontlab.update.rebuild_self(p, { msg => println(msg) })? {
-            .Rebuilt(out) => out
-            .NotApplicable => pre_self_p
-        }
-        run_apply_subprocess(bin_path, system)?
-        return
-    }
-    if fontlab.update.has_rebuild_pending(p) {
-        println("checkout is up to date (${first7(res.new_sha)}); finishing pending rebuild…")
-        let bin_path = match fontlab.update.rebuild_self(p, { msg => println(msg) })? {
-            .Rebuilt(out) => out
-            .NotApplicable => pre_self_p
-        }
-        run_apply_subprocess(bin_path, system)?
-        return
-    }
-    println("already up to date (${first7(res.new_sha)})")
-    let src = p.chromium_src_dir()
-    if fontlab.chromium_conf.shim_stale(p, src) {
-        let st = fontlab.state.load(p)?
-        apply_state(p, st, system)?
-    }
-}
-
 priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, fontlab.posix.Sys } fails {
     UsageError,
     fontlab.state.StateError,
     fontlab.packages.PackageError,
     fontlab.apply.ApplyError,
-    fontlab.update.UpdateError,
     std.sys.IoError,
 } {
     match cmd {
@@ -779,8 +694,7 @@ priv fn dispatch(p: fontlab.paths.Paths, cmd: str, args: Vec<str>) -> () needs {
             }
             cmd_clean_cache(p)
         }
-        "update" => cmd_update(p, args)?
-        _ => fail UsageError { message: "invalid choice: '$cmd' (choose from 'status', 'list', 'get', 'set', 'apply', 'preset', 'fonts', 'exclude', 'doctor', 'preview', 'uninstall', 'clean-cache', 'update')" }
+        _ => fail UsageError { message: "invalid choice: '$cmd' (choose from 'status', 'list', 'get', 'set', 'apply', 'preset', 'fonts', 'exclude', 'doctor', 'preview', 'uninstall', 'clean-cache')" }
     }
 }
 
@@ -799,6 +713,10 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
     }
     if cli[0] == "help" || cli[0] == "-h" || cli[0] == "--help" || wants_help(cli) {
         print_usage()
+        return 0
+    }
+    if cli.len() == 1 && (cli[0] == "-V" || cli[0] == "--version" || cli[0] == "version") {
+        println("fontlab ${fontlab.version.VERSION}")
         return 0
     }
     if p.home.is_empty() && p.config_root.is_empty() {
@@ -824,10 +742,6 @@ pub fn run(p: fontlab.paths.Paths, args: Vec<str>) -> u8 needs { std.sys.Env, st
             1
         }
         fontlab.apply.ApplyError { message } => {
-            errln("fontlab: $message")
-            1
-        }
-        fontlab.update.UpdateError { message } => {
             errln("fontlab: $message")
             1
         }
